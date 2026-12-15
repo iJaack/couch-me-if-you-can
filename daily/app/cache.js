@@ -1,0 +1,170 @@
+// Cache addresses are shipped by the mini in its existing private Home feed.
+window.lettoCache = (function () {
+  'use strict';
+  var endpoint='', view=null, listener, generation=0, polling=false, opening=false, reachable=false;
+  var identity=/^(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})$/;
+  var pending={}, sending={}, release={};
+  var receiptKey='letto.completed.v1';
+  try {pending=JSON.parse(localStorage.getItem(receiptKey))||{};} catch(ignore){}
+  function address(value) {
+    return typeof value==='string' && /^http:\/\/(?:10\.[0-9.]+|192\.168\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+):19187\/[a-f0-9]{48}$/.test(value);
+  }
+  function request(method,path,data,done) {
+    if (!endpoint) { done(null); return; }
+    var xhr=new XMLHttpRequest();
+    try {
+      xhr.open(method,endpoint+'/api/'+path,true);
+      xhr.timeout=path.indexOf('search?')===0?45000:1800;
+      xhr.onload=function() {
+        var parsed=null;
+        if(xhr.status===200 && xhr.responseText.length<600000){
+          try{parsed=JSON.parse(xhr.responseText);}catch(ignore){}
+        }
+        done(parsed);
+      };
+      xhr.onerror=xhr.ontimeout=function(){done(null);};
+      if(data)xhr.setRequestHeader('Content-Type','application/json');
+      xhr.send(data?JSON.stringify(data):null);
+    }catch(ignore){done(null);}
+  }
+  function refresh() {
+    if(!endpoint||polling||document.hidden)return;
+    var stamp=++generation;
+    polling=true;
+    request('GET','state',null,function(data){
+      if(stamp!==generation)return;
+      polling=false;
+      reachable=!!(data&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
+      if(reachable)view=data;
+      if(listener)listener();
+      window.dispatchEvent(new Event('letto-cache-state'));
+      if(reachable)sendReceipts();
+    });
+  }
+  function configure(value) {
+    var target=address(value)?value:'';
+    if(target===endpoint)return;
+    endpoint=target;polling=false;reachable=false;view=null;generation++;
+    refresh();
+  }
+  function cardId(item) {
+    var id=view&&(item.cacheId||view.up[item.cacheLookup]);
+    return typeof id==='string'&&identity.test(id)?id:'';
+  }
+  function info(item) {
+    var id=cardId(item);
+    var data=id&&view.items[id];
+    if(!data||['Ready','Queued','Source unavailable'].indexOf(data.status)<0)return null;
+    var subtitles=Array.isArray(data.subtitles)?['ita','eng'].filter(function(code){
+      return data.subtitles.indexOf(code)>=0;
+    }):[];
+    return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,subtitles:subtitles};
+  }
+  function event(id,action,done,session){
+    request('POST','event',{id:id,session:session,action:action},done||function(){});
+  }
+  function storeReceipts(){
+    try {localStorage.setItem(receiptKey,JSON.stringify(pending));} catch(ignore){}
+  }
+  function sendReceipts(){
+    if(!endpoint)return;
+    Object.keys(pending).forEach(function(session){
+      if(sending[session])return;
+      var id=pending[session];
+      sending[session]=true;
+      event(id,'complete',function(reply){
+        delete sending[session];
+        if(!reply || typeof reply.ok!=='boolean')return;
+        delete pending[session];
+        storeReceipts();
+        if(release[session]){
+          delete release[session];
+          event(id,'stop',null,session);
+        }
+      },session);
+    });
+  }
+  function pin(item) {
+    var data=info(item);
+    if(data)event(data.id,'pin',refresh,'letto-pin-action');
+  }
+  function next(id){
+    var entry=view&&view.next&&view.next[id];
+    if(!entry||!identity.test(entry.id)||typeof entry.name!=='string'||
+       !Number.isInteger(entry.season)||!Number.isInteger(entry.episode))return null;
+    return {name:entry.name,cacheId:entry.id,episode:'S'+entry.season+' E'+entry.episode,
+      status:reachable?entry.status:'Mini offline'};
+  }
+  function home(){if(endpoint)request('POST','home',{},function(){});}
+  function search(query,availability,done){
+    request('GET','search?q='+encodeURIComponent(query)+(availability?'&availability=1':''),null,done);
+  }
+  function play(item,fallback,onExit,replace) {
+    if(opening)return;
+    var data=info(item);
+    if (!data || data.status!=='Ready') { fallback(); return; }
+    var session=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-play';
+    opening=true;
+    var media=endpoint+'/media/'+data.id+'.mp4';
+    event(data.id,'start',function(reply){
+      opening=false;
+      if(document.hidden){if(reply&&reply.ok)event(data.id,'stop',null,session);return;}
+      if(!reply||!reply.ok){fallback();return;}
+      if(replace&&!replace()) {event(data.id,'stop',null,session);return;}
+      var heartbeat=setInterval(function(){event(data.id,'heartbeat',null,session);},25000);
+      window.openLettoLocalPlayer(item.name,media,function(replaced){
+        clearInterval(heartbeat);
+        if(pending[session])release[session]=true;
+        else event(data.id,'stop',null,session);
+        if(!replaced&&onExit)onExit();
+      },fallback,data.subtitles.map(function(code){
+        return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
+      }),data.id,{
+        next:function(){return next(data.id);},
+        playNext:function(entry,close,error){play(entry,error,onExit,close);},
+        complete:function(){
+          if(data.id.charAt(0)!=='e')return;
+          pending[session]=data.id;storeReceipts();sendReceipts();
+        }
+      });
+      refresh();
+    },session);
+  }
+  function cards(kind,collection,providers) {
+    return view&&Array.isArray(view[kind])?view[kind].filter(function(row){
+      return row&&typeof row.name==='string'&&row.name.trim()&&row.name.length<=110&&
+        typeof row.id==='string'&&identity.test(row.id);
+    }).map(function(row){
+      var provider=providers['provider-'+row.service]||providers['provider-stremio'];
+      var card={name:row.name,source:provider[0],app:provider[1],collection:collection,
+        color:'#214761',cacheId:row.id,catalogListed:provider!==providers['provider-stremio'],
+        episode:row.episode?'S'+row.season+' · E'+row.episode:row.year?String(row.year):''};
+      if(kind==='watchlistShows'){
+        card.slug=row.slug;
+        card.description='Series premiere';
+      }
+      if(row.service==='netflix'&&typeof row.providerId==='string'&&/^[0-9]{7,9}$/.test(row.providerId)){
+        card.params={contentTarget:'m=https://www.netflix.com/title/'+row.providerId+'&source_type=4'};
+      }else if(row.service==='prime'&&typeof row.providerId==='string'&&
+        /^amzn1\.dv\.gti\.[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.providerId)){
+        card.params={contentTarget:row.providerId};
+      }
+      return card;
+    }):[];
+  }
+  function progress() {
+    var started=Object.create(null);
+    if(reachable&&view)Object.keys(view.items).forEach(function(id){
+      if(!identity.test(id)||view.items[id].status!=='Ready')return;
+      var saved=window.lettoResume.read(id);
+      if(saved)started[id]=saved;
+    });
+    return started;
+  }
+  setInterval(refresh,15000);
+  return {configure:configure,refresh:refresh,info:info,pin:pin,play:play,cards:cards,
+    cardId:cardId,progress:progress,
+    home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
+    corner:function(){return reachable&&view&&view.corner===true?endpoint:'';},
+    enabled:function(){return !!endpoint;},observe:function(cb){listener=cb;}};
+})();

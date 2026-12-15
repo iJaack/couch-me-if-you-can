@@ -1,0 +1,530 @@
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from http.server import HTTPServer
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import cache_media as media
+import cache_policy as policy
+import cache_subtitles as subtitles
+from cache_server import Service
+import trakt_api
+
+
+SHOW = dict(title='Example',ids=dict(trakt=12,imdb='tt1234567',slug='example'))
+FILM = dict(title='Movie Name',year=2020,runtime=140,ids=dict(trakt=31,imdb='tt7654321'))
+CURRENT = dict(policy.episode(SHOW,2,11),aired=True)
+NEXT = dict(policy.episode(SHOW,2,12),aired=True)
+FILM_ITEM = dict(policy.movie(FILM),aired=True)
+NOW = dt.datetime.fromisoformat('2026-12-14T12:00:00+00:00').timestamp()
+
+
+class MediaCache(unittest.TestCase):
+    def setUp(self):
+        trial=tempfile.TemporaryDirectory()
+        self.addCleanup(trial.cleanup)
+        self.root=Path(trial.name)
+        self.root.joinpath('media').mkdir()
+        self.now=NOW
+        self.cache=policy.State(self.root/'state.json',self.root/'media',lambda:self.now)
+
+    def sync(self,watched=(),hot=()):
+        self.cache.update([CURRENT],{'card':CURRENT['id']},[FILM_ITEM],list(hot),set(watched))
+
+    def test_corner_frames_require_private_prefix_and_state_does_not_start_relay(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        jpeg=b'\xff\xd8example\xff\xd9'
+        with HTTPServer(('127.0.0.1',0),svc.handler()) as http:
+            worker=threading.Thread(target=http.serve_forever,args=(.01,),daemon=True)
+            worker.start()
+            client=HTTPConnection('127.0.0.1',http.server_port,timeout=2)
+            def get(path):
+                client.request('GET',path)
+                response=client.getresponse()
+                return response.status,response.getheader('Content-Type'),response.read()
+            try:
+                with patch.object(svc.corner,'frame',side_effect=[None,jpeg]) as frame:
+                    self.assertTrue(json.loads(get(svc.prefix+'/api/state')[2])['corner'])
+                    self.assertEqual(get('/'+'b'*48+'/api/corner/frame?t=1')[0],404)
+                    frame.assert_not_called()
+                    self.assertEqual(get(svc.prefix+'/api/corner/frame?t=1')[0],503)
+                    self.assertEqual(get(svc.prefix+'/api/corner/frame?t=2'),(200,'image/jpeg',jpeg))
+            finally:
+                client.close()
+                http.shutdown()
+                worker.join()
+
+    def complete(self,item):
+        staged = self.root/'checked.mp4'
+        staged.write_bytes(b'complete')
+        self.assertTrue(self.cache.commit(item['id'],staged,duration=8400 if item['kind']=='movie' else None))
+
+    def test_priority_next_then_up_next_then_movies(self):
+        self.sync(hot=[NEXT])
+        self.assertEqual(self.cache.task(),NEXT)
+        self.complete(NEXT)
+        self.assertEqual(self.cache.task(),CURRENT)
+        self.complete(CURRENT)
+        self.assertEqual(self.cache.task(),FILM_ITEM)
+
+    def test_existing_off_queue_video_gets_full_grace_and_expires_after_restart(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        video=self.cache.file(identity)
+        caption=subtitles.sidecar(video,'eng')
+        caption.write_text('fixture subtitles')
+        os.utime(video,(NOW-2*policy.RETENTION,)*2)
+        self.cache.db.pop('off_queue_since')
+        self.cache.persist()
+
+        restored=policy.State(self.root/'state.json',self.root/'media',lambda:self.now)
+        restored.update([],{},[],[],set())
+        self.assertEqual(restored.db['off_queue_since'],{identity:NOW})
+        self.now+=policy.RETENTION-1
+        restored=policy.State(self.root/'state.json',self.root/'media',lambda:self.now)
+        restored.update([],{},[],[],set())
+        self.assertTrue(video.is_file())
+        self.now+=1
+        restored.update([],{},[],[],set())
+        self.assertFalse(video.exists())
+        self.assertFalse(caption.exists())
+        self.assertNotIn(identity,restored.db['items'])
+
+    def test_return_to_queue_pin_and_playback_reset_the_grace_period(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        self.cache.update([],{},[],[],set())
+        self.now+=policy.RETENTION
+        self.cache.update([],{},[],[CURRENT],set())
+        self.assertTrue(self.cache.ready(identity))
+        self.assertEqual(self.cache.db['off_queue_since'],{})
+        self.cache.update([],{},[],[],set(),watchlist_shows=[CURRENT])
+        self.now+=policy.RETENTION
+        self.cache.update([],{},[],[],set(),watchlist_shows=[CURRENT])
+        self.assertTrue(self.cache.ready(identity))
+        self.cache.update([],{},[],[],set())
+        self.now+=policy.RETENTION
+        self.assertTrue(self.cache.claim(identity,'fixture','pin'))
+        self.cache.update([],{},[],[],set())
+        self.assertTrue(self.cache.ready(identity))
+        self.assertTrue(self.cache.claim(identity,'fixture','pin'))
+        self.cache.update([],{},[],[],set())
+        self.now+=policy.RETENTION
+        self.assertTrue(self.cache.claim(identity,'fixture','start'))
+        self.cache.update([],{},[],[],set())
+        self.assertTrue(self.cache.ready(identity))
+        self.assertTrue(self.cache.claim(identity,'fixture','stop'))
+        self.cache.update([],{},[],[],set())
+        self.assertEqual(self.cache.db['off_queue_since'],{identity:self.now})
+
+    def test_missing_up_next_snapshot_does_not_expire_off_queue_video(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        self.cache.update([],{},[],[],set())
+        self.now+=policy.RETENTION
+        self.cache.update([],{},[],[],set(),complete_feed=False)
+        self.assertTrue(self.cache.ready(identity))
+        self.cache.update([],{},[],[],set())
+        self.assertEqual(self.cache.db['off_queue_since'],{identity:self.now})
+
+    def test_quarantine_expiry_removes_only_managed_old_bundles(self):
+        self.sync()
+        identity=FILM_ITEM['id']
+        video=self.cache.file(identity)
+        video.write_bytes(b'old rejected movie')
+        subtitles.sidecar(video,'eng').write_text('fixture subtitles')
+        self.cache.quarantine_movie(identity,3)
+        directory=self.root/'rejected'
+        old=next(directory.iterdir())
+        video.write_bytes(b'recent rejected movie')
+        self.cache.quarantine_movie(identity,3)
+        recent=next(folder for folder in directory.iterdir() if folder!=old)
+        os.utime(old,(NOW-policy.RETENTION,)*2)
+        os.utime(recent,(NOW,)*2)
+        unexpected=directory/'m-31-unknown1'
+        unexpected.mkdir()
+        kept=unexpected/'notes.txt'
+        kept.write_text('leave unknown content alone')
+        os.utime(unexpected,(NOW-policy.RETENTION,)*2)
+        link=directory/'m-31-symlink1'
+        link.symlink_to(unexpected,target_is_directory=True)
+
+        self.sync()
+        self.assertFalse(old.exists())
+        self.assertTrue((recent/video.name).is_file())
+        self.assertTrue(kept.is_file())
+        self.assertTrue(link.is_symlink())
+
+    def test_completion_receipt_requires_started_episode_and_survives_reopen(self):
+        self.sync()
+        current=CURRENT['id']
+        self.complete(CURRENT)
+        self.assertFalse(self.cache.claim(current,'unknown','complete'))
+        self.assertTrue(self.cache.claim(current,'playing','start'))
+        self.assertFalse(self.cache.claim(FILM_ITEM['id'],'playing','complete'))
+        self.assertTrue(self.cache.claim(current,'playing','stop'))
+        self.now+=180
+        self.assertTrue(self.cache.claim(current,'playing','complete'))
+        self.assertTrue(self.cache.claim(current,'playing','complete'))
+        restored=policy.State(self.root/'state.json',self.root/'media',lambda:self.now)
+        self.assertEqual(restored.pending_completions(),[('playing',dict(id=current,at=int(self.now)))])
+        restored.confirm_completion('playing')
+        self.assertFalse(restored.pending_completions())
+        self.assertTrue(restored.claim(current,'playing','complete'))
+        self.assertTrue(restored.db['refresh_needed'])
+
+    def test_exact_successor_moves_from_queued_to_ready(self):
+        identity=CURRENT['id']; target=NEXT['id']
+        successors={identity:{k:NEXT[k] for k in ('id','name','season','episode')}}
+        self.cache.update([CURRENT],{},[],[NEXT],set(),successors=successors)
+        self.assertEqual(self.cache.public()['next'][identity]['status'],'Queued')
+        self.complete(NEXT)
+        self.assertEqual(self.cache.public()['next'][identity]['id'],target)
+        self.assertEqual(self.cache.public()['next'][identity]['status'],'Ready')
+
+    def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        premiere=policy.episode(SHOW,1,1)['id']
+        successor=policy.episode(SHOW,1,2)['id']
+        date='2026-12-14T10:00:00Z'
+        first=dict(season=1,number=1,first_aired=date)
+        second=dict(season=1,number=2,first_aired=date)
+        progress=dict(next_episode=first,seasons=[dict(number=1,episodes=[first.copy(),second.copy()])])
+        future=dict(title='Future',ids=dict(trakt=13,slug='future'),first_aired='2027-01-01T10:00:00Z')
+        saved=[dict(show=SHOW),dict(show=future)]
+        history=[]
+        playback=[dict(show=SHOW,episode=first,progress=20,paused_at='2026-12-14T11:50:00Z')]
+        feed=self.root/'daily.json'
+
+        def get(path):
+            route=path.split('?')[0]
+            if route=='/sync/watchlist/shows':return saved
+            if route=='/sync/watchlist/movies':
+                return [dict(movie=dict(FILM,released=date,ids=dict(FILM['ids'],tmdb=900)))]
+            if route=='/sync/watched/movies':return []
+            if route=='/sync/watched/shows':return []
+            if route=='/users/me/history':return history
+            if route in ('/sync/playback','/sync/playback/episodes'):return playback
+            if route.startswith('/users/hidden/'):return []
+            if route in ('/shows/example','/shows/12'):return SHOW
+            if route=='/shows/12/progress/watched':return progress
+            if route=='/shows/12/seasons':return [dict(number=1,episodes=[first,second])]
+            if route=='/shows/12/seasons/1/episodes/1':return first
+            if route=='/shows/12/seasons/1/episodes/2':return second
+            self.fail(f'unexpected Trakt fixture route {route}')
+
+        policy.save(feed,{'up':[dict(name=SHOW['title'],slug='example',season=1,episode=1)]})
+        with patch.object(svc,'reader',return_value=get), patch('cache_server.time.time',return_value=NOW), \
+                patch('cache_server.discover.lookup',return_value=['netflix:12345678']):
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            public=svc.state.public()
+            self.assertEqual([row['id'] for row in public['watchlistShows']],[premiere])
+            self.assertEqual([row['id'] for row in public['films']],[FILM_ITEM['id']])
+            self.assertEqual(svc.state.db['up'],[])
+            self.assertIn(premiere,svc.state.ordered())
+            self.assertEqual(public['next'][premiere]['id'],successor)
+            self.assertIn(successor,svc.state.db['hot'])
+
+            svc.state.file(premiere).write_bytes(b'cached premiere')
+            self.assertEqual(svc.state.public()['items'][premiere]['status'],'Ready')
+            progress['seasons'][0]['episodes'][0]['completed']=True
+            progress['next_episode']=second
+            history.append(dict(show=SHOW,episode=first,watched_at='2026-12-14T11:55:00Z'))
+            queue,_=trakt_api.collect(get,NOW)
+            self.assertEqual([(row['season'],row['episode']) for row in queue],[(1,2)])
+            policy.save(feed,{'up':queue})
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            self.assertEqual(svc.state.public()['watchlistShows'],[])
+            self.assertEqual(svc.state.db['up'],[successor])
+            self.assertFalse(svc.state.file(premiere).exists())
+            saved.pop(0)
+            svc.sync()
+            self.assertEqual(svc.state.public()['watchlistShows'],[])
+            self.assertEqual(svc.state.db['up'],[successor])
+
+    def test_completion_event_drains_history_before_refresh(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        episode=CURRENT['id']
+        svc.state.update([CURRENT],{},[],[],set())
+        svc.state.file(episode).write_bytes(b'silent fixture')
+        playback=dict(id=episode,session='fixture-session')
+        self.assertTrue(svc.event(dict(playback,action='start')))
+        self.assertTrue(svc.event(dict(playback,action='complete')))
+        finished=threading.Event()
+        def refresh(force):
+            self.assertTrue(force)
+            self.assertFalse(svc.state.pending_completions())
+            finished.set()
+        with patch.object(svc,'reader',return_value='fixture reader'),patch('trakt_api.record_episode') as record,patch('refresh.event_refresh',side_effect=refresh):
+            thread=threading.Thread(target=svc.account,daemon=True)
+            thread.start()
+            try:self.assertTrue(finished.wait(3))
+            finally:
+                svc.stop.set()
+                svc.account_wake.set()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            record.assert_called_once()
+            self.assertEqual(record.call_args.args[:4],('fixture reader',12,2,11))
+
+    def test_two_slots_reserve_different_titles_and_keep_next_episode_priority(self):
+        self.sync()
+        self.assertEqual(self.cache.take(),CURRENT)
+        self.assertEqual(self.cache.take(prefer_movies=True),FILM_ITEM)
+        self.assertIsNone(self.cache.take())
+        self.sync(hot=[NEXT])
+        self.assertTrue(self.cache.should_stop(CURRENT['id']))
+        self.assertFalse(self.cache.should_stop(FILM_ITEM['id'],prioritize_next=False))
+        self.cache.finish(CURRENT['id'])
+        self.assertEqual(self.cache.take(),NEXT)
+        self.assertFalse(self.cache.should_stop(NEXT['id']))
+
+    def test_slots_share_disk_reservations_and_release_them_on_finish(self):
+        self.sync()
+        episode = self.cache.take()['id']
+        film = self.cache.take(prefer_movies=True)['id']
+        disk = type('Disk',(),{'free':policy.FREE+100})()
+        with patch.object(policy.shutil,'disk_usage',return_value=disk):
+            self.assertTrue(self.cache.download_budget(episode,60,self.root))
+            self.assertFalse(self.cache.download_budget(film,60,self.root))
+            self.assertTrue(self.cache.download_budget(film,40,self.root))
+            self.cache.finish(episode,-900)
+            self.assertTrue(self.cache.download_budget(film,60,self.root))
+
+    def test_video_budget_counts_finished_media_once_and_caps_reserved_outputs(self):
+        self.sync()
+        episode=self.cache.take()['id']
+        film=self.cache.take(prefer_movies=True)['id']
+        disk=type('Disk',(),{'free':policy.FREE+100})()
+        with patch.object(policy.shutil,'disk_usage',return_value=disk), \
+                patch.object(policy,'SOURCE_LIMIT',10), patch.object(policy,'CAP',20):
+            self.assertTrue(self.cache.download_budget(episode,40,self.root))
+            self.assertTrue(self.cache.download_budget(film,40,self.root))
+            self.assertFalse(self.cache.download_budget(NEXT['id'],20,self.root))
+            completed=self.root/'episode.mp4'
+            completed.write_bytes(b'1234567890')
+            self.assertTrue(self.cache.commit(episode,completed))
+            self.assertTrue(self.cache.download_budget(film,0,self.root))
+            disk.free=policy.FREE+79
+            self.assertFalse(self.cache.download_budget(film,0,self.root))
+
+    def test_download_threads_overlap_and_commit_each_title_once(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc = Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        third_episode = dict(policy.episode(SHOW,2,13),aired=True)
+        second_film = dict(FILM_ITEM,id='m-32',trakt=32)
+        third_film = dict(FILM_ITEM,id='m-33',trakt=33)
+        episodes = [CURRENT,NEXT,third_episode]
+        films = [FILM_ITEM,second_film,third_film]
+        svc.state.update(episodes,{},films,[],set())
+        with svc.state.file('m-90').open('wb') as existing:
+            existing.truncate(14_300_000_000)  # Sparse fixture for the Mini's current cache.
+        svc.trakt_ok.set()
+        slot_count=len(media.PORT_PAIRS)
+        self.assertEqual(slot_count,6)
+        self.assertEqual(len({port for pair in media.PORT_PAIRS for port in pair}),2*slot_count)
+        running = threading.Barrier(slot_count,timeout=4)
+        completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
+        observed = []
+        def acquire(item, addon, work, commit, interrupted, budget, playing, ports):
+            self.assertTrue(budget(4_000_000_000))
+            observed.append((item['id'],ports))
+            running.wait()
+            staged = work/(item['id']+'.mp4')
+            staged.write_bytes(b'checked')
+            self.assertTrue(commit(staged,{},8400))
+            completed.wait()
+        disk=type('Disk',(),{'free':100_000_000_000})()
+        with patch.object(media,'acquire',side_effect=acquire), patch.object(policy.shutil,'disk_usage',return_value=disk), \
+                ThreadPoolExecutor(max_workers=slot_count) as pool:
+            tasks = [pool.submit(svc.download,ports,i>=slot_count//2,i==0) for i,ports in enumerate(media.PORT_PAIRS)]
+            for task in tasks:
+                task.result(timeout=8)
+        by_port = dict((ports,identity) for identity,ports in observed)
+        self.assertEqual(len(observed),slot_count)
+        self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[:3]],[item['id'] for item in episodes])
+        self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[3:]],[item['id'] for item in films])
+        self.assertTrue(all(svc.state.ready(identity) for identity in by_port.values()))
+        self.assertFalse(svc.state.downloads)
+
+    def test_existing_short_movie_is_unavailable_then_quarantined_and_requeued(self):
+        self.sync()
+        identity = FILM_ITEM['id']
+        path = self.cache.file(identity)
+        path.write_bytes(b'half movie')
+        subtitles.sidecar(path,'eng').write_text('matching old sidecar')
+        signature = self.cache.file_signature(identity)
+        self.assertFalse(self.cache.ready(identity))
+        self.assertFalse(self.cache.claim(identity,'television-a','start'))
+        self.cache.update([CURRENT],{},[FILM_ITEM],[],set(),[(identity,signature,140,False,4212)])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.cache.take(prefer_movies=True),FILM_ITEM)
+        saved = list((self.root/'rejected').glob('*/'+path.name))
+        self.assertEqual(len(saved),1)
+        self.assertEqual(saved[0].read_bytes(),b'half movie')
+        self.assertTrue(subtitles.sidecar(saved[0],'eng').is_file())
+        staged = self.root/'checked.mp4'
+        staged.write_bytes(b'replacement')
+        self.assertFalse(self.cache.commit(identity,staged,duration=4212))
+        self.assertTrue(self.cache.commit(identity,staged,duration=8400))
+        self.assertTrue(self.cache.ready(identity))
+        self.assertFalse(subtitles.sidecar(path,'eng').exists())
+
+    def test_movie_runtime_and_listing_size_use_the_feature_and_size_fields(self):
+        self.assertTrue(media.matches_movie_runtime(140,8401))
+        self.assertFalse(media.matches_movie_runtime(140,4212))
+        self.assertFalse(media.matches_movie_runtime(None,8401))
+        self.assertFalse(media.movie_video_matches(140,{'duration':'4200'},[{}],8401))
+        item = dict(name='Movie Name',kind='movie',year=2020)
+        clean = dict(name='Torrentio 1080p',title='Movie.Name.2020.1080p.WEBRip.1600MB.x264\n👤 60 💾 1.61 GB',
+                     behaviorHints={'filename':'Movie.Name.2020.1080p.WEBRip.1600MB.x264.mkv'},infoHash='1'*40,fileIdx=0)
+        short = dict(clean,behaviorHints={'filename':'Movie.Name.2020.V3.1080p.HDTS.x264.mkv'},infoHash='2'*40)
+        part = dict(clean,behaviorHints={'filename':'Movie.Name.2020.CD1.1080p.WEBRip.mkv'},infoHash='3'*40)
+        self.assertEqual([(h,n) for _,h,_,n in media.select(item,[clean,short,part])],
+                         [('1'*40,int(1.61*1024**3))])
+
+    def test_subtitles_publish_and_follow_video_retention(self):
+        self.sync()
+        identity = CURRENT['id']
+        staged = self.root/'checked.mp4'
+        staged.write_bytes(b'checked')
+        english = self.root/'eng.vtt'
+        english.write_text('WEBVTT\n\n00:01.000 --> 00:04.000\nHello\n')
+        self.assertTrue(subtitles.valid(english,10))
+        self.assertFalse(subtitles.valid(english,1))
+        self.assertTrue(self.cache.commit(identity,staged,captions={'eng':english}))
+        self.assertEqual(self.cache.public()['items'][identity]['subtitles'],['eng'])
+        self.assertTrue(self.cache.claim(identity,'television-a','start'))
+        self.sync(watched=[identity])
+        target = subtitles.sidecar(self.cache.file(identity),'eng')
+        self.assertTrue(target.is_file())
+        self.assertTrue(self.cache.claim(identity,'television-a','stop'))
+        self.sync(watched=[identity])
+        self.assertFalse(target.exists())
+        self.assertFalse(self.cache.ready(identity))
+
+    def test_watchlist_only_displays_current_offer_or_verified_cache(self):
+        film=dict(FILM_ITEM,offer='prime:amzn1.dv.gti.092410f1-2772-b65b-8b76-075d24da4054')
+        future=dict(FILM_ITEM,id='m-999',aired=False,offer='netflix:12345678')
+        unknown=dict(FILM_ITEM,id='m-998')
+        self.cache.update([],{},[future,unknown,film],[],set())
+        self.assertEqual([x['id'] for x in self.cache.public()['films']],[film['id']])
+        self.assertEqual(self.cache.task(),unknown)
+        self.complete(unknown)
+        self.assertEqual([x['id'] for x in self.cache.public()['films']],[unknown['id'],film['id']])
+
+    def test_active_playback_leases_and_pins_protect_only_owned_files(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        self.assertTrue(self.cache.claim(identity,'television-a','start'))
+        self.assertTrue(self.cache.claim(identity,'television-b','start'))
+        unrelated=self.cache.media/'notes.mp4'
+        unrelated.write_bytes(b'personal')
+        self.sync(watched=[identity])
+        self.assertTrue(self.cache.ready(identity))
+        self.assertTrue(self.cache.claim(identity,'television-a','stop'))
+        self.sync(watched=[identity])
+        self.assertTrue(self.cache.ready(identity))
+        self.assertTrue(self.cache.claim(identity,'television-b','pin'))
+        self.now+=151
+        self.sync(watched=[identity])
+        self.assertTrue(self.cache.ready(identity))
+        self.assertTrue(self.cache.claim(identity,'television-b','pin'))
+        self.sync(watched=[identity])
+        self.assertFalse(self.cache.ready(identity))
+        self.assertEqual(unrelated.read_bytes(),b'personal')
+
+    def test_space_checks_and_waiting_state(self):
+        self.sync()
+        self.cache.finish(CURRENT['id'],-900)
+        self.assertEqual(self.cache.status(CURRENT['id']),'Queued')
+        self.assertEqual(self.cache.task(),FILM_ITEM)
+        with patch.object(policy.shutil,'disk_usage',return_value=type('Disk',(),{'free':policy.FREE+1})()):
+            self.assertFalse(self.cache.budget(2,1,self.root))
+        self.now+=901
+        self.assertEqual(self.cache.task(),CURRENT)
+
+    def test_atomic_commit_checks_new_watched_state(self):
+        stage=self.root/'stage.mp4'
+        stage.write_bytes(b'checked')
+        self.sync(watched=[CURRENT['id']])
+        self.assertFalse(self.cache.commit(CURRENT['id'],stage))
+        self.assertTrue(stage.is_file())
+        self.sync()
+        self.assertTrue(self.cache.commit(CURRENT['id'],stage))
+        self.assertTrue(self.cache.ready(CURRENT['id']))
+
+    def test_no_skipping_an_unaired_next_episode(self):
+        detail=[dict(number=2,episodes=[
+            dict(season=2,number=12,first_aired='2026-12-15T12:00:00Z'),
+            dict(season=2,number=13,first_aired='2026-12-13T12:00:00Z')])]
+        self.assertIsNone(policy.next_episode(CURRENT,detail,NOW))
+        detail[0]['episodes'][0]['first_aired']='2026-12-14T11:00:00Z'
+        self.assertEqual(policy.next_episode(CURRENT,detail,NOW),NEXT)
+
+    def test_video_selection_rejects_bad_episode_wrong_movie_and_oversize(self):
+        def entry(name,title='👤 20 💾 412 MB'):
+            return dict(name='Torrentio 720p',title=title,infoHash='1'*40,fileIdx=0,
+                        behaviorHints={'filename':name})
+        items=[entry('Example.S02E11.720p.x264.mkv'),
+               entry('Example.S02E11.720p.x264.mkv','👤 19 💾 412 MB'),
+               entry('Example.S02E12.720p.x264.mkv'),
+               entry('Example.S02E11.720p.x264.mkv','👤 50 💾 14 GB')]
+        self.assertEqual(len(media.select(CURRENT,items)),1)
+        films=[entry('Movie.Name.2020.720p.x264.mkv'),entry('Other.Movie.2020.720p.x264.mkv'),
+               entry('Movie.Name.2010.720p.x264.mkv')]
+        self.assertEqual(len(media.select(FILM_ITEM,films)),1)
+
+    def test_audio_keeps_both_requested_main_tracks(self):
+        english=dict(index=1,codec_name='ac3',tags={'language':'en-US'},disposition={'default':1})
+        italian=dict(index=2,codec_name='aac',tags={'language':'ita'})
+        commentary=dict(index=3,codec_name='aac',tags={'language':'eng','title':'Commentary'})
+        japanese=dict(index=4,codec_name='opus',tags={'language':'jpn'})
+        plan=media.audio_plan([commentary,japanese,italian,english])
+        self.assertEqual(plan,[(english,'eng'),(italian,'ita')])
+        args=media.mux_audio(plan)
+        self.assertIn('0:1',args)
+        self.assertIn('0:2',args)
+        self.assertNotIn('0:3',args)
+        self.assertIn('language=ita',args)
+        self.assertIn('language=eng',args)
+
+    def test_audio_unknown_is_labeled_and_explicit_foreign_only_is_skipped(self):
+        unknown=dict(index=1,codec_name='aac',tags={'language':'und'})
+        self.assertEqual(media.audio_plan([unknown]),[(unknown,'und')])
+        self.assertEqual(media.audio_plan([dict(unknown,tags={'language':'spa'})]),[])
+
+    def test_failed_trakt_sync_leaves_cache_intact(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        config=dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48)
+        svc=Service(self.root,config)
+        svc.state.update([CURRENT],{},[],[],set())
+        svc.state.file(CURRENT['id']).write_bytes(b'ready')
+        svc.state.db['off_queue_since']={CURRENT['id']:svc.state.now()-policy.RETENTION}
+        with patch.object(svc,'reader',side_effect=RuntimeError('offline')):
+            svc.sync()
+        self.assertFalse(svc.trakt_ok.is_set())
+        self.assertTrue(svc.state.ready(CURRENT['id']))
+
+
+if __name__=='__main__':
+    unittest.main()

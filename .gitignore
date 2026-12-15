@@ -1,0 +1,46 @@
+# This workspace also contains historical experiments and device backups.
+# Explicitly allow the source and documentation that belong to the baseline.
+/*
+!/.gitignore
+!/README.md
+!/LICENSES/
+!/daily/
+
+/daily/*
+!/daily/*.py
+!/daily/history.js
+!/daily/progress.js
+!/daily/receive.js
+!/daily/rows.js
+!/daily/settings.example.json
+!/daily/app/
+!/daily/corner/
+
+# Local operator scripts.
+/daily/history_check.py
+/daily/modify.py
+/daily/schedule.py
+
+# These are runtime data and assets from the household build.
+/daily/app/*
+!/daily/app/*.js
+!/daily/app/*.css
+!/daily/app/index.html
+!/daily/app/appinfo.json
+!/daily/app/fonts/
+/daily/app/config.js
+/daily/app/apps.js
+/daily/app/catalog.js
+/daily/app/fonts/*
+!/daily/app/fonts/OFL.txt
+!/daily/app/fonts/outfit.ttf
+
+/daily/corner/*
+!/daily/corner/corner.js
+!/daily/corner/corner.css
+!/daily/corner/index.html
+!/daily/corner/appinfo.json
+
+__pycache__/
+*.py[cod]
+.DS_Store

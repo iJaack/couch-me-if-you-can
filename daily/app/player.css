@@ -1,0 +1,94 @@
+#lettoLocalPlayer {
+  position: fixed;
+  inset: 0;
+  top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 10000;
+  overflow: hidden;
+  color: #fff;
+  background: #080e13;
+}
+#lettoLocalPlayer video, .playerShade {
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%;
+  height: 100%;
+}
+#lettoLocalPlayer video { object-fit: contain; background: #000; }
+.playerShade {
+  background: linear-gradient(180deg,#02080c99,transparent 26%,transparent 42%,#060e15f5 92%);
+  pointer-events: none;
+}
+.playerBrand { position: absolute; top: 5%; left: 4.7%; font-size: 64px; font-weight: 750; letter-spacing: -.08em; }
+.playerBrand b { color: #92f2d3; }
+.playerControls { position: absolute; left: 4.7%; right: 4.7%; bottom: 5%; display: grid; gap: 16px; }
+.playerControls h2 { font-size: 68px; letter-spacing: -.045em; line-height: 1.05; }
+.playerTimeline { display: flex; align-items: center; gap: 24px; font-size: 30px; font-variant-numeric: tabular-nums; }
+.playerTimeline input { min-width: 0; flex: 1; height: 12px; border-radius: 8px; -webkit-appearance: none; background: linear-gradient(90deg,#92f2d3 var(--played,0%),#ffffff55 var(--played,0%)); }
+.playerTimeline input::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; border-radius: 50%; background: #92f2d3; }
+.playerActions { display: flex; align-items: center; }
+.playerActions > * { margin-left: 22px; }
+.playerActions > :first-child { margin-left: 0; }
+.playerActions .playerStatus { margin-right: auto; font-size: 27px; color: #c6d3db; }
+#lettoLocalPlayer button {
+  min-height: 66px;
+  padding: 10px 24px;
+  border: 2px solid #ffffff36;
+  border-radius: 16px;
+  background: #12222ded;
+  color: inherit;
+  font: inherit;
+  font-size: 31px;
+  text-align: left;
+}
+#lettoLocalPlayer .playerActions button {
+  display: inline-flex;
+  width: 76px;
+  min-height: 76px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex: 0 0 76px;
+}
+#lettoLocalPlayer .playerPlay { background: #92f2d3; color: #09241d; }
+#lettoLocalPlayer .playerNext:disabled { opacity: .58; }
+.playerNextLabel { color: #c6d3db; font-size: 30px; white-space: nowrap; }
+.playIcon { width: 9px; height: 32px; border-left: 8px solid; border-right: 8px solid; box-sizing: content-box; }
+.isPaused .playIcon, .nextIcon::before {
+  width: 0;
+  height: 0;
+  border: 16px solid transparent;
+  border-left: 26px solid currentColor;
+  border-right: 0;
+}
+.isPaused .playIcon { margin-left: 6px; }
+.nextIcon { display: flex; align-items: center; }
+.nextIcon::before { content: ''; border-width: 13px 0 13px 21px; }
+.nextIcon::after { content: ''; width: 5px; height: 27px; margin-left: 4px; background: currentColor; border-radius: 2px; }
+.captionsIcon { width: 36px; height: 28px; border: 3px solid; border-radius: 5px; box-sizing: border-box; }
+.captionsIcon::before, .captionsIcon::after { content: ''; display: block; height: 3px; margin: 4px auto; background: currentColor; border-radius: 2px; }
+.captionsIcon::before { width: 13px; margin-left: 6px; margin-top: 7px; }
+.captionsIcon::after { width: 20px; }
+#lettoLocalPlayer button:focus, #lettoLocalPlayer button:hover, #lettoLocalPlayer input:focus { outline: 3px solid #92f2d3; outline-offset: 3px; }
+.playerCaption {
+  position: absolute;
+  bottom: 31%;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 78%;
+  padding: 5px 16px;
+  border-radius: 8px;
+  background: #000d;
+  font-size: 47px;
+  text-align: center;
+  white-space: pre-line;
+  pointer-events: none;
+}
+.playerPlaying .playerCaption { bottom: 8%; }
+.playerPlaying .playerControls, .playerPlaying .playerBrand, .playerPlaying .playerShade { visibility: hidden; }
+.playerMenu { position: absolute; bottom: 31%; right: 4.7%; width: 530px; max-height: 63%; overflow: auto; padding: 24px; border: 2px solid #ffffff29; border-radius: 20px; background: #0a161ff7; }
+.playerMenu h3 { margin: 0 0 10px; font-size: 35px; }
+.playerMenu h3:not(:first-child) { margin-top: 20px; }
+#lettoLocalPlayer .playerMenu button { display: block; width: 100%; min-height: 52px; margin: 8px 0; padding: 6px 16px; }
+#lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #92f2d3; color: #92f2d3; }
+.playerMenu p { color: #c6d3db; font-size: 28px; }
+#lettoLocalPlayer [hidden] { display: none; }

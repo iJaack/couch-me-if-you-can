@@ -1,0 +1,460 @@
+"""Trakt selection and retention for Letto's private media cache."""
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import threading
+import tempfile
+import time
+from urllib.parse import quote
+
+from source import key
+from trakt_api import stamp
+from discover import SERVICES
+import cache_subtitles
+from cache_media import SOURCE_LIMIT, matches_movie_runtime, movie_runtime
+
+
+CAP = 30_000_000_000
+FREE = 30_000_000_000
+RETENTION = 7 * 86400
+ID = re.compile(r'(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})')
+REJECTED = re.compile(r'(m-[1-9][0-9]{0,11})-[a-z0-9_]{8}')
+IMDB = re.compile(r'tt[0-9]{7,10}')
+SLUG = re.compile(r'[a-z0-9-]{1,120}')
+
+
+def load(path, default):
+    return json.loads(path.read_text()) if path.is_file() else default
+
+
+def save(path, data):
+    tmp = path.with_suffix(path.suffix+'.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')))
+    os.replace(tmp, path)
+
+
+def paged(get, path):
+    sep = '&' if '?' in path else '?'
+    for page in range(1, 41):
+        batch = get(f'{path}{sep}limit=100&page={page}')
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError('Unverifiable Trakt page')
+        yield from batch
+        if len(batch) < 100:
+            return
+    raise ValueError('Trakt pagination incomplete')
+
+
+def lookup(row):
+    return '|'.join(str(row.get(k) or '') for k in ('slug','season','episode','name'))
+
+
+def episode(show, season, number):
+    trakt = str(show['ids']['trakt'])
+    slug = show['ids'].get('slug', '')
+    identity = f'e-{trakt}-{season}-{number}'
+    if not ID.fullmatch(identity) or not SLUG.fullmatch(slug):
+        raise ValueError('Invalid episode identifier')
+    imdb = show['ids'].get('imdb')
+    return dict(id=identity,kind='series',trakt=int(trakt),slug=slug,name=show['title'][:110],
+                imdb=imdb if isinstance(imdb,str) and IMDB.fullmatch(imdb) else None,
+                season=int(season),episode=int(number))
+
+
+def movie(show):
+    ID_ = 'm-'+str(show['ids']['trakt'])
+    if not ID.fullmatch(ID_):
+        raise ValueError('Invalid film identifier')
+    imdb = show['ids'].get('imdb')
+    return dict(id=ID_,kind='movie',trakt=int(show['ids']['trakt']),name=show['title'][:110],
+                year=show.get('year'),tmdb=show['ids'].get('tmdb'),
+                runtime=movie_runtime(show.get('runtime')),
+                imdb=imdb if isinstance(imdb,str) and IMDB.fullmatch(imdb) else None)
+
+
+def release(value, now):
+    if not isinstance(value, str) or not value:
+        return False
+    if len(value)==10:
+        return value <= dt.datetime.fromtimestamp(now, dt.timezone.utc).date().isoformat()
+    return 0 < stamp(value) <= now
+
+
+def episode_selection(rows, excluded, now, details):
+    items, links = [], {}
+    for row in rows:
+        if not row.get('episode') or not row.get('season'):
+            continue
+        slug = row.get('slug') or ''
+        if not row.get('provider') and SLUG.fullmatch(slug):
+            show = details(f'/shows/{slug}?extended=full')
+        else:
+            name = row['name']
+            candidates = details('/search/show?limit=8&query='+quote(name,safe=''))
+            matches = [x['show'] for x in candidates if key(x['show']['title'])==key(name)]
+            if len(matches) != 1:
+                continue
+            show = matches[0]
+        if show['ids']['trakt'] in excluded:
+            continue
+        item = episode(show,row['season'],row['episode'])
+        info = details(f"/shows/{item['trakt']}/seasons/{item['season']}/episodes/{item['episode']}?extended=full")
+        item['aired'] = release(info.get('first_aired'), now)
+        links[lookup(row)] = item['id']
+        items.append(item)
+    return items,links
+
+
+def next_episode(show, detail, now):
+    current = (show['season'],show['episode'])
+    if not detail:
+        return None
+    episodes = sorted((x for season in detail if season['number']>0
+                       for x in season.get('episodes',[]) if x['number']>0),
+                      key=lambda x:(x['season'],x['number']))
+    after = next((x for x in episodes if (x['season'],x['number'])>current),None)
+    if not after or not release(after.get('first_aired'),now):
+        return None
+    ids = dict(trakt=show['trakt'],imdb=show['imdb'],slug=show['slug'])
+    item = episode(dict(ids=ids,title=show['name']),after['season'],after['number'])
+    item['aired'] = True
+    return item
+
+
+class State:
+    def __init__(self, path, media, now=time.time):
+        self.path,self.media,self.now = Path(path),Path(media),now
+        self.lock = threading.RLock()
+        self.wake = threading.Condition(self.lock)
+        self.downloads = {}
+        self.movie_checks = {}
+        self.movie_repairs = set()
+        self.db = load(self.path, {'items':{},'leases':{},'links':{},'films':[],
+                                  'up':[],'hot':[],'pins':[],'watched':[],'retry':{}})
+
+    def file(self, identity):
+        if not isinstance(identity,str) or not ID.fullmatch(identity):
+            raise ValueError('Invalid media identifier')
+        return self.media/(identity+'.mp4')
+
+    def file_signature(self, identity):
+        path=self.file(identity)
+        try:
+            if not path.is_symlink() and path.is_file():
+                info = path.stat()
+                if info.st_size>0:
+                    return info.st_ino,info.st_size,info.st_mtime_ns
+        except FileNotFoundError:
+            pass
+
+    def ready(self, identity):
+        signature = self.file_signature(identity)
+        if not signature:
+            return False
+        if identity.startswith('m-'):
+            runtime = self.db['items'].get(identity,{}).get('runtime')
+            return self.movie_checks.get(identity)==(signature,runtime)
+        return True
+
+    def live(self):
+        return {v['id'] for v in self.db['leases'].values() if v['until']>self.now()}
+
+    def peers(self):
+        with self.lock:
+            return self.live()
+
+    def persist(self):
+        self.db['leases']={k:v for k,v in self.db['leases'].items() if v['until']>self.now()}
+        if 'episode_sessions' in self.db:
+            self.db['episode_sessions']={k:v for k,v in self.db['episode_sessions'].items() if v['until']>self.now()}
+        save(self.path,self.db)
+
+    def update(self, episodes, links, movies, hot, watched, audits=(), successors=None, *,
+               watchlist_shows=(), complete_feed=True):
+        """Only call after a complete, successful Trakt snapshot."""
+        with self.lock:
+            self.db['items'].update({x['id']:x for x in (*episodes,*movies,*hot,*watchlist_shows)})
+            self.db.update(links=links,up=[x['id'] for x in episodes],films=[x['id'] for x in movies],
+                           watchlist_shows=[x['id'] for x in watchlist_shows],
+                           hot=[x['id'] for x in hot],watched=sorted(watched))
+            if successors is not None:
+                self.db['successors']=successors
+            live,pins=self.live(),set(self.db['pins'])
+            keep=set(self.db['up']+self.db['films']+self.db['watchlist_shows']+self.db['hot'])|pins|live
+            with cache_subtitles.media_lock(self.media):
+                for identity in watched-pins-live:
+                    if identity in self.db['items'] and self.file_signature(identity):
+                        self.remove_media(identity)
+                for identity,signature,runtime,valid,duration in audits:
+                    if identity not in self.db['items'] or self.file_signature(identity)!=signature:
+                        continue
+                    self.db['items'][identity]['runtime'] = runtime
+                    if valid:
+                        self.movie_checks[identity] = signature,runtime
+                    elif identity not in live:
+                        self.quarantine_movie(identity,duration)
+                if complete_feed:
+                    now=self.now()
+                    self.expire_off_queue(keep,now)
+                    self.expire_rejected(now)
+                else:
+                    # A missing Up Next snapshot breaks the observed absence streak.
+                    self.db.pop('off_queue_since',None)
+            for identity in self.db['items'].keys()-keep:
+                if not self.file_signature(identity):
+                    del self.db['items'][identity]
+                    self.db['retry'].pop(identity,None)
+            self.persist()
+
+    def remove_media(self, identity):
+        video = self.file(identity)
+        video.unlink()
+        for code in cache_subtitles.CODES:
+            cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
+        self.movie_checks.pop(identity,None)
+
+    def expire_off_queue(self, keep, now):
+        previous=self.db.get('off_queue_since',{})
+        pending={}
+        for identity in self.db['items'].keys()-keep-self.downloads.keys():
+            if not self.file_signature(identity):
+                continue
+            since=min(previous.get(identity,now),now)
+            if now-since<RETENTION:
+                pending[identity]=since
+            else:
+                self.remove_media(identity)
+                print('Cache expired off-queue video',identity,flush=True)
+        self.db['off_queue_since']=pending
+
+    def expire_rejected(self, now):
+        directory=self.media.parent/'rejected'
+        if directory.is_symlink() or not directory.is_dir():
+            return
+        for folder in directory.iterdir():
+            entry=REJECTED.fullmatch(folder.name)
+            if not entry or folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                if now-folder.stat().st_mtime<RETENTION:
+                    continue
+                video=folder/(entry[1]+'.mp4')
+                expected={video}|{cache_subtitles.sidecar(video,code) for code in cache_subtitles.CODES}
+                contents=list(folder.iterdir())
+                if any(path not in expected or path.is_symlink() or not path.is_file() for path in contents):
+                    continue
+                for path in contents:
+                    path.unlink()
+                folder.rmdir()
+                print('Cache expired quarantined movie',entry[1],flush=True)
+            except OSError as error:
+                print('Cache quarantine cleanup deferred',type(error).__name__,flush=True)
+
+    def ordered(self):
+        blocked=set(self.db['watched'])-set(self.db['pins'])
+        repairs = [i for i in self.db['films'] if i in self.movie_repairs]
+        ordered = dict.fromkeys(self.db['hot']+self.db['up']+repairs+self.db['films']+
+                                self.db.get('watchlist_shows',[])+self.db['pins'])
+        return [i for i in ordered if i not in blocked and self.db['items'][i].get('aired')
+                and self.db['items'][i].get('imdb')
+                and (not i.startswith('m-') or movie_runtime(self.db['items'][i].get('runtime')))]
+
+    def task(self, prefer_movies=False):
+        with self.lock:
+            ordered = self.ordered()
+            if prefer_movies:
+                ordered.sort(key=lambda i: self.db['items'][i]['kind'] != 'movie')
+            for i in ordered:
+                if i not in self.downloads and not self.file_signature(i) and abs(self.db['retry'].get(i,0))<=self.now():
+                    return self.db['items'][i].copy()
+
+    def take(self, prefer_movies=False):
+        with self.lock:
+            item = self.task(prefer_movies)
+            if item:
+                self.downloads[item['id']] = 0
+            return item
+
+    def should_stop(self, identity, prioritize_next=True):
+        with self.lock:
+            if identity not in self.ordered():
+                return True
+            if not prioritize_next or identity in self.db['hot']:
+                return False
+            todo = self.task()
+            return bool(todo and todo['id']!=identity and todo['id'] in self.db['hot'])
+
+    def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            film = identity.startswith('m-')
+            runtime = self.db['items'].get(identity,{}).get('runtime')
+            if self.should_stop(identity, prioritize_next) or self.file_signature(identity):
+                return False
+            if film and (duration is None or not matches_movie_runtime(runtime,duration)):
+                return False
+            video = self.file(identity)
+            os.replace(staged,video)
+            if film:
+                self.movie_checks[identity] = self.file_signature(identity),runtime
+                self.movie_repairs.discard(identity)
+            for code in cache_subtitles.CODES:
+                if captions and code in captions:
+                    try:
+                        os.replace(captions[code],cache_subtitles.sidecar(video,code))
+                    except OSError:
+                        print('Cache subtitle deferred',identity,code,flush=True)
+            return True
+
+    def quarantine_movie(self, identity, duration):
+        directory = self.media.parent/'rejected'
+        if directory.is_symlink():
+            raise ValueError('Unsafe rejected cache directory')
+        directory.mkdir(mode=0o700,exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix=identity+'-',dir=directory))
+        video = self.file(identity)
+        video.replace(target/video.name)
+        for code in cache_subtitles.CODES:
+            sidecar = cache_subtitles.sidecar(video,code)
+            if sidecar.exists():
+                sidecar.replace(target/sidecar.name)
+        self.movie_checks.pop(identity,None)
+        self.db['retry'].pop(identity,None)
+        self.movie_repairs.add(identity)
+        print('Cache quarantined movie',identity,round(duration),'seconds',flush=True)
+
+    def claim(self, identity, session, action):
+        with self.lock:
+            if action=='complete':
+                return self.complete(identity,session)
+            if identity not in self.db['items']:
+                return False
+            if action=='pin':
+                if identity in self.db['pins']:
+                    self.db['pins'].remove(identity)
+                else:
+                    self.db['pins'].append(identity)
+                    self.db.get('off_queue_since',{}).pop(identity,None)
+            elif action=='start':
+                if not self.ready(identity):
+                    return False
+                self.db['leases'][session]={'id':identity,'until':self.now()+150}
+                self.db.get('off_queue_since',{}).pop(identity,None)
+                if identity.startswith('e-'):
+                    self.db.setdefault('episode_sessions',{})[session]={'id':identity,'until':self.now()+2*86400}
+            else:
+                lease=self.db['leases'].get(session)
+                if not lease or lease['id']!=identity:
+                    return False
+                if action=='stop':
+                    self.db['leases'].pop(session,None)
+                elif action=='heartbeat':
+                    lease['until']=self.now()+150
+                else:
+                    return False
+            self.persist()
+            if action!='heartbeat':
+                self.wake.notify_all()
+            return True
+
+    def complete(self, identity, session):
+        receipts=self.db.setdefault('completed',{})
+        if session in receipts:
+            return receipts[session]['id']==identity
+        play=self.db.get('episode_sessions',{}).get(session)
+        if not play or play['id']!=identity or play['until']<=self.now():
+            return False
+        receipts[session]={'id':identity,'at':int(self.now())}
+        self.persist()
+        return True
+
+    def pending_completions(self):
+        with self.lock:
+            return [(session,receipt.copy()) for session,receipt in self.db.get('completed',{}).items()
+                    if not receipt.get('confirmed')]
+
+    def confirm_completion(self, session):
+        with self.lock:
+            self.db['completed'][session]['confirmed']=True
+            self.db['refresh_needed']=True
+            self.persist()
+
+    def refresh_complete(self):
+        with self.lock:
+            self.db.pop('refresh_needed',None)
+            self.db['completed']={session:receipt for session,receipt in self.db.get('completed',{}).items()
+                                  if not receipt.get('confirmed') or self.now()-receipt['at']<7*86400}
+            self.persist()
+
+    def finish(self, identity, retry=0):
+        with self.lock:
+            self.downloads.pop(identity,None)
+            if retry and identity in self.db['items']:
+                self.db['retry'][identity]=(self.now()+abs(retry))*(1 if retry>0 else -1)
+            else:
+                self.db['retry'].pop(identity,None)
+            self.persist()
+            self.wake.notify_all()
+
+    def status(self, identity):
+        item=self.db['items'][identity]
+        if self.ready(identity):
+            return 'Ready'
+        if (not item.get('imdb') or not item.get('aired') or self.db['retry'].get(identity,0)>self.now()
+                or (identity.startswith('m-') and not movie_runtime(item.get('runtime')))):
+            return 'Source unavailable'
+        return 'Queued'
+
+    def public(self):
+        with self.lock:
+            statuses = {}
+            for identity in self.db['items']:
+                status = self.status(identity)
+                item = {'status':status,'pinned':identity in self.db['pins']}
+                if status=='Ready':
+                    video = self.file(identity)
+                    item['subtitles'] = [code for code in cache_subtitles.CODES
+                                         if cache_subtitles.sidecar(video,code).is_file()
+                                         and not cache_subtitles.sidecar(video,code).is_symlink()]
+                statuses[identity] = item
+            films=[]
+            for identity in self.db['films']:
+                item=self.db['items'][identity]
+                provider,_,target=(item.get('offer') or '').partition(':')
+                listed=item.get('aired') and provider in SERVICES.values()
+                if self.ready(identity) or listed:
+                    films.append(dict(id=identity,name=item['name'],year=item.get('year'),
+                                      service=provider if listed else None,
+                                      providerId=target if listed else None))
+            pins=[dict(id=i,name=self.db['items'][i]['name'],year=self.db['items'][i].get('year'),
+                       season=self.db['items'][i].get('season'),episode=self.db['items'][i].get('episode'))
+                  for i in self.db['pins']]
+            premieres=[{key:self.db['items'][identity][key] for key in ('id','name','slug','season','episode')}
+                       for identity in self.db.get('watchlist_shows',[])]
+            successors={}
+            for identity,next_item in self.db.get('successors',{}).items():
+                target=next_item['id']
+                status=statuses.get(target,{}).get('status','Source unavailable')
+                successors[identity]=dict(next_item,status=status)
+            return dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
+                        items=statuses,next=successors)
+
+    def budget(self, temporary_bytes, outputs, work):
+        cached=sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())
+        return cached+outputs*SOURCE_LIMIT<=CAP and shutil.disk_usage(work).free-temporary_bytes>=FREE
+
+    def download_budget(self, identity, incoming, work):
+        with self.lock:
+            reservations={key:size for key,size in self.downloads.items() if size}
+            if incoming:
+                reservations[identity]=incoming
+            # A committed video already counts toward cached bytes until its worker finishes.
+            outputs=sum(not self.file_signature(key) for key in reservations)
+            if not self.budget(sum(reservations.values()),outputs,work):
+                return False
+            if incoming:
+                self.downloads[identity] = incoming
+            return True

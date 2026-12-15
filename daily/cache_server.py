@@ -1,0 +1,490 @@
+"""Private LAN control for the existing Caddy and Stremio playback path."""
+
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import cache_media
+import cache_policy as policy
+from corner_feed import CornerFeed
+import discover
+import trakt_api
+from stremio_sources import torrentio_endpoint
+
+
+ROOT = Path(__file__).resolve().parent
+RECHECK = 300
+
+
+class Service:
+    def __init__(self, base, config):
+        self.base = base
+        self.lan = config['lan']
+        self.clients = config['clients']
+        self.token = config['token']
+        if (not self.clients or len(self.clients)>20 or
+                not all(ipaddress.IPv4Address(x).is_private for x in [self.lan]+self.clients)
+                or not re.fullmatch(r'[0-9a-f]{48}',self.token)):
+            raise ValueError('Invalid cache listener configuration')
+        self.prefix = '/'+self.token
+        self.directory = base/'media-cache'
+        self.media = self.directory/'media'
+        self.work = self.directory/'work'
+        for path in (self.directory,self.media,self.work):
+            if path.is_symlink():
+                raise ValueError('Unsafe cache directory')
+            path.mkdir(mode=0o700,exist_ok=True)
+        self.state = policy.State(self.directory/'state.json',self.media)
+        config = policy.load(base/'stremio-up.json',{})
+        self.addon = torrentio_endpoint(config,('italian','english'))
+        if not self.addon:
+            raise ValueError('Missing configured Torrentio source')
+        self.stop = threading.Event()
+        self.corner = CornerFeed(self.work,self.stop)
+        self.trakt_ok = threading.Event()
+        self.condition = threading.Event()
+        self.account_wake = threading.Event()
+        self.last_home_trigger = 0
+        self.home_lock = threading.Lock()
+        self.search_lock = threading.Lock()
+        self.search_cache = {}
+        self.offers_cache = {}
+        self.search_pool = ThreadPoolExecutor(max_workers=5)
+        self.sync_guard = threading.Lock()
+        self.details={}
+        self.offers={}
+
+    def reader(self):
+        with (self.base/'job.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            return trakt_api.reader()
+
+    def details_for(self, get, path):
+        now = time.time()
+        if path not in self.details or self.details[path][0]<=now:
+            result = get(path)
+            self.details[path] = (now+3600,result)
+        return self.details[path][1]
+
+    def film_offer(self,item,now):
+        tmdb=item.get('tmdb')
+        if not item.get('aired') or type(tmdb) is not int or tmdb<=0:
+            return None
+        until,existing=self.offers.get(tmdb,(0,None))
+        if until>now:
+            return existing
+        choices=discover.lookup(tmdb,'movie')
+        # Prefer exact IDs when the catalog supplies them. The lookup excludes
+        # rent and buy offers, and already limits results to Italy.
+        offer=sorted(choices or [],key=lambda value:':' not in value)[0] if choices else None
+        self.offers[tmdb]=(now+(3600 if offer else 900),offer)
+        return offer
+
+    def audit_movies(self, movies, get):
+        audits = []
+        for item in movies.values():
+            identity = item['id']
+            if item['kind']!='movie':
+                continue
+            with self.state.lock:
+                signature = self.state.file_signature(identity)
+                previous = self.state.movie_checks.get(identity)
+            if not signature:
+                continue
+            runtime = item.get('runtime')
+            if not runtime:
+                try:
+                    detail = self.details_for(get,f"/movies/{item['trakt']}?extended=full")
+                    runtime = policy.movie_runtime(detail.get('runtime'))
+                except Exception:
+                    continue
+            if not runtime or previous==(signature,runtime):
+                continue
+            try:
+                valid,duration = cache_media.verify_cached_movie(self.state.file(identity),runtime,self.stop.is_set)
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                continue
+            audits.append((identity,signature,runtime,valid,duration))
+        return audits
+
+    def sync(self):
+        if not self.sync_guard.acquire(blocking=False):
+            return
+        try:
+            get = self.reader()
+            now = time.time()
+            excluded = trakt_api.exclusions(get)
+            feed = policy.load(self.base/'daily.json',{})
+            episodes,links = policy.episode_selection(
+                feed.get('up',[]), excluded, now, lambda p:self.details_for(get,p))
+            seen = set()
+            films = []
+            for record in policy.paged(get,'/sync/watchlist/movies?extended=full'):
+                item = policy.movie(record['movie'])
+                if item['id'] not in seen:
+                    item['aired'] = policy.release(record['movie'].get('released'),now)
+                    seen.add(item['id'])
+                    films.append(item)
+            saved_shows = {}
+            for record in policy.paged(get,'/sync/watchlist/shows?extended=full'):
+                show = record['show']
+                if show['ids']['trakt'] in excluded:
+                    continue
+                first_aired = show.get('first_aired')
+                if first_aired and not policy.release(first_aired,now):
+                    continue
+                item = policy.episode(show,1,1)
+                saved_shows[item['id']] = item
+            with self.state.lock:
+                before = self.state.db['items'].copy()
+                active = self.state.live()
+            viewing = [v for i,v in before.items() if i in active and v['kind']=='series']
+            for record in get('/sync/playback/episodes?limit=20'):
+                episode = record.get('episode')
+                if (episode and now-30*60<=trakt_api.stamp(record.get('paused_at'))<=now
+                        and 0 < float(record['progress']) < 100 and episode['season']>0):
+                    viewing.append(policy.episode(record['show'],episode['season'],episode['number']))
+            hot = []
+            successors = {}
+            for current in viewing:
+                if current['trakt'] in excluded:
+                    continue
+                seasons = self.details_for(get,f"/shows/{current['trakt']}/seasons?extended=episodes,full")
+                item = policy.next_episode(current,seasons,now)
+                if item:
+                    hot.append(item)
+                    successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
+            # Complete history reads are mandatory before any deletion.
+            watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}
+            all_items = {**before,**{x['id']:x for x in episodes+hot},**saved_shows}
+            by_show = {}
+            for item in all_items.values():
+                if item['kind']=='series':
+                    by_show.setdefault(item['trakt'],[]).append(item)
+            for show_id,items in by_show.items():
+                progress = get(f'/shows/{show_id}/progress/watched?specials=false&count_specials=false')
+                watched.update(item['id'] for item in items if trakt_api.completed(
+                    progress,dict(season=item['season'],number=item['episode'])))
+            premieres = []
+            for identity,item in saved_shows.items():
+                if identity in watched:
+                    continue
+                try:
+                    detail = self.details_for(get,f"/shows/{item['trakt']}/seasons/1/episodes/1?extended=full")
+                except trakt_api.Unavailable as error:
+                    if str(error)=='HTTP 404':
+                        continue
+                    raise
+                if policy.release(detail.get('first_aired'),now):
+                    premieres.append(dict(item,aired=True))
+            premiere_ids = {item['trakt'] for item in premieres}
+            episodes = [item for item in episodes if item['trakt'] not in premiere_ids]
+            films = [f for f in films if f['id'] not in watched]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                offers=pool.map(lambda item:self.film_offer(item,now),films)
+                for item,offer in zip(films,offers):
+                    item['offer']=offer
+            hot = [x for x in hot if x['id'] not in watched]
+            audits = self.audit_movies({**before,**{f['id']:f for f in films}},get)
+            with self.state.wake:
+                self.state.update(episodes,links,films,hot,watched,audits,successors,
+                                  watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list))
+                self.trakt_ok.set()
+                self.state.wake.notify_all()
+            print('Cache sync',len(episodes),'episodes',len(films),'movies',flush=True)
+        except Exception as error:
+            # Provider failures must never turn into evidence that a file is watched.
+            self.trakt_ok.clear()
+            print('Cache sync deferred',type(error).__name__,flush=True)
+        finally:
+            self.sync_guard.release()
+
+    def event(self,data):
+        if not isinstance(data,dict):
+            return False
+        identity,session,action = (data.get(k) for k in ('id','session','action'))
+        if (not isinstance(identity,str) or not policy.ID.fullmatch(identity) or
+                not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
+                action not in ('start','stop','heartbeat','pin','complete')):
+            return False
+        ok=self.state.claim(identity,session,action)
+        if ok and action in ('start','stop','pin'):
+            self.condition.set()
+        if ok and action=='complete':
+            self.account_wake.set()
+        return ok
+
+    def home(self):
+        with self.home_lock:
+            now=time.monotonic()
+            if now-self.last_home_trigger>=10:
+                self.last_home_trigger=now
+                self.account_wake.set()
+
+    def account(self):
+        from refresh import event_refresh
+        check_home=False
+        retry_at=0
+        while not self.stop.is_set():
+            pending=self.state.pending_completions()
+            needed=self.state.db.get('refresh_needed')
+            if check_home or pending or needed:
+                if time.monotonic()>=retry_at:
+                    try:
+                        if pending:
+                            get=self.reader()
+                            for session,receipt in pending:
+                                _,show,season,episode=receipt['id'].split('-')
+                                trakt_api.record_episode(get,int(show),int(season),int(episode),receipt['at'])
+                                self.state.confirm_completion(session)
+                                needed=True
+                        if check_home or needed:
+                            updated=event_refresh(force=bool(needed))
+                            self.state.refresh_complete()
+                            if needed or updated:self.condition.set()
+                        check_home=False
+                    except Exception as error:
+                        print('Trakt event deferred',type(error).__name__,flush=True)
+                        retry_at=time.monotonic()+RECHECK
+            timeout=max(0,retry_at-time.monotonic()) if check_home or pending or needed else None
+            signalled=self.account_wake.wait(timeout)
+            if signalled:
+                self.account_wake.clear()
+                check_home=True
+
+    def search(self, query, availability=False):
+        with self.search_lock:
+            asked=time.monotonic()
+            self.search_cache={k:v for k,v in self.search_cache.items() if asked<v[0]}
+            key=query.casefold()
+            if key not in self.search_cache:
+                get=self.reader()
+                rows=get('/search/movie,show?'+urlencode(dict(query=query,limit=15,extended='images')))
+                candidates=discover.search_titles(rows)
+                if len(self.search_cache)>=32:self.search_cache.pop(next(iter(self.search_cache)))
+                self.search_cache[key]=(asked+300,candidates)
+            candidates=self.search_cache[key][1]
+        if availability:
+            candidates=list(self.search_pool.map(self.title_availability,candidates))
+        with self.state.lock:
+            db=self.state.db
+            ready={}
+            for identity in dict.fromkeys(db['up']+list(db['items'])):
+                item=db['items'][identity]
+                lookup=('movie' if item['kind']=='movie' else 'show',item['trakt'])
+                if lookup not in ready and self.state.ready(identity):
+                    ready[lookup]={k:item[k] for k in ('id','season','episode') if k in item}
+        return [dict(row,cached=ready.get((row['type'],row['trakt']))) for row in candidates]
+
+    def title_availability(self, row):
+        key=(row['type'],row['tmdb'])
+        if not row['tmdb']:return dict(row,offers=None)
+        until,offers=self.offers_cache.get(key,(0,None))
+        now=time.monotonic()
+        if until<=now:
+            offers=discover.lookup(row['tmdb'],'tv' if row['type']=='show' else 'movie')
+            with self.search_lock:
+                if len(self.offers_cache)>=256:self.offers_cache.pop(next(iter(self.offers_cache)))
+                self.offers_cache[key]=(now+(900 if offers is not None else 60),offers)
+        return dict(row,offers=offers)
+
+    def plan(self):
+        while not self.stop.is_set():
+            self.condition.clear()
+            self.sync()
+            self.condition.wait(RECHECK)
+
+    def download(self, ports, prefer_movies=False, prioritize_next=True):
+        while not self.stop.is_set():
+            with self.state.wake:
+                if self.stop.is_set():
+                    return
+                item = self.state.take(prefer_movies) if self.trakt_ok.is_set() else None
+                if not item:
+                    self.state.wake.wait(30)
+                    continue
+            identity=item['id']
+            def interrupted():
+                return (self.stop.is_set() or not self.trakt_ok.is_set()
+                        or self.state.should_stop(identity,prioritize_next))
+            retry = 0
+            try:
+                print('Cache download',identity,'port',ports[0],flush=True)
+                cache_media.acquire(item,self.addon,self.work,
+                    lambda path,captions,duration:self.state.commit(identity,path,prioritize_next,captions,duration),interrupted,
+                    lambda size:self.state.download_budget(identity,size,self.work),bool(self.state.peers()),ports)
+            except cache_media.Interrupted:
+                pass
+            except cache_media.WaitingForSpace:
+                retry = -900
+            except cache_media.EngineBusy:
+                retry = -60
+            except Exception as error:
+                retry = 3600
+                reason=str(error) if isinstance(error,cache_media.Unavailable) else type(error).__name__
+                print('Cache source deferred',identity,reason,flush=True)
+            else:
+                print('Cache ready',identity,flush=True)
+            finally:
+                self.state.finish(identity,retry)
+
+    def handler(self):
+        service=self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                return
+
+            def reply(self,status,data=None,content_type='application/json'):
+                body=data if isinstance(data,bytes) else b''
+                if data is not None and not isinstance(data,bytes):
+                    body=json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header('Content-Type',content_type)
+                self.send_header('Content-Length',str(len(body)))
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Access-Control-Allow-Origin','*')
+                self.send_header('Access-Control-Allow-Methods','GET,POST,OPTIONS')
+                self.send_header('Access-Control-Allow-Headers','Content-Type')
+                self.end_headers()
+                if body:
+                    try:
+                        self.wfile.write(body)
+                    except (BrokenPipeError,ConnectionResetError):
+                        pass
+
+            def do_OPTIONS(self):
+                self.reply(204 if self.path.startswith(service.prefix+'/api/') else 404)
+
+            def do_GET(self):
+                if self.path==service.prefix+'/api/state':
+                    data=service.state.public()
+                    data['feed']=policy.load(service.base/'delivered.json','')
+                    data['corner']=True
+                    self.reply(200,data)
+                elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/corner/frame':
+                    frame=service.corner.frame()
+                    if frame:
+                        self.reply(200,frame,'image/jpeg')
+                    else:
+                        self.reply(503)
+                elif len(self.path)<=2048 and urlsplit(self.path).path==service.prefix+'/api/search':
+                    params=parse_qs(urlsplit(self.path).query)
+                    query=' '.join(params.get('q',[''])[0].split())
+                    if not 2<=len(query)<=80 or any(ord(c)<32 for c in query):
+                        self.reply(400)
+                        return
+                    try:self.reply(200,{'titles':service.search(query,params.get('availability')==['1'])})
+                    except (OSError,ValueError,TypeError,KeyError,trakt_api.Unavailable):self.reply(503)
+                else:
+                    self.reply(404)
+
+            def do_POST(self):
+                if self.path==service.prefix+'/api/home':
+                    service.home()
+                    self.reply(200,{'ok':True})
+                    return
+                if self.path!=service.prefix+'/api/event':
+                    self.reply(404)
+                    return
+                try:
+                    size=int(self.headers.get('Content-Length','0'))
+                    if not 0<size<=2048:
+                        raise ValueError('Invalid payload')
+                    self.connection.settimeout(4)
+                    event=json.loads(self.rfile.read(size))
+                    self.reply(200,{'ok':service.event(event)})
+                except (ValueError,OSError):
+                    self.reply(400)
+        return Handler
+
+    def caddyfile(self):
+        clients=' '.join(sorted(set(self.clients+[self.lan])))
+        return f"""{{
+ admin off
+ auto_https off
+ persist_config off
+}}
+:19187 {{
+ bind {self.lan}
+ @allowed {{
+   remote_ip {clients}
+ }}
+ handle @allowed {{
+   handle_path {self.prefix}/media/* {{
+     root * "{self.media}"
+     header Cache-Control no-store
+     header Access-Control-Allow-Origin *
+     file_server
+   }}
+   handle {self.prefix}/api/* {{
+     reverse_proxy 127.0.0.1:19186
+   }}
+   handle {{
+     respond 404
+   }}
+ }}
+ handle {{
+   respond 404
+ }}
+}}
+"""
+
+    def run(self):
+        http=ThreadingHTTPServer(('127.0.0.1',19186),self.handler())
+        cfg=self.directory/'Caddyfile'
+        cfg.write_text(self.caddyfile())
+        background=[threading.Thread(target=http.serve_forever,daemon=True),
+                    threading.Thread(target=self.plan,daemon=True),
+                    threading.Thread(target=self.account,daemon=True)]
+        for index,ports in enumerate(cache_media.PORT_PAIRS):
+            movies_first = index >= len(cache_media.PORT_PAIRS)//2
+            background.append(threading.Thread(target=self.download,args=(ports,movies_first,index==0),daemon=True))
+        for thread in background:
+            thread.start()
+        with subprocess.Popen(['/opt/homebrew/bin/caddy','run','--config',str(cfg),'--adapter','caddyfile'],
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as caddy:
+            try:
+                while caddy.poll() is None and not self.stop.wait(2):
+                    if not all(t.is_alive() for t in background):
+                        raise RuntimeError('Cache worker stopped')
+                if not self.stop.is_set():
+                    raise RuntimeError('Cache listener stopped')
+            finally:
+                self.stop.set()
+                self.corner.join()
+                self.condition.set()
+                self.account_wake.set()
+                with self.state.wake:
+                    self.state.wake.notify_all()
+                http.shutdown()
+                if caddy.poll() is None:
+                    caddy.terminate()
+                for thread in background:
+                    thread.join(timeout=10)
+                self.search_pool.shutdown(wait=False)
+
+
+def main():
+    os.umask(0o077)
+    conf=policy.load(ROOT/'lan-cache.json',None)
+    if not conf:
+        return
+    service=Service(ROOT,conf)
+    signal.signal(signal.SIGTERM,lambda *_:service.stop.set())
+    signal.signal(signal.SIGINT,lambda *_:service.stop.set())
+    service.run()
+
+
+if __name__=='__main__':
+    main()
