@@ -83,7 +83,7 @@ A general-purpose companion setup guide for Trakt authorization, the cache direc
 
 ## Publishing a release
 
-GitHub Actions runs the backend checks and builds the public IPKs on pull requests and pushes to `main`. To publish a ready build, set the version in `daily/app/appinfo.json`, push the tested commit, and push a matching tag such as `v1.2.21`. The tag workflow verifies the version, rebuilds both public IPKs and publishes them with `SHA256SUMS.txt` as a GitHub prerelease.
+GitHub Actions runs the backend checks and builds the public IPKs on pull requests and pushes to `main`. To publish a ready build, set the version in `daily/app/appinfo.json`, push the tested commit, and push a matching tag such as `v1.2.21`. The tag workflow verifies the version, rebuilds both public IPKs and publishes them with `SHA256SUMS.txt` as the latest GitHub release.
 
 ## License
 

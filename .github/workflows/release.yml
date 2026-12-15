@@ -67,7 +67,7 @@ jobs:
         with:
           name: tv-hub-release
           path: dist
-      - name: Publish the prerelease
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -76,4 +76,4 @@ jobs:
           cd dist
           sha256sum --check SHA256SUMS.txt
           gh release create "$RELEASE_TAG" io.github.ijaack.tvhub*.ipk SHA256SUMS.txt \
-            --verify-tag --title "TV Hub ${RELEASE_TAG#v}" --generate-notes --prerelease
+            --verify-tag --title "TV Hub ${RELEASE_TAG#v}" --generate-notes --latest
