@@ -89,7 +89,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   function savePosition() {
     if (!cacheId) return;
-    if (video.ended) { resume.clear(cacheId); return; }
+    if (completionSent || video.ended) { resume.clear(cacheId); return; }
     if (!resumeLoaded || !isFinite(video.currentTime) || !isFinite(video.duration) || video.duration<=0) return;
     lastCheckpoint = Date.now();
     if (video.currentTime>=video.duration || video.currentTime<0.25) {
@@ -314,6 +314,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     }
   }
 
+  function completeEpisode() {
+    if (!titleKey || !episodeActions || !started || seekedToEnd || completionSent) return;
+    completionSent=true;
+    resume.clear(cacheId);
+    episodeActions.complete();
+  }
+
   function onVisibility() {
     if (document.hidden) close();
   }
@@ -359,7 +366,11 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   if(audioTracks&&audioTracks.addEventListener)audioTracks.addEventListener('addtrack',restoreAudio);
   video.addEventListener('playing',function () { started=true;restoreAudio(); display(); showControls(); });
   video.addEventListener('timeupdate',function () {
-    if (started && !closed && Date.now()-lastCheckpoint>=5000) savePosition();
+    if (!closed && started) {
+      var remaining=video.duration-video.currentTime;
+      if (!video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=10) completeEpisode();
+      if (!completionSent && Date.now()-lastCheckpoint>=5000) savePosition();
+    }
     display();
   });
   video.addEventListener('loadedmetadata',function () { loadPosition();restoreAudio(); display(); });
@@ -368,10 +379,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('ended',function () {
     if(closed)return;
     savePosition();display();showControls();
-    if(episodeActions && started && video.ended && !seekedToEnd && !completionSent){
-      completionSent=true;
-      episodeActions.complete();
-    }
+    if(video.ended)completeEpisode();
     if(!next.disabled)next.focus();
   });
   video.addEventListener('error',failed);
