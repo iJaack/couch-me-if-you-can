@@ -9,11 +9,12 @@ class API(unittest.TestCase):
   self.events=[event(2,'2026-12-10')]
   self.hidden=[];self.paused=[]
   self.dropped=[]
+  self.watched=[]
   self.progress=dict(next_episode=dict(season=2,number=4),seasons=[dict(number=1,episodes=[dict(number=2)]),dict(number=2,episodes=[dict(number=1)])])
  def get(self,path):
   if path.startswith('/users/me/history'):return self.events
   if path.startswith('/users/hidden/'):return self.dropped if '/dropped?' in path else self.hidden
-  if path.startswith('/sync/watched/'):return []
+  if path.startswith('/sync/watched/'):return self.watched
   if '/seasons/' in path:return dict(season=2,number=1,first_aired='2026-03-10T00:00:00Z')
   if path.startswith('/sync/playback'):return self.paused
   if path.startswith('/shows/1/progress/'):return self.progress
@@ -32,6 +33,13 @@ class API(unittest.TestCase):
   self.paused=[dict(show=show,episode=dict(season=1,number=2),paused_at='2026-12-12T12:00:00Z',progress=17)]
   self.assertEqual(self.queue()[0]['episode'],4)
  def test_finished(self):
+  self.progress['next_episode']=None
+  self.assertFalse(self.queue())
+ def test_rewatches_do_not_hide_an_unfinished_show_outside_recent_history(self):
+  self.events=[dict(movie={'ids':{'slug':'demo-film'}})]
+  self.watched=[dict(show=dict(show, aired_episodes=5), plays=5,
+                     last_watched_at='2026-12-09T12:00:00Z')]
+  self.assertEqual(self.queue()[0]['episode'],4)
   self.progress['next_episode']=None
   self.assertFalse(self.queue())
  def test_again(self):

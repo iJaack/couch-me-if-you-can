@@ -182,15 +182,15 @@ def collect(get,now,prior=()):
         played[key]=max(played.get(key,0),stamp(event['watched_at']))
         if sid not in shows or stamp(event['watched_at'])>stamp(shows[sid]['watched_at']):shows[sid]=event
     hidden=exclusions(get)
-    # A bulk log may fill the history page with one show. Include other unfinished series.
+    # A bulk log may fill the history page with one show. Consider other watched
+    # series too. Play totals include rewatches, so use episode progress below.
     for record in get('/sync/watched/shows?limit=250'):
         show=record['show'];sid=int(show['ids']['trakt'])
         slug=show['ids'].get('slug')
         if slug and sid not in hidden and stamp(record['last_watched_at'])>now-180*86400:
             counts[slug]=max(counts[slug],min(int(record['plays']),5))
         if sid in shows or sid in hidden:continue
-        if record['plays']<(show.get('aired_episodes') or 0):
-            shows[sid]=dict(show=show,watched_at=record['last_watched_at'])
+        shows[sid]=dict(show=show,watched_at=record['last_watched_at'])
     paused={}
     for x in get('/sync/playback?limit=100'):
         if not x.get('episode') or not 0<float(x['progress'])<100:continue
