@@ -1,0 +1,79 @@
+name: Build and release TV Hub
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python -c 'import json; print(json.load(open("daily/app/appinfo.json"))["version"])')"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$RELEASE_TAG" = "v$version"
+      - name: Install build dependencies
+        run: |
+          python -m pip install Pillow==11.3.0
+          npm install --global @webos-tools/cli@3.2.6
+      - name: Run checks
+        run: |
+          python -B -m unittest discover -s daily
+          for file in daily/app/*.js daily/corner/*.js daily/receive.js; do node --check "$file"; done
+      - name: Build public packages and checksums
+        run: |
+          python -B webos/build.py --output dist
+          cd dist
+          sha256sum io.github.ijaack.tvhub*.ipk > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 2
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref_type == 'tag'
+        with:
+          name: tv-hub-release
+          path: |
+            dist/io.github.ijaack.tvhub*.ipk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tv-hub-release
+          path: dist
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" io.github.ijaack.tvhub*.ipk SHA256SUMS.txt \
+            --verify-tag --title "TV Hub ${RELEASE_TAG#v}" --generate-notes --prerelease

@@ -7,6 +7,9 @@
 !/LICENSES/
 !/daily/
 !/webos/
+!/.github/
+/.github/*
+!/.github/workflows/
 
 /daily/*
 !/daily/*.py
