@@ -22,6 +22,9 @@ FFMPEG = '/opt/homebrew/bin/ffmpeg'
 FFPROBE = '/opt/homebrew/bin/ffprobe'
 SOURCE_LIMIT = 2_500_000_000
 CACHE_RATE = 8 * 1024**2
+SOURCE_TRIALS = 6
+TRIAL_MIN_SPEED = 128 * 1024
+TRIAL_SPEED_WINDOW = 35
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
 ENGINE_PRELOAD = r"""const {EventEmitter}=require('events');
@@ -227,7 +230,7 @@ def select(item, streams):
             rank = (languages==2,digital,avc,int(peers[1]),int(quality[1]),-length)
         else:
             rank = (languages,avc,int(quality[1]),int(peers[1]),-length)
-        choices.append((rank,info_hash,index,int(length)))
+        choices.append((rank,info_hash.lower(),index,int(length)))
     ranked=sorted(choices,reverse=True)
     sources=set()
     distinct=[]
@@ -318,9 +321,20 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
         raise Interrupted()
     attempted = False
     runtime_mismatch = False
+    fastest_partial = None
+    shortest_estimate = math.inf
+    choices = choices[:SOURCE_TRIALS]
     with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
         trial = Path(directory)
-        for _, info_hash, index, length in choices[:3]:
+        for choice in [*choices, None]:
+            fallback = choice is None
+            if fallback:
+                if fastest_partial is None:
+                    break
+                choice = fastest_partial
+            if interrupted():
+                raise Interrupted()
+            _, info_hash, index, length = choice
             maxsize = min(SOURCE_LIMIT, length + 70_000_000)
             if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
                 continue
@@ -351,21 +365,27 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                 try:
                     engine_ready(process, ports[0], interrupted)
                     url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
+                    timeout = 5400 if fallback else 1800
+                    minimum_speed = 16384 if fallback else TRIAL_MIN_SPEED
+                    speed_window = 75 if fallback else TRIAL_SPEED_WINDOW
                     cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
-                           '--max-time', '1800', '--speed-limit', '16384', '--speed-time', '75',
+                           '--max-time', str(timeout), '--speed-limit', str(minimum_speed),
+                           '--speed-time', str(speed_window),
                            '--max-filesize', str(maxsize), '--limit-rate',
                            str(CACHE_RATE),
                            '-o', str(raw), url]
                     def check():
                         return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
+                    started = time.monotonic()
                     try:
-                        good = run(cmd, check, 1810)
+                        good = run(cmd, check, timeout + 10)
                     except Interrupted:
                         if interrupted():
                             raise
                         if not budget(0):
                             raise WaitingForSpace()
                         good = False
+                    elapsed = time.monotonic() - started
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -375,6 +395,12 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                             process.kill()
                             process.wait()
             if not good or not raw.is_file() or raw.stat().st_size < 20_000_000:
+                received = raw.stat().st_size if raw.is_file() else 0
+                if not fallback and not good and 0 < received < maxsize:
+                    estimate = length * elapsed / received
+                    if estimate < shortest_estimate:
+                        fastest_partial, shortest_estimate = choice, estimate
+                print('Cache source incomplete',item['id'],received,'bytes',round(elapsed),'seconds',flush=True)
                 raw.unlink(missing_ok=True)
                 continue
             try:

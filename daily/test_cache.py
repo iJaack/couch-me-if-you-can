@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import cache_media as media
 import cache_policy as policy
@@ -67,6 +67,42 @@ class MediaCache(unittest.TestCase):
         staged = self.root/'checked.mp4'
         staged.write_bytes(b'complete')
         self.assertTrue(self.cache.commit(item['id'],staged,duration=8400 if item['kind']=='movie' else None))
+
+    def test_source_router_switches_and_retries_the_best_partial(self):
+        slow, faster = 'a'*40, 'b'*40
+        attempted = []
+        engine = MagicMock()
+        engine.__enter__.return_value.poll.return_value = 0
+        commit = Mock(return_value=True)
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        audio = [dict(index=1,codec_name='aac',tags={'language':'eng'})]
+        def run(args, interrupted, timeout):
+            if args[0] == media.FFMPEG:
+                Path(args[-1]).write_bytes(b'validated fixture')
+                return True
+            info_hash = args[-1].split('/')[-2]
+            floor = int(args[args.index('--speed-limit')+1])
+            attempted.append((info_hash,floor))
+            received = (1_000_000 if info_hash == slow else 2_000_000) if len(attempted)<3 else 30_000_000
+            with Path(args[-2]).open('wb') as output:
+                output.truncate(received)
+            return len(attempted)==3
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'select',return_value=[
+                (0,slow,0,50_000_000),(0,faster,0,50_000_000)]))
+            stack.enter_context(patch.object(media.socket,'socket'))
+            stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
+            stack.enter_context(patch.object(media,'engine_ready'))
+            stack.enter_context(patch.object(media,'run',side_effect=run))
+            stack.enter_context(patch.object(media.time,'monotonic',side_effect=range(6)))
+            stack.enter_context(patch.object(media,'probe',return_value=(video,audio,[],1200)))
+            stack.enter_context(patch.object(media,'decode_sample',return_value=True))
+            stack.enter_context(patch.object(media.cache_subtitles,'extract',return_value={}))
+            media.acquire(CURRENT,'fixture',self.root,commit,lambda:False,
+                          lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
+        self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
+        commit.assert_called_once()
 
     def test_priority_next_then_up_next_then_movies(self):
         self.sync(hot=[NEXT])

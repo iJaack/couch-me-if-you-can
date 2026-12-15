@@ -182,6 +182,7 @@ def collect(get,now,prior=()):
         played[key]=max(played.get(key,0),stamp(event['watched_at']))
         if sid not in shows or stamp(event['watched_at'])>stamp(shows[sid]['watched_at']):shows[sid]=event
     hidden=exclusions(get)
+    supplemental=set()
     # A bulk log may fill the history page with one show. Consider other watched
     # series too. Play totals include rewatches, so use episode progress below.
     for record in get('/sync/watched/shows?limit=250'):
@@ -191,14 +192,20 @@ def collect(get,now,prior=()):
             counts[slug]=max(counts[slug],min(int(record['plays']),5))
         if sid in shows or sid in hidden:continue
         shows[sid]=dict(show=show,watched_at=record['last_watched_at'])
+        if record['plays']>=(show.get('aired_episodes') or 0):
+            supplemental.add(sid)
     paused={}
     for x in get('/sync/playback?limit=100'):
         if not x.get('episode') or not 0<float(x['progress'])<100:continue
         sid=x['show']['ids']['trakt'];at=stamp(x['paused_at'])
         if at<=max(now-30*86400,played.get((sid,number(x['episode'])),0)):continue
         if sid not in paused or at>paused[sid][0]:paused[sid]=(at,x)
+    # Leave room for the original candidates before checking ambiguous play totals.
+    ranked=sorted((set(shows)|set(paused))-hidden.keys(),key=lambda sid:(
+        sid not in supplemental or sid in paused,
+        max(paused.get(sid,(0,))[0],stamp(shows.get(sid,{}).get('watched_at')))),reverse=True)
     result=[]
-    for sid in sorted((set(shows)|set(paused))-hidden.keys(),key=lambda k:max(paused.get(k,(0,))[0],stamp(shows.get(k,{}).get('watched_at'))),reverse=True)[:20]:
+    for sid in ranked[:20]:
         event=shows.get(sid,{})
         at=stamp(event.get('watched_at'))
         pause=paused[sid][1] if sid in paused and paused[sid][0]>at else None

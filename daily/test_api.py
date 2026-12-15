@@ -18,6 +18,7 @@ class API(unittest.TestCase):
   if '/seasons/' in path:return dict(season=2,number=1,first_aired='2026-03-10T00:00:00Z')
   if path.startswith('/sync/playback'):return self.paused
   if path.startswith('/shows/1/progress/'):return self.progress
+  if path.startswith('/shows/') and '/progress/' in path:return {}
   raise AssertionError(path)
  def queue(self):return tr.collect(self.get,tr.stamp('2026-12-13T10:00:00Z'))[0]
  def test_next(self):self.assertEqual(self.queue()[0]['episode'],4)
@@ -42,6 +43,14 @@ class API(unittest.TestCase):
   self.assertEqual(self.queue()[0]['episode'],4)
   self.progress['next_episode']=None
   self.assertFalse(self.queue())
+ def test_recent_finished_shows_do_not_displace_unfinished_candidates(self):
+  self.events=[dict(movie={'ids':{'slug':'demo-film'}})]
+  self.watched=[dict(show=dict(show, aired_episodes=5), plays=4,
+                     last_watched_at='2026-12-09T12:00:00Z')]
+  for sid in range(2,22):
+   finished=dict(show, ids=dict(trakt=sid,slug=f'finished-{sid}'), aired_episodes=5)
+   self.watched.append(dict(show=finished,plays=5,last_watched_at='2026-12-10T12:00:00Z'))
+  self.assertEqual(self.queue()[0]['episode'],4)
  def test_again(self):
   self.events.append(event(2,'2026-10-10'))
   self.assertEqual(self.queue()[0]['episode'],1)
