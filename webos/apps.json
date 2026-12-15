@@ -1,0 +1,12 @@
+{
+  "apps": [
+    {"id": "com.webos.app.livetv", "title": "Live TV", "icon": "icons/live.png", "iconColor": "#0d4c61"},
+    {"id": "netflix", "title": "Netflix", "icon": "icons/netflix.png", "iconColor": "#4c273d"},
+    {"id": "amazon", "title": "Prime Video", "icon": "icons/prime.png", "iconColor": "#234770"},
+    {"id": "com.disney.disneyplus-prod", "title": "Disney+", "icon": "icons/disney.png", "iconColor": "#343869"},
+    {"id": "youtube.leanback.v4", "title": "YouTube", "icon": "icons/youtube.png", "iconColor": "#543044"},
+    {"id": "com.wbd.stream", "title": "HBO Max", "icon": "icons/max.png", "iconColor": "#3e305e"},
+    {"id": "com.apple.appletv", "title": "Apple TV", "icon": "icons/apple.png", "iconColor": "#273f53"}
+  ],
+  "inputs": []
+}

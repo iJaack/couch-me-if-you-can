@@ -2,7 +2,28 @@
 
 TV Hub brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface for LG webOS. Its companion service manages local playback, cache retention, and subtitle preferences.
 
-This is the development baseline. The backend tests run from a clean checkout. The TV interface still needs portable build inputs before a fresh checkout can produce an installable package.
+## Build and install on LG webOS
+
+Install Python 3 and the LG webOS TV CLI, then run this from the checkout. The builder uses the bundled starter catalogue, app shortcuts, and artwork. It works before you configure a companion server. [LG webOS TV CLI installation](https://webostv.developer.lge.com/develop/tools/webos-tv-cli-installation)
+
+```sh
+python3 webos/build.py
+```
+
+By default the builder puts both IPKs in `dist/`. Use `--output` to choose another directory. If the LG CLI is installed outside your PATH, set `ARES_PACKAGE` to the path to `ares-package`.
+
+Enable the Developer Mode app on the TV and register the TV with `ares-setup-device`. Substitute your device name for `my-tv` and use the exact Home IPK filename printed by the build. [LG Developer Mode setup](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app)
+
+```sh
+ares-install -d my-tv dist/io.github.ijaack.tvhub_1.2.20_all.ipk
+ares-launch -d my-tv io.github.ijaack.tvhub
+```
+
+Open **Library** for the demo shelves or **Apps** for the starter shortcuts. The shortcuts open streaming apps already installed on the TV. App IDs and availability can vary by region and webOS version. To customize them, edit [the starter app list](webos/apps.json) and rebuild. To remove the app, run `ares-install -d my-tv --remove io.github.ijaack.tvhub`.
+
+The second IPK, `io.github.ijaack.tvhub.corner`, is optional. Its Canale 5 overlay needs a configured LAN companion service and webOS support for an overlay window. Trakt Up Next, cross-service search, and cached playback also use the companion setup. Replacing the default launcher or intercepting the Home button requires a separate integration on rooted webOS.
+
+The public packages use their own app IDs, so they can be installed alongside the household build. Each has separate app data. Existing feed-delivery scripts targeting the household app ID need separate configuration to deliver to this build.
 
 ## Run the backend tests
 
@@ -25,7 +46,10 @@ Use [the settings example](daily/settings.example.json) to create `daily/setting
 
 ## Before the first public release
 
-1. Confirm the license for TV Hub’s new code. The launcher inherits code from webOS Vibehack, and the original MIT and font notices are included. [webOS Vibehack](https://github.com/iJaack/webos-vibehack) · [MIT notice](LICENSES/webos-vibehack-MIT.txt) · [Outfit font license](daily/app/fonts/OFL.txt)
-2. Provide neutral demo data, a default app list, and artwork with clear redistribution rights. Add a portable webOS build and test installation on a clean setup. Document which features work in LG Developer Mode and which rely on rooted webOS or the companion service. [LG webOS CLI developer guide](https://webostv.developer.lge.com/develop/tools/cli-dev-guide)
-3. Give users a setup path for their own Trakt authorization, cache directory, and optional source adapters. Review provider permissions before enabling or documenting any source adapter for public use. Keep cached media, account credentials, and household data private.
-4. Verify the release from a clean checkout. Review the full Git history for secrets and private data, then tag the verified revision in the public repository.
+1. Verify installation and launch on a clean LG webOS TV in Developer Mode.
+2. Give users a setup path for their own Trakt authorization, cache directory, and optional source adapters. Review provider permissions before enabling or documenting any source adapter for public use. Keep cached media, account credentials, and household data private.
+3. Review the full Git history for secrets and private data, then tag the verified revision in the public repository.
+
+## License
+
+TV Hub is licensed under the [MIT License](LICENSE). The launcher builds on [webOS Vibehack](https://github.com/iJaack/webos-vibehack). The [upstream MIT notice](LICENSES/webos-vibehack-MIT.txt) and the [Outfit font license](daily/app/fonts/OFL.txt) are included.

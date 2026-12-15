@@ -91,7 +91,7 @@
     setTimeout(function(){if(!corner.hidden&&!passInput()&&!inputReady)close();},600);
     corner.hidden=false;
     if(!privateBase(base)){
-      message('Open Canale 5 in Letto Home once');
+      message('Open Canale 5 from the TV Hub first');
       timer=setTimeout(close,4500);
       return;
     }

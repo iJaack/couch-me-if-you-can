@@ -5,7 +5,8 @@ window.createViewer = function (api) {
   var host = document.createElement('div'), mode, rows, y, x;
   var lastWake, viewer, storageKey = 'letto.viewer', guideTimer, request = 0;
   var tv = 'com.webos.app.livetv';
-  var labels = (window.CONFIG && window.CONFIG.profileLabels) || [];
+  var config = window.CONFIG || {};
+  var labels = config.profileLabels || [];
   var libraryLabel = labels[0] || 'Library', homeLabel = labels[1] || 'Apps';
   host.id = 'viewer';
   document.body.appendChild(host);
@@ -18,7 +19,7 @@ window.createViewer = function (api) {
   }
   var page=0, size=5, selected=0, library=[], shelves=[], first=0;
   var ranked=window.lettoCatalog.ranked.slice(), live=window.lettoCatalog.live.slice();
-  var films=[
+  var films=window.lettoCatalog.films||[
     {name:'Klaus', source:'Netflix', app:'netflix', art:'k.jpg', meta:'2019  ·  1h 36m  ·  Animation',
      description:'A new postman meets a reclusive toymaker in a town divided by a feud.',
      params:{contentTarget:'m=https://www.netflix.com/title/80183187&source_type=4'}},
@@ -29,7 +30,7 @@ window.createViewer = function (api) {
 
 
   ];
-  ranked.push(films[0],films[1]);
+  ranked=ranked.concat(films);
   var feed=window.upNext(ranked,live);
   function safeText(value){
     var span=document.createElement('span');
@@ -84,7 +85,7 @@ window.createViewer = function (api) {
     }
   }
   function top(extra) {
-    return '<div class="vtop"><strong>letto<i>.</i></strong>'+extra+'<time></time></div>';
+    return '<div class="vtop"><strong>'+safeText(config.brand||'letto')+'<i>.</i></strong>'+extra+'<time></time></div>';
   }
   function choose() {
     feed.load();
@@ -267,7 +268,7 @@ window.createViewer = function (api) {
     var actions=[apps,airplay,choose,search];
     if(pinEnabled)actions.push(function(){window.lettoCache.pin(shelves[page].items[selected]);},function(){
       var base=window.lettoCache.corner();
-      if(base)api.launch('com.gathin.letto.corner','Canale 5',{base:base});
+      if(base)api.launch(config.cornerApp||'com.gathin.letto.corner','Canale 5',{base:base});
       else api.toast('Canale 5 corner is unavailable');
     });
     row('.vtop button',actions);
@@ -368,7 +369,8 @@ window.createViewer = function (api) {
     focus(1,0);
   }
   function airplay(){
-    screen('airplay',top('')+'<div class="info"><h1>AirPlay</h1>On your iPhone or Mac, open Control Centre, choose Screen Mirroring and select Letto.<br><button>Back</button></div>');
+    var target=safeText(config.airPlayTarget||'Letto');
+    screen('airplay',top('')+'<div class="info"><h1>AirPlay</h1>On your iPhone or Mac, open Control Centre, choose Screen Mirroring and select '+target+'.<br><button>Back</button></div>');
     row('button',[cinema]);focus(0,0);
   }
   document.addEventListener('keydown',function(e){

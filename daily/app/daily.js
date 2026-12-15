@@ -100,7 +100,7 @@ window.upNext = function (base, live) {
         t.description=r.watchSource==='toastflix'?'Episode listed by ToastFlix':'Episode listed by Torrentio';
       }
       t.until=r.until;
-      if(r.slug==='the-big-bang-theory')t.art='bang.jpg';
+      if(r.slug==='the-big-bang-theory'&&(!window.CONFIG||window.CONFIG.bundledArtwork!==false))t.art='bang.jpg';
       var a=r.target;
       if(!r.provider && r.season>0 && r.episode && Array.isArray(a) && a.length===4 &&
           a[0]===r.slug && a[1]===r.season && a[2]===r.episode && typeof a[3]==='string'){

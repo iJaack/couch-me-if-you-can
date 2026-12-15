@@ -1,0 +1,40 @@
+{
+  "ranked": [
+    {
+      "name": "The Quiet Observatory",
+      "source": "Demo series",
+      "description": "A caretaker traces the source of a signal received after midnight.",
+      "action": "Choose a streaming app",
+      "collection": "Demo library",
+      "color": "#245876"
+    },
+    {
+      "name": "The Last Ferry",
+      "source": "Demo film",
+      "description": "Passengers heading home discover that they all received the same letter.",
+      "action": "Choose a streaming app",
+      "collection": "Demo library",
+      "color": "#593455"
+    },
+    {
+      "name": "Field Notes",
+      "source": "Demo series",
+      "description": "A naturalist returns to the small town where she first learned to track birds.",
+      "action": "Choose a streaming app",
+      "collection": "Demo library",
+      "color": "#2c6054"
+    }
+  ],
+  "live": [
+    {
+      "name": "Live TV",
+      "source": "TV tuner",
+      "app": "com.webos.app.livetv",
+      "description": "Return to the channel selected on your TV.",
+      "action": "Open Live TV",
+      "collection": "Live TV",
+      "color": "#354665"
+    }
+  ],
+  "films": []
+}

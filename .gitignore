@@ -2,9 +2,11 @@
 # Explicitly allow the source and documentation that belong to the baseline.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/LICENSES/
 !/daily/
+!/webos/
 
 /daily/*
 !/daily/*.py
