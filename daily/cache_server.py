@@ -220,9 +220,13 @@ class Service:
         identity,session,action = (data.get(k) for k in ('id','session','action'))
         if (not isinstance(identity,str) or not policy.ID.fullmatch(identity) or
                 not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
-                action not in ('start','stop','heartbeat','pin','complete')):
+                action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
             return False
-        ok=self.state.claim(identity,session,action)
+        if action=='checkpoint':
+            return 'point' in data and self.state.checkpoint(identity,session,data.get('step'),data['point'])
+        if action=='resume-seed':
+            return self.state.seed_resume(identity,data.get('point'))
+        ok=self.state.claim(identity,session,action,resume=data.get('sharedResume') is True,recover=data.get('recover'))
         if ok and action in ('start','stop','pin'):
             self.condition.set()
         if ok and action=='complete':
@@ -407,7 +411,11 @@ class Service:
                         raise ValueError('Invalid payload')
                     self.connection.settimeout(4)
                     event=json.loads(self.rfile.read(size))
-                    self.reply(200,{'ok':service.event(event)})
+                    ok=service.event(event)
+                    reply={'ok':ok}
+                    if ok and event['action']=='start' and event.get('sharedResume') is True:
+                        reply.update(service.state.resume(event['id']))
+                    self.reply(200,reply)
                 except (ValueError,OSError):
                     self.reply(400)
         return Handler

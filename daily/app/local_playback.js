@@ -58,9 +58,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var tracks = [];
   var choice = null;
   var started = false, closed = false, fault = '', hideTimer;
-  var completionSent=false, seekedToEnd=false, nextEntry=null;
+  var completionSent=false, movieEnded=false, seekedToEnd=false, nextEntry=null;
   var resume = window.lettoResume;
-  var resumeLoaded = false, lastCheckpoint = 0;
+  var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
   var titleKey = /^(e-[1-9]\d*)-[1-9]\d*-[1-9]\d*$/.exec(cacheId||'');
   var tracksKey = titleKey ? titleKey[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
   var preferences = {}, restoredAudio = false;
@@ -79,8 +79,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (resumeLoaded || !isFinite(video.duration) || video.duration<=0) return;
     resumeLoaded = true;
     if (!cacheId) return;
-    var saved = resume.read(cacheId);
+    var saved = episodeActions&&episodeActions.resume;
+    if (saved===undefined) saved=resume.read(cacheId);
     if (saved && Math.abs(saved.duration-video.duration)<=2 && saved.position<video.duration) {
+      resumeTarget = saved.position;
       try {video.currentTime = saved.position;} catch(ignore){}
     } else {
       resume.clear(cacheId);
@@ -89,13 +91,26 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   function savePosition() {
     if (!cacheId) return;
-    if (completionSent || video.ended) { resume.clear(cacheId); return; }
+    if (completionSent || video.ended) {
+      resume.clear(cacheId);
+      if (!titleKey && video.ended && episodeActions && !movieEnded) {
+        movieEnded=true;
+        episodeActions.checkpoint(null);
+      }
+      return;
+    }
     if (!resumeLoaded || !isFinite(video.currentTime) || !isFinite(video.duration) || video.duration<=0) return;
+    if (video.seeking) return;
+    if (resumeTarget!==null) {
+      if (Math.abs(video.currentTime-resumeTarget)>2) return;
+      resumeTarget=null;
+    }
     lastCheckpoint = Date.now();
     if (video.currentTime>=video.duration || video.currentTime<0.25) {
       resume.clear(cacheId);
     } else {
       resume.save(cacheId,video.currentTime,video.duration,title);
+      if (started&&episodeActions) episodeActions.checkpoint({position:video.currentTime,duration:video.duration});
     }
   }
 
@@ -308,6 +323,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   function seek(target) {
     if (isFinite(video.duration) && video.duration>0) {
+      resumeTarget=null;
       seekedToEnd=target>=video.duration;
       video.currentTime = Math.max(0,Math.min(video.duration,target));
       display();

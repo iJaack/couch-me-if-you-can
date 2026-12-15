@@ -5,7 +5,10 @@ window.lettoCache = (function () {
   var identity=/^(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})$/;
   var pending={}, sending={}, release={};
   var receiptKey='letto.completed.v1';
+  var pendingCheckpoints={}, sendingCheckpoint={}, sendingSeed={};
+  var checkpointKey='letto.checkpoints.v1';
   try {pending=JSON.parse(localStorage.getItem(receiptKey))||{};} catch(ignore){}
+  try {pendingCheckpoints=JSON.parse(localStorage.getItem(checkpointKey))||{};} catch(ignore){}
   function address(value) {
     return typeof value==='string' && /^http:\/\/(?:10\.[0-9.]+|192\.168\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+):19187\/[a-f0-9]{48}$/.test(value);
   }
@@ -38,7 +41,13 @@ window.lettoCache = (function () {
       if(reachable)view=data;
       if(listener)listener();
       window.dispatchEvent(new Event('letto-cache-state'));
-      if(reachable)sendReceipts();
+      if(reachable){
+        sendReceipts();
+        if(view.resume){
+          Object.keys(pendingCheckpoints).forEach(sendCheckpoint);
+          Object.keys(view.items).forEach(seedResume);
+        }
+      }
     });
   }
   function configure(value) {
@@ -62,6 +71,33 @@ window.lettoCache = (function () {
   }
   function event(id,action,done,session){
     request('POST','event',{id:id,session:session,action:action},done||function(){});
+  }
+  function storeCheckpoints(){
+    try {localStorage.setItem(checkpointKey,JSON.stringify(pendingCheckpoints));} catch(ignore){}
+  }
+  function sendCheckpoint(id){
+    var pendingPoint=pendingCheckpoints[id];
+    if(!pendingPoint || sendingCheckpoint[id])return;
+    sendingCheckpoint[id]=true;
+    request('POST','event',pendingPoint,function(reply){
+      delete sendingCheckpoint[id];
+      if(pendingCheckpoints[id]!==pendingPoint){
+        sendCheckpoint(id);
+      }else if(reply&&typeof reply.ok==='boolean'){
+        delete pendingCheckpoints[id];
+        storeCheckpoints();
+        if(reply.ok&&view&&view.resume)view.resume[id]=pendingPoint.point;
+      }
+    });
+  }
+  function seedResume(id){
+    if(!identity.test(id)||view.items[id].status!=='Ready'||id in view.resume||
+        pendingCheckpoints[id]||sendingSeed[id])return;
+    var saved=window.lettoResume.read(id);
+    if(!saved)return;
+    sendingSeed[id]=true;
+    request('POST','event',{id:id,session:'letto-resume-seed',action:'resume-seed',
+      point:{position:saved.position,duration:saved.duration}},function(){delete sendingSeed[id];});
   }
   function storeReceipts(){
     try {localStorage.setItem(receiptKey,JSON.stringify(pending));} catch(ignore){}
@@ -106,7 +142,9 @@ window.lettoCache = (function () {
     var session=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-play';
     opening=true;
     var media=endpoint+'/media/'+data.id+'.mp4';
-    event(data.id,'start',function(reply){
+    var shared=!!view.resume, step=0;
+    request('POST','event',{id:data.id,session:session,action:'start',sharedResume:shared,
+      recover:shared?pendingCheckpoints[data.id]:undefined},function(reply){
       opening=false;
       if(document.hidden){if(reply&&reply.ok)event(data.id,'stop',null,session);return;}
       if(!reply||!reply.ok){fallback();return;}
@@ -120,15 +158,24 @@ window.lettoCache = (function () {
       },fallback,data.subtitles.map(function(code){
         return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
       }),data.id,{
+        resume:reply.resume,
+        checkpoint:function(point){
+          if(!shared)return;
+          pendingCheckpoints[data.id]={id:data.id,session:session,action:'checkpoint',step:++step,point:point};
+          storeCheckpoints();sendCheckpoint(data.id);
+        },
         next:function(){return next(data.id);},
         playNext:function(entry,close,error){play(entry,error,onExit,close);},
         complete:function(){
           if(data.id.charAt(0)!=='e')return;
+          delete pendingCheckpoints[data.id];
+          storeCheckpoints();
+          if(shared&&view&&view.resume)view.resume[data.id]=null;
           pending[session]=data.id;storeReceipts();sendReceipts();
         }
       });
       refresh();
-    },session);
+    });
   }
   function cards(kind,collection,providers) {
     return view&&Array.isArray(view[kind])?view[kind].filter(function(row){
@@ -159,7 +206,8 @@ window.lettoCache = (function () {
     var started=Object.create(null);
     if(reachable&&view)Object.keys(view.items).forEach(function(id){
       if(!identity.test(id)||view.items[id].status!=='Ready')return;
-      var saved=window.lettoResume.read(id);
+      var checkpoint=pendingCheckpoints[id];
+      var saved=checkpoint?checkpoint.point:view.resume&&id in view.resume?view.resume[id]:window.lettoResume.read(id);
       if(saved)started[id]=saved;
     });
     return started;

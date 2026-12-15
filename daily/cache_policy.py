@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -322,7 +323,7 @@ class State:
         self.movie_repairs.add(identity)
         print('Cache quarantined movie',identity,round(duration),'seconds',flush=True)
 
-    def claim(self, identity, session, action):
+    def claim(self, identity, session, action, *, resume=False, recover=None):
         with self.lock:
             if action=='complete':
                 return self.complete(identity,session)
@@ -337,6 +338,12 @@ class State:
             elif action=='start':
                 if not self.ready(identity):
                     return False
+                if resume:
+                    if isinstance(recover,dict) and 'point' in recover:
+                        self._checkpoint(identity,recover.get('session'),recover.get('step'),recover.get('point'))
+                    entry=self.db.setdefault('resume',{}).setdefault(identity,{})
+                    if entry.get('session')!=session:
+                        entry.update(session=session,step=0,finished=False)
                 self.db['leases'][session]={'id':identity,'until':self.now()+150}
                 self.db.get('off_queue_since',{}).pop(identity,None)
                 if identity.startswith('e-'):
@@ -356,6 +363,49 @@ class State:
                 self.wake.notify_all()
             return True
 
+    @staticmethod
+    def valid_point(point):
+        if not isinstance(point,dict):
+            return False
+        position,duration=point.get('position'),point.get('duration')
+        return (type(position) in (int,float) and type(duration) in (int,float) and
+                0.25<=position<duration<=86400 and math.isfinite(position) and math.isfinite(duration))
+
+    def resume(self, identity):
+        with self.lock:
+            entry=self.db.get('resume',{}).get(identity,{})
+            return {'resume':entry['point']} if 'point' in entry else {}
+
+    def seed_resume(self, identity, point):
+        with self.lock:
+            if identity not in self.db['items'] or not self.ready(identity) or not self.valid_point(point):
+                return False
+            entry=self.db.setdefault('resume',{}).setdefault(identity,{})
+            if 'point' not in entry:
+                entry['point']={key:point[key] for key in ('position','duration')}
+                self.persist()
+            return True
+
+    def _checkpoint(self, identity, session, step, point):
+        entry=self.db.get('resume',{}).get(identity)
+        if (not entry or entry.get('finished') or not isinstance(session,str) or entry.get('session')!=session or
+                type(step) is not int or not 1<=step<=1000000 or
+                (point is not None and not self.valid_point(point))):
+            return False
+        if step>entry['step']:
+            entry.update(step=step,point=None if point is None else
+                         {key:point[key] for key in ('position','duration')})
+        return True
+
+    def checkpoint(self, identity, session, step, point):
+        with self.lock:
+            entry=self.db.get('resume',{}).get(identity,{})
+            previous=entry.get('step')
+            ok=self._checkpoint(identity,session,step,point)
+            if ok and entry['step']!=previous:
+                self.persist()
+            return ok
+
     def complete(self, identity, session):
         receipts=self.db.setdefault('completed',{})
         if session in receipts:
@@ -364,6 +414,9 @@ class State:
         if not play or play['id']!=identity or play['until']<=self.now():
             return False
         receipts[session]={'id':identity,'at':int(self.now())}
+        entry=self.db.setdefault('resume',{}).setdefault(identity,{})
+        if entry.get('session') in (None,session):
+            entry.update(point=None,finished=True)
         self.persist()
         return True
 
@@ -435,8 +488,10 @@ class State:
                 target=next_item['id']
                 status=statuses.get(target,{}).get('status','Source unavailable')
                 successors[identity]=dict(next_item,status=status)
+            resume={identity:entry['point'] for identity,entry in self.db.get('resume',{}).items()
+                    if 'point' in entry and statuses.get(identity,{}).get('status')=='Ready'}
             return dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
-                        items=statuses,next=successors)
+                        items=statuses,next=successors,resume=resume)
 
     def budget(self, temporary_bytes, outputs, work):
         cached=sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())

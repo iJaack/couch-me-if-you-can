@@ -68,6 +68,45 @@ class MediaCache(unittest.TestCase):
         staged.write_bytes(b'complete')
         self.assertTrue(self.cache.commit(item['id'],staged,duration=8400 if item['kind']=='movie' else None))
 
+    def test_shared_resume_across_sessions_and_service_restart(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        divano,letto='divano-play-1','letto-play-1'
+        original=dict(position=180,duration=1280)
+        later=dict(position=196,duration=1280)
+        self.assertTrue(self.cache.seed_resume(identity,original))
+        self.assertTrue(self.cache.claim(identity,divano,'start',resume=True))
+        self.assertEqual(self.cache.resume(identity),{'resume':original})
+        self.assertTrue(self.cache.checkpoint(identity,divano,1,later))
+        self.assertTrue(self.cache.claim(identity,divano,'stop'))
+        self.assertTrue(self.cache.checkpoint(identity,divano,1,original))
+        restored=policy.State(self.cache.path,self.cache.media,lambda:self.now)
+        self.assertEqual(restored.public()['resume'][identity],later)
+        self.assertTrue(restored.claim(identity,letto,'start',resume=True))
+        self.assertEqual(restored.resume(identity),{'resume':later})
+        self.assertFalse(restored.checkpoint(identity,divano,2,original))
+        self.assertFalse(restored.checkpoint(identity,letto,1,dict(position=180,duration=0)))
+        self.assertTrue(restored.claim(identity,letto,'complete'))
+        self.assertFalse(restored.checkpoint(identity,letto,2,later))
+        self.assertTrue(restored.seed_resume(identity,original))
+        self.assertEqual(restored.public()['resume'][identity],None)
+        self.assertIn(identity,restored.live())
+
+    def test_resume_replays_a_pending_checkpoint_before_reopening(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity=CURRENT['id']
+        previous,current='divano-old-1','divano-new-1'
+        self.assertTrue(self.cache.claim(identity,previous,'start',resume=True))
+        checkpoint=dict(position=152,duration=1400)
+        self.assertTrue(self.cache.claim(identity,current,'start',resume=True,
+                                         recover=dict(session=previous,step=5,point=checkpoint)))
+        self.assertEqual(self.cache.resume(identity),{'resume':checkpoint})
+        self.assertFalse(self.cache.checkpoint(identity,previous,6,dict(position=158,duration=1400)))
+        self.assertTrue(self.cache.claim(identity,'older-launcher','start'))
+        self.assertTrue(self.cache.checkpoint(identity,current,1,dict(position=170,duration=1400)))
+
     def test_source_router_switches_and_retries_the_best_partial(self):
         slow, faster = 'a'*40, 'b'*40
         attempted = []
