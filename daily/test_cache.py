@@ -337,9 +337,12 @@ class MediaCache(unittest.TestCase):
         third_episode = dict(policy.episode(SHOW,2,13),aired=True)
         second_film = dict(FILM_ITEM,id='m-32',trakt=32)
         third_film = dict(FILM_ITEM,id='m-33',trakt=33)
+        playing = dict(policy.episode(SHOW,2,10),aired=True)
         episodes = [CURRENT,NEXT,third_episode]
         films = [FILM_ITEM,second_film,third_film]
-        svc.state.update(episodes,{},films,[],set())
+        svc.state.update([playing]+episodes,{},films,[],set())
+        svc.state.file(playing['id']).write_bytes(b'playing')
+        svc.event({'id':playing['id'],'session':'fixture-playback','action':'start'})
         with svc.state.file('m-90').open('wb') as existing:
             existing.truncate(14_300_000_000)  # Sparse fixture for the Mini's current cache.
         svc.trakt_ok.set()
@@ -349,7 +352,7 @@ class MediaCache(unittest.TestCase):
         running = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, playing, ports):
+        def acquire(item, addon, work, commit, interrupted, budget, ports):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             running.wait()
@@ -368,6 +371,7 @@ class MediaCache(unittest.TestCase):
         self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[:3]],[item['id'] for item in episodes])
         self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[3:]],[item['id'] for item in films])
         self.assertTrue(all(svc.state.ready(identity) for identity in by_port.values()))
+        self.assertIn(playing['id'],svc.state.live())
         self.assertFalse(svc.state.downloads)
 
     def test_existing_short_movie_is_unavailable_then_quarantined_and_requeued(self):

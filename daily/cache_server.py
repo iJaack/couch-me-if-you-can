@@ -326,7 +326,7 @@ class Service:
                 print('Cache download',identity,'port',ports[0],flush=True)
                 cache_media.acquire(item,self.addon,self.work,
                     lambda path,captions,duration:self.state.commit(identity,path,prioritize_next,captions,duration),interrupted,
-                    lambda size:self.state.download_budget(identity,size,self.work),bool(self.state.peers()),ports)
+                    lambda size:self.state.download_budget(identity,size,self.work),ports)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:

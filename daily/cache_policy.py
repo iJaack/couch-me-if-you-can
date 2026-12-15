@@ -163,10 +163,6 @@ class State:
     def live(self):
         return {v['id'] for v in self.db['leases'].values() if v['until']>self.now()}
 
-    def peers(self):
-        with self.lock:
-            return self.live()
-
     def persist(self):
         self.db['leases']={k:v for k,v in self.db['leases'].items() if v['until']>self.now()}
         if 'episode_sessions' in self.db:

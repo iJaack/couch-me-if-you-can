@@ -19,6 +19,7 @@ ENGINE = Path('/Applications/Stremio.app/Contents/MacOS')
 FFMPEG = '/opt/homebrew/bin/ffmpeg'
 FFPROBE = '/opt/homebrew/bin/ffprobe'
 SOURCE_LIMIT = 2_500_000_000
+CACHE_RATE = 8 * 1024**2
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
 LOOPBACK = r"""const net=require('net'),listen=net.Server.prototype.listen;
@@ -248,7 +249,7 @@ def engine_ready(process, port, interrupted):
     raise Unavailable('streaming engine exited before accepting connections')
 
 
-def acquire(item, addon, work, commit, interrupted, budget, playing, ports):
+def acquire(item, addon, work, commit, interrupted, budget, ports):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     if film and not movie_runtime(runtime):
@@ -282,7 +283,7 @@ def acquire(item, addon, work, commit, interrupted, budget, playing, ports):
             (trial/'server-settings.json').write_text(json.dumps({
                 'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, SOURCE_LIMIT),
                 'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
-                'btDownloadSpeedSoftLimit': 8_388_608 // len(PORT_PAIRS),
+                'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
                 'btDownloadSpeedHardLimit': 12_582_912 // len(PORT_PAIRS),
             }))
             raw, staged = trial/'source', trial/'ready.mp4'
@@ -297,7 +298,7 @@ def acquire(item, addon, work, commit, interrupted, budget, playing, ports):
                     cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
                            '--max-time', '1800', '--speed-limit', '16384', '--speed-time', '75',
                            '--max-filesize', str(maxsize), '--limit-rate',
-                           str((2 if playing else 8) * 1024**2 // len(PORT_PAIRS)),
+                           str(CACHE_RATE // len(PORT_PAIRS)),
                            '-o', str(raw), url]
                     def check():
                         return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
