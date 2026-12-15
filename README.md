@@ -12,6 +12,33 @@ python3 webos/build.py
 
 By default the builder puts both IPKs in `dist/`. Use `--output` to choose another directory. If the LG CLI is installed outside your PATH, set `ARES_PACKAGE` to the path to `ares-package`.
 
+### Rooted TVs over SSH
+
+Use the TV’s existing root SSH connection. The `/dev/install` endpoint is the webOS package installer for sideloaded IPKs, including this SSH route. [webOS Homebrew manual installation](https://github.com/webosbrew/webos-homebrew-channel/blob/main/README.md#manual)
+
+Replace `root@tv.example` with your SSH login or host alias and use the exact Home IPK filename printed by the build. Upload it to a temporary directory on the TV.
+
+```sh
+tv=root@tv.example
+ipk=dist/io.github.ijaack.tvhub_1.2.20_all.ipk
+remote_dir=$(ssh "$tv" 'mktemp -d /tmp/tvhub.XXXXXXXX') &&
+  ssh "$tv" "cat > '$remote_dir/tvhub.ipk'" < "$ipk"
+```
+
+Once the upload succeeds, subscribe to installation progress.
+
+```sh
+ssh -t "$tv" "luna-send -i luna://com.webos.appInstallService/dev/install '{\"id\":\"io.github.ijaack.tvhub\",\"ipkUrl\":\"$remote_dir/tvhub.ipk\",\"subscribe\":true}'"
+```
+
+Wait until the installer reports `details.state` as `installed`. Press Ctrl+C to close the subscription if it stays open. Then remove the uploaded file and open **TV Hub** from LG Home.
+
+```sh
+ssh "$tv" "rm '$remote_dir/tvhub.ipk' && rmdir '$remote_dir'"
+```
+
+### Stock TVs with LG Developer Mode
+
 Enable the Developer Mode app on the TV and register the TV with `ares-setup-device`. Substitute your device name for `my-tv` and use the exact Home IPK filename printed by the build. [LG Developer Mode setup](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app)
 
 ```sh
@@ -19,7 +46,9 @@ ares-install -d my-tv dist/io.github.ijaack.tvhub_1.2.20_all.ipk
 ares-launch -d my-tv io.github.ijaack.tvhub
 ```
 
-Open **Library** for the demo shelves or **Apps** for the starter shortcuts. The shortcuts open streaming apps already installed on the TV. App IDs and availability can vary by region and webOS version. To customize them, edit [the starter app list](webos/apps.json) and rebuild. To remove the app, run `ares-install -d my-tv --remove io.github.ijaack.tvhub`.
+### Use TV Hub
+
+Open **Library** for the demo shelves or **Apps** for the starter shortcuts. The shortcuts open streaming apps already installed on the TV. App IDs and availability can vary by region and webOS version. To customize them, edit [the starter app list](webos/apps.json) and rebuild. Remove the app from LG Home, or use `ares-install -d my-tv --remove io.github.ijaack.tvhub` for a CLI-registered TV.
 
 The second IPK, `io.github.ijaack.tvhub.corner`, is optional. Its Canale 5 overlay needs a configured LAN companion service and webOS support for an overlay window. Trakt Up Next, cross-service search, and cached playback also use the companion setup. Replacing the default launcher or intercepting the Home button requires a separate integration on rooted webOS.
 
@@ -46,7 +75,7 @@ Use [the settings example](daily/settings.example.json) to create `daily/setting
 
 ## Before the first public release
 
-1. Verify installation and launch on a clean LG webOS TV in Developer Mode.
+1. Verify installation and launch on hardware via root SSH and LG Developer Mode.
 2. Give users a setup path for their own Trakt authorization, cache directory, and optional source adapters. Review provider permissions before enabling or documenting any source adapter for public use. Keep cached media, account credentials, and household data private.
 3. Review the full Git history for secrets and private data, then tag the verified revision in the public repository.
 
