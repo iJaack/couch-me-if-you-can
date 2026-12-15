@@ -3,11 +3,15 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+from fractions import Fraction
+from http.client import HTTPSConnection, HTTPException
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
+from urllib.parse import urlencode, urlsplit
 
 
 LANGUAGES = {'it':'ita','ita':'ita','italian':'ita','italiano':'ita',
@@ -15,6 +19,8 @@ LANGUAGES = {'it':'ita','ita':'ita','italian':'ita','italiano':'ita',
 CODES = ('ita','eng')
 TEXT_CODECS = {'ass','ssa','subrip','webvtt','mov_text','text'}
 MAX_BYTES = 2_000_000
+ADDON_HOST = 'opensubtitles-v3.strem.io'
+CAPTION_HOST = 'subs5.strem.io'
 CUE = re.compile(r'^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3}) --> ((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(?: .*)?$',re.M)
 
 
@@ -71,6 +77,103 @@ def extract(ffmpeg, source, work, tracks, duration, execute):
         except (OSError,ValueError):
             continue
     return results
+
+
+def video_hash(path):
+    block_size = 65536
+    with path.open('rb') as file:
+        file.seek(0, 2)
+        size = file.tell()
+        if size < 2 * block_size:
+            return None
+        file.seek(0)
+        first = file.read(block_size)
+        file.seek(-block_size, 2)
+        last = file.read(block_size)
+    if len(first) != block_size or len(last) != block_size:
+        return None
+    checksum = size + sum(struct.unpack('<8192Q', first)) + sum(struct.unpack('<8192Q', last))
+    return f'{checksum & ((1 << 64) - 1):016x}', size
+
+
+def fetch(host, path):
+    connection = HTTPSConnection(host, timeout=5)
+    try:
+        connection.request('GET', path, headers={'User-Agent':'TV-Hub/1.0'})
+        response = connection.getresponse()
+        if response.status == 200:
+            data = response.read(MAX_BYTES + 1)
+            if 0 < len(data) <= MAX_BYTES:
+                return data
+    except (OSError, HTTPException, ValueError):
+        pass
+    finally:
+        connection.close()
+    return b''
+
+
+def find_missing(ffmpeg, source, work, item, video, duration, existing, execute):
+    missing = set(CODES) - set(existing)
+    if not missing:
+        return {}
+    imdb, kind = item.get('imdb'), item.get('kind')
+    if not isinstance(imdb, str) or not re.fullmatch(r'tt\d{7,10}', imdb):
+        return {}
+    if kind == 'series':
+        season, episode = item['season'], item['episode']
+        media_id = f'{imdb}:{season}:{episode}'
+    elif kind == 'movie':
+        season = episode = 0
+        media_id = imdb
+    else:
+        return {}
+    try:
+        fps = round(Fraction(video['avg_frame_rate']) * 1000)
+        fingerprint = video_hash(source)
+        if fps <= 0 or not fingerprint:
+            return {}
+        signature, size = fingerprint
+        args = urlencode(dict(videoHash=signature, videoSize=size))
+        payload = json.loads(fetch(ADDON_HOST,f'/subtitles/{kind}/{media_id}/{args}.json'))
+        entries = payload.get('subtitles') if isinstance(payload,dict) else None
+    except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError):
+        return {}
+    if not isinstance(entries,list):
+        return {}
+    found = {}
+    attempts = dict.fromkeys(missing,0)
+    for entry in entries:
+        if not isinstance(entry,dict):
+            continue
+        code = language(entry.get('lang'))
+        entry_fps = entry.get('fpsMilli')
+        if (code not in missing or code in found or attempts[code]>=3
+                or type(entry_fps) is not int or abs(entry_fps-fps)>12
+                or (entry.get('season'),entry.get('episode'))!=(season,episode)):
+            continue
+        try:
+            target = urlsplit(entry.get('url',''))
+        except (TypeError, ValueError):
+            continue
+        if (target.scheme!='https' or target.netloc!=CAPTION_HOST
+                or not target.path.startswith('/') or target.fragment):
+            continue
+        attempts[code] += 1
+        body = fetch(CAPTION_HOST, target.path + ('?'+target.query if target.query else ''))
+        if not body:
+            continue
+        original, output = work/'external.srt', work/(code+'.vtt')
+        try:
+            original.write_bytes(body)
+            if execute(conversion(ffmpeg,original,output,'0:s:0','srt')) and valid(output,duration):
+                cues = CUE.findall(output.read_text(encoding='utf-8-sig'))
+                if seconds(cues[0][0])<duration*.25 and seconds(cues[-1][1])>duration*.65:
+                    found[code] = output
+        except (OSError,ValueError):
+            continue
+        if found.keys()==missing:
+            break
+    return found
 
 
 def attach(base, identity, code, source, ffmpeg='/opt/homebrew/bin/ffmpeg', ffprobe='/opt/homebrew/bin/ffprobe'):

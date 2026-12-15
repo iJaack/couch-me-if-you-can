@@ -90,7 +90,7 @@ class MediaCache(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(media,'fetch',return_value=[]))
             stack.enter_context(patch.object(media,'select',return_value=[
-                (0,slow,0,50_000_000),(0,faster,0,50_000_000)]))
+                ((1,),slow,0,50_000_000),((1,),faster,0,50_000_000)]))
             stack.enter_context(patch.object(media.socket,'socket'))
             stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
             stack.enter_context(patch.object(media,'engine_ready'))
@@ -103,6 +103,42 @@ class MediaCache(unittest.TestCase):
                           lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
         self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
         commit.assert_called_once()
+
+    def test_audio_alternative_keeps_playable_copy_when_it_fails(self):
+        first, alternative = 'a'*40, 'b'*40
+        engine = MagicMock()
+        engine.__enter__.return_value.poll.return_value = 0
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        audio = [dict(index=1,codec_name='aac',tags={'language':'eng'})]
+        attempted = []
+        def run(args, interrupted, timeout):
+            if args[0] == media.FFMPEG:
+                Path(args[-1]).write_bytes(b'validated fixture')
+                return True
+            info_hash = args[-1].split('/')[-2]
+            attempted.append(info_hash)
+            if info_hash == alternative:
+                return False
+            with Path(args[-2]).open('wb') as output:
+                output.truncate(30_000_000)
+            return True
+        def commit(path, captions, duration):
+            self.assertEqual(path.read_bytes(),b'validated fixture')
+            self.assertEqual(path.name,'playable.mp4')
+            return True
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'select',return_value=[
+                ((3,),first,0,50_000_000),((2,),alternative,0,50_000_000)]))
+            stack.enter_context(patch.object(media.socket,'socket'))
+            stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
+            stack.enter_context(patch.object(media,'engine_ready'))
+            stack.enter_context(patch.object(media,'run',side_effect=run))
+            stack.enter_context(patch.object(media,'probe',return_value=(video,audio,[],1200)))
+            stack.enter_context(patch.object(media,'decode_sample',return_value=True))
+            media.acquire(CURRENT,'fixture',self.root,commit,lambda:False,
+                          lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
+        self.assertEqual(attempted,[first,alternative])
 
     def test_priority_next_then_up_next_then_movies(self):
         self.sync(hot=[NEXT])
@@ -557,6 +593,33 @@ class MediaCache(unittest.TestCase):
         films=[entry('Movie.Name.2020.720p.x264.mkv'),entry('Other.Movie.2020.720p.x264.mkv'),
                entry('Movie.Name.2010.720p.x264.mkv')]
         self.assertEqual(len(media.select(FILM_ITEM,films)),1)
+
+    def test_video_selection_prefers_promising_bilingual_sources(self):
+        labels=['Example.S02E11.720p.ENG.mkv','Example.S02E11.720p.MULTI.mkv',
+                'Example.S02E11.720p.ITA.ENG.mkv']
+        entries=[dict(name='Torrentio 720p',title='👤 20 💾 412 MB',infoHash=str(i)*40,
+                      fileIdx=0,behaviorHints=dict(filename=label)) for i,label in enumerate(labels,1)]
+        self.assertEqual([x[1] for x in media.select(CURRENT,entries)],['3'*40,'2'*40,'1'*40])
+
+    def test_missing_caption_checks_episode_frame_rate_and_host(self):
+        source = self.root/'raw.mkv'
+        source.write_bytes(bytes(131072))
+        original = dict(lang='ita',fpsMilli=23976,season=2,episode=11,
+                        url=f'https://{subtitles.CAPTION_HOST}/verified.srt')
+        rows = [dict(original,episode=12),dict(original,fpsMilli=25000),
+                dict(original,url='https://example.net/wrong.srt'),
+                dict(original,lang='eng'),original]
+        def execute(command):
+            Path(command[-1]).write_text('WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nOpening\n\n'
+                                        '00:13:59.000 --> 00:14:00.000\nClosing\n')
+            return True
+        with patch.object(subtitles,'fetch',side_effect=[json.dumps({'subtitles':rows}),b'valid SubRip']) as fetch:
+            found = subtitles.find_missing(media.FFMPEG,source,self.root,CURRENT,
+                                           dict(avg_frame_rate='24000/1001'),1200,{'eng'},execute)
+        self.assertEqual(set(found),{'ita'})
+        self.assertEqual(fetch.call_count,2)
+        self.assertIn(f'/subtitles/series/{CURRENT["imdb"]}:2:11/videoHash=0000000000020000',fetch.call_args_list[0].args[1])
+        self.assertEqual(fetch.call_args_list[1].args,(subtitles.CAPTION_HOST,'/verified.srt'))
 
     def test_audio_keeps_both_requested_main_tracks(self):
         english=dict(index=1,codec_name='ac3',tags={'language':'en-US'},disposition={'default':1})

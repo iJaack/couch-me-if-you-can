@@ -225,11 +225,13 @@ def select(item, streams):
             continue
         avc = bool(re.search(r'(?i)(?:x264|h[. ]?264|avc)', name))
         languages = len(audio_hints(label+' '+name))
+        multilingual = bool(re.search(r'(?i)\b(?:multi(?:lingual|audio)?|dual[ ._-]*audio)\b',name))
+        language_rank = 3 if languages==2 else 2 if multilingual else languages
         if item['kind']=='movie':
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
-            rank = (languages==2,digital,avc,int(peers[1]),int(quality[1]),-length)
+            rank = (language_rank,digital,avc,int(peers[1]),int(quality[1]),-length)
         else:
-            rank = (languages,avc,int(quality[1]),int(peers[1]),-length)
+            rank = (language_rank,avc,int(quality[1]),int(peers[1]),-length)
         choices.append((rank,info_hash.lower(),index,int(length)))
     ranked=sorted(choices,reverse=True)
     sources=set()
@@ -263,7 +265,7 @@ def run(args, interrupted, timeout):
 def probe(path):
     raw = subprocess.check_output(
         [FFPROBE, '-v', 'error', '-show_entries',
-         'stream=index,codec_name,codec_type,width,height,pix_fmt,duration:stream_tags=language,title:stream_disposition=default,forced:format=duration',
+         'stream=index,codec_name,codec_type,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
          '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
@@ -326,8 +328,12 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
     choices = choices[:SOURCE_TRIALS]
     with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
         trial = Path(directory)
-        for choice in [*choices, None]:
+        saved = None
+        alternative_tried = False
+        for position, choice in enumerate([*choices, None]):
             fallback = choice is None
+            if saved and (fallback or choice[0][0]<2 or alternative_tried):
+                break
             if fallback:
                 if fastest_partial is None:
                     break
@@ -336,16 +342,21 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                 raise Interrupted()
             _, info_hash, index, length = choice
             maxsize = min(SOURCE_LIMIT, length + 70_000_000)
-            if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
+            held_size = saved[0].stat().st_size if saved else 0
+            if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000 + held_size):
                 continue
+            if saved:
+                alternative_tried = True
             attempted = True
-            for port in ports:
-                try:
+            try:
+                for port in ports:
                     with socket.socket() as test:
                         test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                         test.bind(('127.0.0.1',port))
-                except OSError:
-                    raise EngineBusy()
+            except OSError:
+                if saved:
+                    break
+                raise EngineBusy()
             (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
             (trial/'data').mkdir(exist_ok=True)
             (trial/'server-settings.json').write_text(json.dumps({
@@ -362,6 +373,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                                    LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//len(PORT_PAIRS)),
                                    LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                elapsed = 0
                 try:
                     engine_ready(process, ports[0], interrupted)
                     url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
@@ -382,10 +394,15 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                     except Interrupted:
                         if interrupted():
                             raise
-                        if not budget(0):
+                        if not budget(0) and not saved:
                             raise WaitingForSpace()
                         good = False
-                    elapsed = time.monotonic() - started
+                    finally:
+                        elapsed = time.monotonic() - started
+                except (EngineBusy, Unavailable):
+                    if not saved:
+                        raise
+                    good = False
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -433,12 +450,27 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                 if not 0 < staged.stat().st_size <= SOURCE_LIMIT or interrupted():
                     continue
                 # Do not advertise a partly written or undecodable file.
-                for position in (5, int(end)-8):
-                    if not decode_sample(staged,position,interrupted):
+                for sample_time in (5, int(end)-8):
+                    if not decode_sample(staged,sample_time,interrupted):
                         break
                 else:
-                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,
-                                                      lambda args:run(args,interrupted,30))
+                    bilingual = set(labels)==set(cache_subtitles.CODES)
+                    if saved and not bilingual:
+                        break
+                    execute = lambda args:run(args,interrupted,30)
+                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute)
+                    captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute))
+                    remaining = choices[position+1:]
+                    if not bilingual and any(candidate[0][0]>=2 for candidate in remaining):
+                        held = trial/'playable.mp4'
+                        staged.replace(held)
+                        held_captions = {}
+                        for code, path in captions.items():
+                            stored = trial/f'playable.{code}.vtt'
+                            path.replace(stored)
+                            held_captions[code] = stored
+                        saved = (held,held_captions,end)
+                        continue
                     if commit(staged,captions,end):
                         return
                     raise Interrupted()
@@ -447,6 +479,10 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
             finally:
                 raw.unlink(missing_ok=True)
                 staged.unlink(missing_ok=True)
+        if saved:
+            if not interrupted() and commit(*saved):
+                return
+            raise Interrupted()
     if not attempted:
         raise WaitingForSpace()
     if runtime_mismatch:
