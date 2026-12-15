@@ -129,13 +129,8 @@ def build(get,queue,seen,now,previous,cache,activity=False,hidden=None,stremio=N
     except (Unavailable,OSError,ValueError,KeyError,TypeError):new=[]
     if stremio is not None:
         from stremio_sources import add_sources
-        previous_size=len(queue)
-        add_sources(queue,new,stremio)
-        art={show['ids']['slug']:picture(show) for show,_ in new}
-        for row in queue[previous_size:]:
-            if art.get(row['slug']):
-                row['img']=art[row['slug']]
-        used.update(key(row['name']) for row in queue)
+        # Playback availability can enrich a Trakt card. Calendar releases stay in Discovery.
+        add_sources(queue,[],stremio)
     if new:groups.append(('',new))
     for seed in seeds:
         try: related=get('/shows/'+seed['slug']+'/related?extended=full,images&limit=20')

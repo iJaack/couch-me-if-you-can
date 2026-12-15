@@ -63,19 +63,19 @@ class Discovery(unittest.TestCase):
   self.assertEqual(d.releases(get,[],NOW)[0][1]['season'],2)
   self.assertFalse(d.releases(get,[],NOW-dt.timedelta(days=3)))
   self.assertFalse(d.releases(lambda p:[dict(show=SHOW)] if 'hidden' in p else get(p),[],NOW))
- def test_promote_stremio_release_once(self):
+ def test_calendar_release_stays_in_discovery(self):
   def get(path):
    if 'calendar' in path:return [EVENT]
    if 'progress' in path:return dict(next_episode=EP)
    if 'related' in path:return []
-   return dict(SHOW,images=dict(fanart=['media.trakt.tv/shows/12/medium/fanart.webp']))
+   return SHOW
   queue=[dict(name='Seed',slug='seed')]
   with patch('stremio_sources.lookup',return_value='toastflix'),patch.object(d,'cover_queue'):
    groups=d.build(get,queue,set(),NOW,[],{'42':['max']},hidden={},stremio={})
-  self.assertFalse(groups)
-  self.assertEqual(queue[1]['watchSource'],'toastflix')
-  self.assertEqual(queue[1]['episode'],1)
-  self.assertIn('media.trakt.tv/',queue[1]['img'])
+  self.assertEqual(queue,[dict(name='Seed',slug='seed')])
+  self.assertEqual(groups[0]['seed'],'')
+  self.assertEqual(groups[0]['cards'][0]['episode'],1)
+  self.assertEqual(groups[0]['cards'][0]['name'],'Example')
  def test_exclude(self):
   q=[dict(slug='seed',name='Seed')]
   def get(path):return [SHOW,SHOW] if 'related' in path else []

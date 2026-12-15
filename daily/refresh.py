@@ -6,7 +6,7 @@ from source import ROOT,read_trakt,key,digest,discovery,images
 from catalog import shows
 from rank import refresh,viewing_profile
 from activity import sort_activity
-import providers,discover
+import discover
 os.umask(0o077)
 def save(file,value):
     raw=json.dumps(value,separators=(',',':'),ensure_ascii=False)
@@ -33,26 +33,13 @@ def make(activity_only=False):
         old=previous.get(key(row['name']),{})
         if old.get('jpeg') and not row.get('img'):row['jpeg']=old['jpeg']
     save('trakt-status.json',dict(source='api' if api else 'browser',count=len(queue),at=now().isoformat()))
-    states,rows=providers.collect()
-    save('providers.json',states)
     today=now().date()
-    cache={k:v for k,v in read('resume.json',{}).items() if k=='max'}
-    for site,state in states.items():
-        if state=='ok':
-            cache[site]=[dict(r,until=(today+dt.timedelta(days=3)).isoformat()) for r in rows if r['provider']==site]
-    cache={k:[r for r in v if r['until']>today.isoformat()] for k,v in cache.items()}
-    save('resume.json',cache)
-    hints=[r for r in read('observations.json',[]) if r['until']>today.isoformat() and not any(key(x['name'])==key(r['name']) for x in rows)]
-    save('observations.json',hints)
     excluded={}
     if api:
         import trakt_api
         get=trakt_api.reader()
         excluded=trakt_api.exclusions(get)
-    hidden_names={key(t['title']) for t in excluded.values()}
-    queue,progress=sort_activity(queue,[r for v in cache.values() for r in v if key(r['name']) not in hidden_names],
-        [r for r in hints if key(r['name']) not in hidden_names],
-        [] if api else read('progress.json',[]),today.isoformat())
+    queue,progress=sort_activity(queue,[] if api else read('progress.json',[]))
     if api:
         from episodes import resolve
         resolve(queue)
@@ -79,8 +66,8 @@ def make(activity_only=False):
             row.pop('progress',None)
             if row.get('episode'):
                 row['season']=int(row['season']);row['episode']=int(row['episode'])
-        data=discover.fit(dict(previous_feed,up=queue,collections=collections,picks=[r for r in previous_feed['picks'] if eligible(r['name'])]))
-        if not queue or not data['picks']:raise ValueError('incomplete')
+        data=discover.fit(dict(previous_feed,up=queue,upSource='trakt',collections=collections,picks=[r for r in previous_feed['picks'] if eligible(r['name'])]))
+        if not data['picks']:raise ValueError('incomplete')
         save('daily.json',data)
         save('progress.json',progress)
         return data
@@ -120,8 +107,8 @@ def make(activity_only=False):
         row.pop('progress',None)
         up.append(row)
     images(up+ranked)
-    data=discover.fit({'date':now().date().isoformat(),'up':up,'picks':ranked,'collections':collections})
-    if not up or not ranked or len(json.dumps(data).encode())>2800000:raise ValueError('invalid feed')
+    data=discover.fit({'date':now().date().isoformat(),'up':up,'upSource':'trakt','picks':ranked,'collections':collections})
+    if not ranked or len(json.dumps(data).encode())>2800000:raise ValueError('invalid feed')
     save('daily.json',data)
     save('progress.json',progress)
     return data
@@ -169,13 +156,9 @@ def event_refresh(force=False):
         prior.pop('stremioWindow',None)
         if not force and marker in (read('event-trakt.json',{}),prior):return False
         current=now()
-        day=current.date().isoformat()
         previous={key(x['name']):x for x in data.get('up',[])}
         queue,_=trakt_api.collect(get,current.timestamp(),{x['slug'] for x in previous.values() if x.get('slug')})
-        hidden={key(t['title']) for t in trakt_api.exclusions(get).values()}
-        provider=[r for r in read('resume.json',{}).get('max',[]) if r['until']>day and key(r['name']) not in hidden]
-        hints=[r for r in read('observations.json',[]) if key(r['name']) not in hidden]
-        queue,progress=sort_activity(queue,provider,hints,read('progress.json',[]),day)
+        queue,progress=sort_activity(queue,read('progress.json',[]))
         changed=[]
         for row in queue:
             old=previous.get(key(row['name']),{})
@@ -188,7 +171,7 @@ def event_refresh(force=False):
         resolve(changed)
         for row in queue:
             for field in ('imdb','progress','providerProgress'):row.pop(field,None)
-        data=discover.fit(dict(data,up=queue))
+        data=discover.fit(dict(data,up=queue,upSource='trakt'))
         save('daily.json',data)
         save('progress.json',progress)
         if (ROOT/'delivery').exists() and (ROOT/'enabled').exists():deliver(enrich=False)

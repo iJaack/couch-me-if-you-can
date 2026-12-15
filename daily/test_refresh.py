@@ -13,34 +13,30 @@ class Tests(unittest.TestCase):
   self.addCleanup(patcher.stop)
  def test_priority(self):
   old=[dict(name='One',season=1,episode=1),dict(name='Two',season=1,episode=1)]
-  hint=[dict(name='Example',date='2026-12-13',until='2026-12-20')]
-  def resolve(prior,day):return r.sort_activity(old,[],hint,prior,'2026-12-'+str(day))
-  first,ids=resolve([],13)
-  self.assertEqual(first[0]['name'],'Example')
+  first,ids=r.sort_activity(old,[])
+  self.assertEqual(first,old)
   old[1]['episode']=2
-  second,ids=resolve(ids,14)
+  second,ids=r.sort_activity(old,ids)
   self.assertEqual(second[0]['name'],'Two')
-  self.assertEqual(resolve(ids,15)[0],second)
-  self.assertEqual(len(resolve(ids,20)[0]),2)
+  self.assertEqual(r.sort_activity(old,ids)[0],second)
   old.pop()
-  self.assertEqual(resolve(ids,21)[0],old)
- def test_rewatch(self):
-  q=[dict(name='Some series',season=5,episode=12)]
-  provider=[dict(name='Some Series',provider='max',progress='S1 E2')]
-  first,ids=r.sort_activity(q,provider,[],[],'2026-12-13')
-  self.assertEqual(len(first),1)
-  self.assertEqual(first[0],q[0])
-  self.assertEqual(r.sort_activity([],provider,[],[],'2026-12-13')[0],provider)
+  self.assertEqual(r.sort_activity(old,ids)[0],old)
+ def test_deduplicate_trakt_activity(self):
+  q=[dict(name='Some series',season=5,episode=12),dict(name='Some Series',season=5,episode=13)]
+  first,ids=r.sort_activity(q,[])
+  self.assertEqual(first,q[:1])
+  self.assertEqual(r.sort_activity([],ids),([],[]))
  def test_signed_out(self):
   r.save('daily.json',{'up':[dict(name='An example',season=2,episode=2)],'picks':[]})
-  with patch.object(r.providers,'collect',return_value=({'max':'login'},[])),patch.object(r,'read_trakt',side_effect=RuntimeError):
+  with patch.object(r,'read_trakt',side_effect=RuntimeError):
    self.assertRaises(RuntimeError,r.make)
    self.assertEqual(r.read('daily.json',{})['up'][0]['episode'],2)
  def test_seen(self):
   q=[dict(name='Derry Girls',season='1',episode='2',slug='derry-girls')]
-  with patch.object(r.providers,'collect',return_value=({},[])),patch.object(r,'read_trakt',return_value=(q,{'camera-cafe':4,'derry-girls':1,'klaus-2019':1})),patch.object(r,'discovery',return_value=[{'name':'Fiction','netflix':'80183187'}]),patch.object(r,'images'),patch.object(r,'refresh',side_effect=lambda _,rows:list(range(len(rows)))):
+  with patch.object(r,'read_trakt',return_value=(q,{'camera-cafe':4,'derry-girls':1,'klaus-2019':1})),patch.object(r,'discovery',return_value=[{'name':'Fiction','netflix':'80183187'}]),patch.object(r,'images'),patch.object(r,'refresh',side_effect=lambda _,rows:list(range(len(rows)))):
    data=r.make()
    self.assertEqual(data['up'][0]['episode'],2)
+   self.assertEqual(data['upSource'],'trakt')
    self.assertFalse({'Camera Café','Derry Girls','Klaus'} & {t['name'] for t in data['picks']})
  def test_failure_retains(self):
   r.save('daily.json',{'date':'2025-01-02'})
@@ -56,17 +52,20 @@ class Tests(unittest.TestCase):
   (self.root/'delivery').touch()
   old=dict(name='Example',slug='example',season=1,episode=1,target=['example',1,1,'98765432'])
   picks=[{'name':'Other','netflix':'12345678'}]
-  r.save('daily.json',dict(date='2026-12-14',up=[old],picks=picks))
+  provider=dict(name='Provider series',slug='provider-max',provider='max')
+  r.save('daily.json',dict(date='2026-12-14',up=[provider,old],picks=picks))
+  r.save('resume.json',[provider])
   next_episode=dict(old,episode=2)
   reader=lambda path:{'episodes':{'watched_at':'new'},'movies':{}}
-  with patch.object(tr,'reader',return_value=reader),patch.object(tr,'exclusions',return_value={}),patch.object(tr,'collect',return_value=([next_episode],{})) as collect,patch.object(r,'deliver') as deliver,patch.object(r,'refresh') as rank,patch.object(r.providers,'collect') as providers:
+  with patch.object(tr,'reader',return_value=reader),patch.object(tr,'exclusions',return_value={}),patch.object(tr,'collect',return_value=([next_episode],{})) as collect,patch.object(r,'deliver') as deliver,patch.object(r,'refresh') as rank:
    self.assertTrue(r.event_refresh())
    self.assertFalse(r.event_refresh())
    collect.assert_called_once()
    deliver.assert_called_once_with(enrich=False)
    rank.assert_not_called()
-   providers.assert_not_called()
   feed=r.read('daily.json',{})
+  self.assertEqual(len(feed['up']),1)
+  self.assertEqual(feed['upSource'],'trakt')
   self.assertEqual(feed['up'][0]['episode'],2)
   self.assertNotIn('target',feed['up'][0])
   self.assertEqual(feed['picks'],picks)

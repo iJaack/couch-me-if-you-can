@@ -79,32 +79,31 @@ window.upNext = function (base, live) {
   }
   function parse(data){
     if(!/^20\d\d-\d\d-\d\d$/.test(data.date)||!Array.isArray(data.up)||data.up.length>12||!data.picks.length||data.picks.length>40)throw Error('invalid');
-    var up=data.up.map(function(r){
+    var traktRows=data.upSource==='trakt'?data.up:[];
+    var up=traktRows.filter(function(r){
+      return r&&!r.provider&&typeof r.slug==='string'&&r.slug.indexOf('provider-')!==0;
+    }).map(function(r){
       if(r.episode!==undefined&&(!Number.isInteger(r.season)||!Number.isInteger(r.episode)||r.season<0||r.episode<1))throw Error('episode');
       var provider=Object.prototype.hasOwnProperty.call(providers,r.slug)?providers[r.slug]:['Apps',null];
-      if(r.slug==='provider-netflix'&&r.netflix)provider=['Netflix','netflix',r.netflix];
-      var stremio=!r.provider && !r.target && r.season>0 && r.episode &&
+      var stremio=!r.target && r.season>0 && r.episode &&
         (r.watchSource==='toastflix'||r.watchSource==='stremio');
       if(stremio)provider=providers['provider-stremio'];
       var t=title(r,provider);
       t.slug=r.slug;
-      t.providerResume=!!r.provider;
       t.cacheLookup=typeof r.cacheLookup==='string'&&r.cacheLookup.length<280?
         r.cacheLookup:[r.slug||'',r.season||'',r.episode||'',r.name].join('|');
-      if(r.provider)t.episode='Continue watching';
-      else if(r.episode)t.episode='S'+r.season+' · E'+r.episode;
-      t.description=r.provider?'Continue in '+t.source:r.episode?'Next on Trakt':'Continue with your streaming profile.';
-      if(!r.provider&&release(r,t))t.description=t.badge+' · Aired '+r.fresh;
+      if(r.episode)t.episode='S'+r.season+' · E'+r.episode;
+      t.description='Next on Trakt';
+      if(release(r,t))t.description=t.badge+' · Aired '+r.fresh;
       if(stremio){
         t.action='Open Stremio';
         t.description=r.watchSource==='toastflix'?'Episode listed by ToastFlix':'Episode listed by Torrentio';
       }
-      t.until=r.until;
       if(r.slug==='the-big-bang-theory'&&(!window.CONFIG||window.CONFIG.bundledArtwork!==false))t.art='bang.jpg';
       var a=r.target;
-      if(!r.provider && r.season>0 && r.episode && Array.isArray(a) && a.length===4 &&
+      if(r.season>0 && r.episode && Array.isArray(a) && a.length===4 &&
           a[0]===r.slug && a[1]===r.season && a[2]===r.episode && typeof a[3]==='string'){
-        if(t.app==='netflix' && provider[2] && r.slug!=='provider-netflix' && /^[0-9]{8}$/.test(a[3])){
+        if(t.app==='netflix' && provider[2] && /^[0-9]{8}$/.test(a[3])){
           t.series=t.params;
           t.params={contentTarget:'m=https://www.netflix.com/watch/'+a[3]+'&source_type=4'};
           t.action='Play episode on Netflix';
@@ -183,13 +182,9 @@ window.upNext = function (base, live) {
     var premieres=cache.cards('watchlistShows','Watchlist',providers);
     var films=cache.cards('films','Watchlist',providers);
     var offline=cache.cards('pins','Keep offline',providers);
-    var progress=cache.progress(), known=Object.create(null), promoted=Object.create(null);
+    var progress=cache.progress();
     (saved?saved.up:[]).forEach(function(t){
-      if(t.until&&Date.parse(t.until+'T00:00:00Z')<=Date.now())return;
-      if(premieres.some(function(premiere){
-        return premiere.slug===t.slug || (t.providerResume &&
-          t.name.replace(/ · S\d+ E\d+(?: · Trakt .*)?$/,'').toLowerCase()===premiere.name.toLowerCase());
-      }))return;
+      if(premieres.some(function(premiere){return premiere.slug===t.slug;}))return;
       t.up=true;up.push(t);
     });
     var list=[];
@@ -198,26 +193,6 @@ window.upNext = function (base, live) {
       return savedPosition?Object.assign({},t,{progress:savedPosition}):t;
     }
     function append(t){var k=':'+t.name.toLowerCase();if(!used[k]){used[k]=true;list.push(t);}}
-    up.concat(films,offline).forEach(function(t){
-      var id=cache.cardId(t);
-      if(id&&!known[id])known[id]=t;
-    });
-    var premiereIds=premieres.map(cache.cardId);
-    Object.keys(progress).sort(function(a,b){
-      return (progress[b].updatedAt||0)-(progress[a].updatedAt||0);
-    }).forEach(function(id){
-      if(premiereIds.indexOf(id)>=0)return;
-      var savedPosition=progress[id], t=known[id];
-      if(!t){
-        if(typeof savedPosition.name!=='string'||!savedPosition.name.trim()||savedPosition.name.length>110)return;
-        var episode=/^e-\d+-(\d+)-(\d+)$/.exec(id);
-        t={name:savedPosition.name,cacheId:id,source:'Letto',app:null,color:'#214761',
-          episode:episode?'S'+episode[1]+' · E'+episode[2]:''};
-      }
-      promoted[id]=true;
-      list.push(Object.assign({},t,{up:true,progress:savedPosition}));
-      used[':'+t.name.toLowerCase()]=true;
-    });
     tv.forEach(function(t){
       var rows=saved&&saved.guide[t.number];
       t.schedule=Array.isArray(rows)?rows.slice(0,80).filter(function(e){
@@ -225,9 +200,7 @@ window.upNext = function (base, live) {
           typeof e[2]==='string'&&e[2].length<=110;
       }):[];
     });
-    up.concat(films).forEach(function(t){
-      if(!promoted[cache.cardId(t)])append(withProgress(t));
-    });
+    up.concat(films).forEach(function(t){append(withProgress(t));});
     premieres.forEach(function(t){
       used[':'+t.name.toLowerCase()]=true;
       list.push(withProgress(t));

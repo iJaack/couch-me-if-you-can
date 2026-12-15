@@ -7,7 +7,7 @@ process.setgid(20);
 process.setuid(501);
 const root='/media/developer/apps/usr/palm/applications/com.gathin.tvhome/';
 const version=JSON.parse(fs.readFileSync(root+'appinfo.json','utf8')).version;
-if(!['1.2.4','1.2.5','1.2.6','1.2.7','1.2.8','1.2.9','1.2.10','1.2.11','1.2.12','1.2.13','1.2.14','1.2.15','1.2.16','1.2.17','1.2.18','1.2.19','1.2.20','1.2.21'].includes(version))process.exit(3);
+if(!['1.2.4','1.2.5','1.2.6','1.2.7','1.2.8','1.2.9','1.2.10','1.2.11','1.2.12','1.2.13','1.2.14','1.2.15','1.2.16','1.2.17','1.2.18','1.2.19','1.2.20','1.2.21','1.2.22'].includes(version))process.exit(3);
 let size=0,parts=[];
 process.stdin.on('data',function(chunk){
   size+=chunk.length;
@@ -16,7 +16,7 @@ process.stdin.on('data',function(chunk){
 });
 process.stdin.on('end',function(){
   const raw=Buffer.concat(parts),data=JSON.parse(raw.toString('utf8'));
-  if(!/^20\d\d-\d\d-\d\d$/.test(data.date)||!Array.isArray(data.up)||(!data.up.length&&!['1.2.17','1.2.18','1.2.19','1.2.20','1.2.21'].includes(version))||data.up.length>12||
+  if(!/^20\d\d-\d\d-\d\d$/.test(data.date)||!Array.isArray(data.up)||(!data.up.length&&!['1.2.17','1.2.18','1.2.19','1.2.20','1.2.21','1.2.22'].includes(version))||data.up.length>12||
      !Array.isArray(data.picks)||!data.picks.length||data.picks.length>40)process.exit(5);
   for(const item of data.up.concat(data.picks)){
     if(typeof item.name!=='string'||!item.name.trim()||item.name.length>110)process.exit(6);
