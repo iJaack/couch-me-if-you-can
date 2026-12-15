@@ -52,22 +52,9 @@
 #lettoLocalPlayer .playerPlay { background: #92f2d3; color: #09241d; }
 #lettoLocalPlayer .playerNext:disabled { opacity: .58; }
 .playerNextLabel { color: #c6d3db; font-size: 30px; white-space: nowrap; }
-.playIcon { width: 9px; height: 32px; border-left: 8px solid; border-right: 8px solid; box-sizing: content-box; }
-.isPaused .playIcon, .nextIcon::before {
-  width: 0;
-  height: 0;
-  border: 16px solid transparent;
-  border-left: 26px solid currentColor;
-  border-right: 0;
-}
-.isPaused .playIcon { margin-left: 6px; }
-.nextIcon { display: flex; align-items: center; }
-.nextIcon::before { content: ''; border-width: 13px 0 13px 21px; }
-.nextIcon::after { content: ''; width: 5px; height: 27px; margin-left: 4px; background: currentColor; border-radius: 2px; }
-.captionsIcon { width: 36px; height: 28px; border: 3px solid; border-radius: 5px; box-sizing: border-box; }
-.captionsIcon::before, .captionsIcon::after { content: ''; display: block; height: 3px; margin: 4px auto; background: currentColor; border-radius: 2px; }
-.captionsIcon::before { width: 13px; margin-left: 6px; margin-top: 7px; }
-.captionsIcon::after { width: 20px; }
+#lettoLocalPlayer .controlIcon { display: block; width: 42px; height: 42px; }
+#lettoLocalPlayer .playIcon, #lettoLocalPlayer .isPaused .pauseIcon { display: none; }
+#lettoLocalPlayer .isPaused .playIcon { display: block; }
 #lettoLocalPlayer button:focus, #lettoLocalPlayer button:hover, #lettoLocalPlayer input:focus { outline: 3px solid #92f2d3; outline-offset: 3px; }
 .playerCaption {
   position: absolute;

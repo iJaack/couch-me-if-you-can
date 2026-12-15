@@ -139,6 +139,9 @@ window.lettoCache = (function () {
       var card={name:row.name,source:provider[0],app:provider[1],collection:collection,
         color:'#214761',cacheId:row.id,catalogListed:provider!==providers['provider-stremio'],
         episode:row.episode?'S'+row.season+' · E'+row.episode:row.year?String(row.year):''};
+      if(typeof row.art==='string' && /^https:\/\/media\.trakt\.tv\/(?:movies|shows)\/[0-9]+\/(?:medium|thumb)\/(?:poster|fanart)\.webp$/.test(row.art)){
+        card.art=row.art;
+      }
       if(kind==='watchlistShows'){
         card.slug=row.slug;
         card.description='Series premiere';

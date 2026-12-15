@@ -130,14 +130,16 @@ class Service:
                 feed.get('up',[]), excluded, now, lambda p:self.details_for(get,p))
             seen = set()
             films = []
-            for record in policy.paged(get,'/sync/watchlist/movies?extended=full'):
-                item = policy.movie(record['movie'])
+            for record in policy.paged(get,'/sync/watchlist/movies?extended=full,images'):
+                movie = record['movie']
+                item = policy.movie(movie)
                 if item['id'] not in seen:
-                    item['aired'] = policy.release(record['movie'].get('released'),now)
+                    item['aired'] = policy.release(movie.get('released'),now)
+                    item['art'] = discover.trakt_art(movie,'movie','fanart') or discover.trakt_art(movie,'movie','poster')
                     seen.add(item['id'])
                     films.append(item)
             saved_shows = {}
-            for record in policy.paged(get,'/sync/watchlist/shows?extended=full'):
+            for record in policy.paged(get,'/sync/watchlist/shows?extended=full,images'):
                 show = record['show']
                 if show['ids']['trakt'] in excluded:
                     continue
@@ -145,6 +147,7 @@ class Service:
                 if first_aired and not policy.release(first_aired,now):
                     continue
                 item = policy.episode(show,1,1)
+                item['art'] = discover.picture(show) or discover.trakt_art(show,'show','poster')
                 saved_shows[item['id']] = item
             with self.state.lock:
                 before = self.state.db['items'].copy()

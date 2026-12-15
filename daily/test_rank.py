@@ -10,6 +10,13 @@ import rank
 
 
 class RankingUsageTests(unittest.TestCase):
+    def test_partial_model_ranking_preserves_all_catalogue_entries(self):
+        order=rank.validate({'order':[2,2,99,False,0]},4)
+        self.assertEqual(order,[2,0])
+        self.assertEqual(rank.apply_order(order,[2,3,1,0]),[1,2,0,3])
+        with self.assertRaises(ValueError):
+            rank.validate({'order':[99,False]},4)
+
     def test_usage_is_counted_once_and_private(self):
         events = '\n'.join(map(json.dumps,[
             {'type':'item.completed','item':{'text':'private ranking output'}},

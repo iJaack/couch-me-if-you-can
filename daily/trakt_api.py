@@ -9,7 +9,7 @@ REDIRECT='http://127.0.0.1:43827/callback'
 SESSION=ROOT/'trakt-session.json'
 class Unavailable(Exception):pass
 
-def request(path,client,token=None,body=None):
+def request(path,client,token=None,body=None,*,pagination=False):
     auth=path=='/oauth/token'
     write=body is not None and not auth
     if write and (path!='/sync/history' or not token):raise ValueError('invalid route')
@@ -20,7 +20,11 @@ def request(path,client,token=None,body=None):
         conn.request('POST' if body is not None else 'GET',path,json.dumps(body) if body is not None else None,headers)
         response=conn.getresponse()
         if response.status!=(201 if write else 200):raise Unavailable('HTTP '+str(response.status))
-        return json.loads(response.read(16*1024*1024))
+        data=json.loads(response.read(16*1024*1024))
+        if pagination:
+            return data,{field:response.getheader('X-Pagination-'+header) for field,header in
+                         (('page','Page'),('pages','Page-Count'),('items','Item-Count'))}
+        return data
     finally:conn.close()
 
 def persist(client,auth):
@@ -66,12 +70,49 @@ def connect(client):
         persist(client,auth)
         print('Trakt authorized')
 
-def reader():
+def reader(*,pagination=False):
     auth=json.loads(SESSION.read_text())
     client=auth['client']
     if auth['expires']<time.time()+300:
         auth=persist(client,request('/oauth/token',client,body=dict(grant_type='refresh_token',client_id=client,refresh_token=auth['refresh'],redirect_uri=REDIRECT)))
+    if pagination:
+        return lambda path:request(path,client,auth['access'],pagination=True)
     return lambda path,body=None:request(path,client,auth['access'],body) if body is not None else request(path,client,auth['access'])
+
+
+def watched_catalog(get_page):
+    """Read one complete Trakt snapshot of watched titles and play totals."""
+    catalog={}
+    for kind in ('show','movie'):
+        titles={}
+        page=1
+        expected=None
+        while True:
+            rows,headers=get_page(f'/sync/watched/{kind}s?extended=full&limit=250&page={page}')
+            try:
+                number,pages,items=(int(headers[field]) for field in ('page','pages','items'))
+            except (TypeError,ValueError,KeyError) as error:
+                raise Unavailable('Missing Trakt history pagination') from error
+            if (not isinstance(rows,list) or number!=page or items<0 or pages<0 or
+                    (pages<page and (page!=1 or items or rows)) or
+                    (expected is not None and expected!=(pages,items))):
+                raise Unavailable('Changed or incomplete Trakt history')
+            expected=(pages,items)
+            for row in rows:
+                try:
+                    identity=row[kind]['ids']['trakt']
+                except (TypeError,KeyError) as error:
+                    raise Unavailable('Invalid Trakt history title') from error
+                if type(identity) is not int or identity<1 or identity in titles:
+                    raise Unavailable('Invalid or repeated Trakt history title')
+                titles[identity]=row
+            if page>=pages:
+                if len(titles)!=items:
+                    raise Unavailable('Incomplete Trakt history')
+                break
+            page+=1
+        catalog[kind]=list(titles.values())
+    return catalog
 
 def record_episode(get,show,season,episode,at):
     detail=get(f'/shows/{show}/seasons/{season}/episodes/{episode}')

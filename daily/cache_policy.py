@@ -426,13 +426,13 @@ class State:
                 provider,_,target=(item.get('offer') or '').partition(':')
                 listed=item.get('aired') and provider in SERVICES.values()
                 if self.ready(identity) or listed:
-                    films.append(dict(id=identity,name=item['name'],year=item.get('year'),
+                    films.append(dict(id=identity,name=item['name'],year=item.get('year'),art=item.get('art'),
                                       service=provider if listed else None,
                                       providerId=target if listed else None))
             pins=[dict(id=i,name=self.db['items'][i]['name'],year=self.db['items'][i].get('year'),
                        season=self.db['items'][i].get('season'),episode=self.db['items'][i].get('episode'))
                   for i in self.db['pins']]
-            premieres=[{key:self.db['items'][identity][key] for key in ('id','name','slug','season','episode')}
+            premieres=[{key:self.db['items'][identity].get(key) for key in ('id','name','slug','season','episode','art')}
                        for identity in self.db.get('watchlist_shows',[])]
             successors={}
             for identity,next_item in self.db.get('successors',{}).items():

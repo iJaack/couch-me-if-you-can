@@ -53,8 +53,11 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 .vtop strong{font-size:64px;letter-spacing:-3px;margin-right:auto}
 .vtop strong i{color:#92f2d3}
 .vtop button{padding:9px 16px;margin-right:28px}
-.vtop .cachePin{font-size:25px;margin-right:13px}
-.vtop .cornerAction{font-size:25px;margin-right:0}
+.vtop .libraryIcon{position:relative;display:flex;align-items:center;justify-content:center;flex:0 0 66px;width:66px;height:58px;padding:0;margin-right:19px}
+.vtop .libraryIcon .controlIcon{width:37px;height:37px;display:block}
+#viewer .vtop .cachePin[aria-pressed="true"]{color:#92f2d3}
+.vtop .libraryIcon.active::after,.vtop .libraryIcon:hover::after{content:attr(aria-label);position:absolute;z-index:2;top:calc(100% + 17px);right:0;padding:7px 12px;border-radius:7px;background:#142332;color:#fff;font-size:23px;line-height:1.2;white-space:nowrap;pointer-events:none}
+.vtop .cornerAction{margin-right:0}
 .vtop .cachePin:disabled{opacity:.42}
 #viewer .showCard{font-size:36px;font-weight:500;text-align:left;background-position:center;background-size:cover}
 #viewer .showCard + .showCard,.appRow button + button{margin-left:30px}

@@ -34,11 +34,12 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<div class="playerControls"><h2></h2><div class="playerTimeline">' +
     '<span class="playerPosition">0:00</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Playback position">' +
     '<span class="playerDuration">0:00</span></div><div class="playerActions">' +
-    '<button type="button" class="playerPlay" aria-label="Pause"><span class="playIcon" aria-hidden="true"></span></button>' +
+    '<button type="button" class="playerPlay" aria-label="Pause"><span class="pauseIcon">' + window.lettoIcon('pause') +
+    '</span><span class="playIcon">' + window.lettoIcon('play') + '</span></button>' +
     '<span class="playerStatus" role="status"></span>' +
     '<button type="button" class="playerLanguages" aria-label="Audio &amp; Subtitles" aria-expanded="false">' +
-    '<span class="captionsIcon" aria-hidden="true"></span></button>' +
-    '<button type="button" class="playerNext" hidden><span class="nextIcon" aria-hidden="true"></span></button>' +
+    window.lettoIcon('captions') + '</button>' +
+    '<button type="button" class="playerNext" hidden>' + window.lettoIcon('next') + '</button>' +
     '<span class="playerNextLabel" hidden></span>' +
     '</div></div><section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
   panel.querySelector('h2').textContent = title;

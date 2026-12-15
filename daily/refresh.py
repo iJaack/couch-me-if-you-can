@@ -4,7 +4,7 @@ import tempfile,os,datetime as dt,json,subprocess,sys,fcntl,hashlib
 from zoneinfo import ZoneInfo
 from source import ROOT,read_trakt,key,digest,discovery,images
 from catalog import shows
-from rank import refresh
+from rank import refresh,viewing_profile
 from activity import sort_activity
 import providers,discover
 os.umask(0o077)
@@ -60,7 +60,8 @@ def make(activity_only=False):
     seen.update(digest(slug) for slug in history)
     collections=[]
     if api:
-        seen.update(discover.watched(get))
+        watched=trakt_api.watched_catalog(trakt_api.reader(pagination=True))
+        seen.update(discover.watched(watched))
         for show in excluded.values():
             seen.update(digest(x) for x in (show['title'], show['ids'].get('slug')) if x)
         cached=read('listings.json',{})
@@ -95,8 +96,9 @@ def make(activity_only=False):
     titles={k[0] for k in desc}
     desc.extend((c['name'],c['summary']) for c in related if c['name'] not in titles)
     focus={r['slug']:8 for r in queue[:5] if 'slug' in r}
-    save('topics.json',topics({**history,**focus}))
-    try: order=refresh(read('topics.json',topics(history)),desc)
+    interests=viewing_profile(watched,queue,now().timestamp()) if api else topics({**history,**focus})
+    save('topics.json',interests)
+    try: order=refresh(interests,desc)
     except (RuntimeError,ValueError,subprocess.TimeoutExpired,OSError):
         if not read('daily.json',{}):raise
         previous={key(t['name']):i for i,t in enumerate(read('daily.json',{})['picks'])}

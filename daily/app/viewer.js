@@ -149,7 +149,9 @@ window.createViewer = function (api) {
     var pin=host.querySelector('.cachePin');
     if(pin){
       pin.disabled=!cached||cached.status==='Mini offline';
-      setText(pin,cached&&cached.pinned?'Remove offline pin':'Keep offline');
+      var pinned=!!(cached&&cached.pinned);
+      pin.setAttribute('aria-label',pinned?'Remove offline pin':'Keep offline');
+      pin.setAttribute('aria-pressed',String(pinned));
     }
   }
   function parseTime(value) {
@@ -245,14 +247,18 @@ window.createViewer = function (api) {
     focus(i+1,delta?s.left:s.cursor);
   }
   function cinema(){
+    function action(icon,label,kind){
+      return '<button type="button" class="libraryIcon '+(kind||'')+'" aria-label="'+label+'">'+window.lettoIcon(icon)+'</button>';
+    }
     var html=shelves.map(function(s,i){
       return '<section class="rail" id="rail'+i+'"><h3><button class="heading">'+safeText(s.name)+'</button>'+
         '<span class="pager"><button class="prev" aria-label="Previous titles">‹</button><span class="count"></span><button class="next" aria-label="More titles">›</button></span></h3>'+
         '<div class="clip"><div class="row">'+s.items.map(card).join('')+'</div></div></section>';
     }).join('');
     var pinEnabled=window.lettoCache.enabled();
-    screen('cinema','<div class="wall"></div>'+top('<button>Apps</button><button>AirPlay</button><button class="switcher">'+safeText(libraryLabel)+'</button><button>Search</button>'+
-      (pinEnabled?'<button class="cachePin">Keep offline</button><button class="cornerAction">Canale 5 in corner</button>':''))+
+    screen('cinema','<div class="wall"></div>'+top(action('apps','Apps')+action('airplay','AirPlay')+
+      '<button class="switcher">'+safeText(libraryLabel)+'</button>'+action('search','Search')+
+      (pinEnabled?action('offline','Keep offline','cachePin')+action('corner','Canale 5 in corner','cornerAction'):''))+
       '<div class="hero"><small></small><h1></h1><p class="heroAction"></p>'+
       '<button class="resumeAction" type="button" tabindex="-1" hidden><span class="resumePlay" aria-hidden="true"></span>'+
       '<span class="resumeRemaining"></span></button><p class="blurb"></p></div><div class="shelf"><div class="stack">'+html+'</div></div>');
@@ -312,7 +318,8 @@ window.createViewer = function (api) {
       var previous=library[i];
       return t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
         t.up===previous.up&&sameProgress(t.progress,previous.progress)&&
-        t.collection===previous.collection&&t.episode===previous.episode&&t.description===previous.description&&t.badge===previous.badge&&
+        t.collection===previous.collection&&t.episode===previous.episode&&t.art===previous.art&&
+        t.description===previous.description&&t.badge===previous.badge&&
         (!t.up||JSON.stringify(t.params)===JSON.stringify(previous.params));
     });
     if(!same){

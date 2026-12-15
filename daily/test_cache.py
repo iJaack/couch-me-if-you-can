@@ -204,7 +204,9 @@ class MediaCache(unittest.TestCase):
         second=dict(season=1,number=2,first_aired=date)
         progress=dict(next_episode=first,seasons=[dict(number=1,episodes=[first.copy(),second.copy()])])
         future=dict(title='Future',ids=dict(trakt=13,slug='future'),first_aired='2027-01-01T10:00:00Z')
-        saved=[dict(show=SHOW),dict(show=future)]
+        show_art='media.trakt.tv/shows/12/medium/fanart.webp'
+        movie_art='media.trakt.tv/movies/900/medium/poster.webp'
+        saved=[dict(show=dict(SHOW,images={'fanart':[show_art]})),dict(show=future)]
         history=[]
         playback=[dict(show=SHOW,episode=first,progress=20,paused_at='2026-12-14T11:50:00Z')]
         feed=self.root/'daily.json'
@@ -213,7 +215,8 @@ class MediaCache(unittest.TestCase):
             route=path.split('?')[0]
             if route=='/sync/watchlist/shows':return saved
             if route=='/sync/watchlist/movies':
-                return [dict(movie=dict(FILM,released=date,ids=dict(FILM['ids'],tmdb=900)))]
+                return [dict(movie=dict(FILM,released=date,ids=dict(FILM['ids'],tmdb=900),
+                                        images={'poster':[movie_art]}))]
             if route=='/sync/watched/movies':return []
             if route=='/sync/watched/shows':return []
             if route=='/users/me/history':return history
@@ -234,6 +237,8 @@ class MediaCache(unittest.TestCase):
             public=svc.state.public()
             self.assertEqual([row['id'] for row in public['watchlistShows']],[premiere])
             self.assertEqual([row['id'] for row in public['films']],[FILM_ITEM['id']])
+            self.assertEqual(public['watchlistShows'][0]['art'],'https://'+show_art)
+            self.assertEqual(public['films'][0]['art'],'https://'+movie_art)
             self.assertEqual(svc.state.db['up'],[])
             self.assertIn(premiere,svc.state.ordered())
             self.assertEqual(public['next'][premiere]['id'],successor)

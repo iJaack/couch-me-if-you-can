@@ -1,6 +1,8 @@
 import datetime as dt,unittest
 from unittest.mock import patch
 import discover as d
+import rank
+import trakt_api
 NOW=dt.datetime(2026,12,13,12,tzinfo=dt.timezone.utc)
 SHOW=dict(title='Example',ids=dict(slug='example',trakt=4,tmdb=42),aired_episodes=11)
 EP=dict(season=2,number=1)
@@ -13,11 +15,36 @@ class Discovery(unittest.TestCase):
   self.assertEqual(rows[0]['year'],2027)
   self.assertEqual(rows[0]['poster'],'https://media.trakt.tv/shows/4/medium/poster.webp')
  def test_page(self):
-  def get(path):
-   if 'movies' in path:return [dict(movie=SHOW)]
-   if 'page=1' in path:return [dict(show=SHOW)]*250
-   return [dict(show=dict(SHOW,title='Older'))]
-  self.assertIn(d.digest('Older'),d.watched(get))
+  older=dict(SHOW,title='Older',ids=dict(trakt=6,slug='older'),genres=['western'])
+  def get_page(path):
+   if '/movies?' in path:
+    return [dict(movie=SHOW,plays=1)],dict(page='1',pages='1',items='1')
+   if 'page=1' in path:
+    return [dict(show=SHOW,plays=1)],dict(page='1',pages='2',items='2')
+   return [dict(show=older,plays=9)],dict(page='2',pages='2',items='2')
+  catalog=trakt_api.watched_catalog(get_page)
+  self.assertIn(d.digest('Older'),d.watched(catalog))
+  profile=rank.viewing_profile(catalog,[],NOW.timestamp())
+  self.assertIn('western',profile['shows']['genres'])
+  self.assertIn('Older',profile['shows']['recent'])
+  self.assertEqual(profile['movies']['recent'],['Example'])
+
+ def test_incomplete_history_is_rejected(self):
+  def get_page(path):
+   if 'page=1' in path:
+    return [dict(show=SHOW)],dict(page='1',pages='2',items='2')
+   return [],dict(page='2',pages='2',items='2')
+  with self.assertRaisesRegex(trakt_api.Unavailable,'Incomplete Trakt history'):
+   trakt_api.watched_catalog(get_page)
+
+ def test_watchlist_art_uses_only_trakt_image_paths(self):
+  film=dict(images={
+   'fanart':['https://other.invalid/example.webp'],
+   'poster':['media.trakt.tv/movies/42/medium/poster.webp'],
+  })
+  self.assertIsNone(d.trakt_art(film,'movie','fanart'))
+  self.assertEqual(d.trakt_art(film,'movie','poster'),'https://media.trakt.tv/movies/42/medium/poster.webp')
+  self.assertIsNone(d.trakt_art(film,'show','poster'))
  def test_offers(self):
   urls='<a href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.netflix.com%2Ftitle%2F123&uct_country=it">'
   page='justwatch.com/it/<h3>Stream</h3><ul>'+urls+'</ul>'

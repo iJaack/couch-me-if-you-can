@@ -8,17 +8,13 @@ SERVICES={'disneyplus.com':'disney','netflix.com':'netflix','primevideo.com':'pr
           'hbomax.com':'max','max.com':'max','tv.apple.com':'apple','nowtv.it':'now',
           'raiplay.it':'rai','mediasetinfinity.mediaset.it':'mediaset'}
 
-def watched(get):
+def watched(catalog):
     seen=set()
-    for kind in ('show','movie'):
-        for page in range(1,41):
-            rows=get('/sync/watched/%ss?extended=noseasons&limit=250&page=%d'%(kind,page))
-            for row in rows:
-                t=row[kind]
-                for v in (t['title'],t['ids'].get('slug')):
-                    if v:seen.add(digest(v))
-            if len(rows)<250:break
-        else:raise ValueError('incomplete watched catalog')
+    for kind,rows in catalog.items():
+        for row in rows:
+            title=row[kind]
+            for name in (title['title'],title['ids'].get('slug')):
+                if name:seen.add(digest(name))
     return seen
 
 def offers(page):
@@ -59,11 +55,15 @@ def lookup(tmdb,kind='tv'):
         return offers(page)
     except (ValueError,OSError,subprocess.SubprocessError):return None
 
+def trakt_art(item,kind,role):
+    images=(item.get('images') or {}) if isinstance(item,dict) else {}
+    paths=images.get(role) or []
+    pattern=rf'media\.trakt\.tv/{kind}s/\d+/(?:medium|thumb)/{role}\.webp'
+    return next(('https://'+path for path in paths if isinstance(path,str) and re.fullmatch(pattern,path)),None)
+
+
 def picture(show):
-    if not isinstance(show,dict):return None
-    art=(show.get('images') or {}).get('fanart') or []
-    if art and re.fullmatch(r'media\.trakt\.tv/shows/\d+/(?:medium|thumb)/fanart\.webp',art[0]):
-        return 'https://'+art[0]
+    return trakt_art(show,'show','fanart')
 
 def search_titles(rows):
     if not isinstance(rows,list):raise ValueError('Invalid search results')
@@ -79,13 +79,10 @@ def search_titles(rows):
         if not isinstance(title,str) or not 0<len(title.strip())<=110 or type(ident) is not int or ident<=0:continue
         if (kind,ident) in seen:continue
         seen.add((kind,ident))
-        posters=(item.get('images') or {}).get('poster') or []
-        poster=next((x for x in posters if isinstance(x,str) and re.fullmatch(
-            r'media\.trakt\.tv/(?:movies|shows)/\d+/(?:medium|thumb)/poster\.webp',x)),None)
         tmdb=ids.get('tmdb')
         result.append(dict(name=title,type=kind,trakt=ident,year=item.get('year'),
                            tmdb=tmdb if type(tmdb) is int and tmdb>0 else None,
-                           poster='https://'+poster if poster else None))
+                           poster=trakt_art(item,kind,'poster')))
         if len(result)==15:break
     return result
 

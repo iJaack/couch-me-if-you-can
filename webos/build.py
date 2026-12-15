@@ -17,7 +17,7 @@ CORNER_ID = HOME_ID + '.corner'
 COMMON = ('index.html', 'appinfo.json')
 HOME_FILES = COMMON + (
     'app.js', 'cache.js', 'daily.js', 'local_playback.js', 'seamless.js', 'search.js',
-    'viewer.js', 'style.css', 'player.css', 'viewer.css', 'fonts/OFL.txt', 'fonts/outfit.ttf',
+    'viewer.js', 'icons.js', 'style.css', 'player.css', 'viewer.css', 'fonts/OFL.txt', 'fonts/outfit.ttf',
 )
 CORNER_FILES = COMMON + ('corner.js', 'corner.css')
 
