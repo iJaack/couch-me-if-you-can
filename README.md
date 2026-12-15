@@ -1,6 +1,8 @@
 # TV Hub
 
-TV Hub brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface for LG webOS. Its companion service manages local playback, cache retention, and subtitle preferences.
+TV Hub is an independent home screen project for LG webOS. It brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
+
+Start with the [first public preview](https://github.com/iJaack/tv-hub/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
 ## Build and install on LG webOS
 
@@ -73,11 +75,11 @@ Use [the settings example](daily/settings.example.json) to create `daily/setting
 - Set `streaming_profile` and, where needed, `blocked_streaming_profile` if you use the optional browser reader.
 - For an existing SSH feed installation, set `tv_ssh_target` to the user and hostname approved for feed delivery. Set `tv_ssh_host_key_alias` if the pinned key uses a different name.
 
-## Before the first public release
+## Preview status
 
-1. Verify installation and launch on hardware via root SSH and LG Developer Mode.
-2. Give users a setup path for their own Trakt authorization, cache directory, and optional source adapters. Review provider permissions before enabling or documenting any source adapter for public use. Keep cached media, account credentials, and household data private.
-3. Review the full Git history for secrets and private data, then tag the verified revision in the public repository.
+The first preview includes the standalone Home app, the optional Corner IPK, and the companion source. The packages build from a clean checkout and the packaged interface passed Chromium checks with a simulated webOS bridge. Installation of these exact packages on a physical TV is still to be verified.
+
+A general-purpose companion setup guide for Trakt authorization, the cache directory, and optional source adapters is still in development.
 
 ## License
 
