@@ -1,5 +1,6 @@
 """Prepare one complete TV-compatible file with the mini's existing tools."""
 
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -22,7 +24,8 @@ SOURCE_LIMIT = 2_500_000_000
 CACHE_RATE = 8 * 1024**2
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
-LOOPBACK = r"""const net=require('net'),listen=net.Server.prototype.listen;
+ENGINE_PRELOAD = r"""const {EventEmitter}=require('events');
+const fs=require('fs'),net=require('net'),listen=net.Server.prototype.listen;
 const stream=Number(process.env.LETTO_STREAM_PORT),addon=Number(process.env.LETTO_ADDON_PORT);
 net.Server.prototype.listen=function(...a){
   const redirect=p=>Number(p)===11470?stream:Number(p)===12470?addon:p;
@@ -34,6 +37,32 @@ net.Server.prototype.listen=function(...a){
     a[0]=Object.assign({},first,{port:redirect(first.port),host:'127.0.0.1'});
   }
   return listen.apply(this,a);
+};
+
+// EngineFS publishes its options before constructing the torrent engine.
+// Both swarm controls compare the rate repeatedly during a transfer.
+const emit=EventEmitter.prototype.emit;
+const minimum=Number(process.env.LETTO_MIN_CACHE_RATE), maximum=Number(process.env.LETTO_MAX_CACHE_RATE);
+let rate=minimum, readAgain=0;
+function currentRate(){
+  const now=Date.now();
+  if(now>=readAgain){
+    readAgain=now+200;
+    rate=minimum;
+    try {
+      const current=Number(fs.readFileSync(process.env.LETTO_CACHE_RATE,'utf8'));
+      if(Number.isSafeInteger(current)&&current>=minimum&&current<=maximum)rate=current;
+    } catch {}
+  }
+  return rate;
+}
+EventEmitter.prototype.emit=function(event,...args){
+  if(event==='engine-create'&&args[1]?.swarmCap&&args[1]?.growler){
+    const options=args[1];
+    Object.defineProperty(options.swarmCap,'maxSpeed',{get:currentRate,enumerable:true});
+    options.growler.pulse={valueOf:currentRate,toJSON:currentRate};
+  }
+  return emit.call(this,event,...args);
 };
 """
 LANGUAGE_CODES = {
@@ -57,6 +86,31 @@ class WaitingForSpace(Exception):
 
 class EngineBusy(Exception):
     pass
+
+
+class DownloadRates:
+    def __init__(self, path):
+        self.path = path
+        self.active = 0
+        self.lock = threading.Lock()
+
+    def publish(self, active):
+        rate = CACHE_RATE // max(1, active)
+        pending = self.path.with_suffix('.tmp')
+        pending.write_text(str(rate))
+        pending.replace(self.path)
+
+    @contextmanager
+    def transfer(self):
+        with self.lock:
+            self.publish(self.active + 1)
+            self.active += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active -= 1
+                self.publish(self.active)
 
 
 def filename(stream):
@@ -249,7 +303,7 @@ def engine_ready(process, port, interrupted):
     raise Unavailable('streaming engine exited before accepting connections')
 
 
-def acquire(item, addon, work, commit, interrupted, budget, ports):
+def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     if film and not movie_runtime(runtime):
@@ -278,19 +332,21 @@ def acquire(item, addon, work, commit, interrupted, budget, ports):
                         test.bind(('127.0.0.1',port))
                 except OSError:
                     raise EngineBusy()
-            (trial/'loopback.cjs').write_text(LOOPBACK)
+            (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
             (trial/'data').mkdir(exist_ok=True)
             (trial/'server-settings.json').write_text(json.dumps({
                 'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, SOURCE_LIMIT),
                 'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
                 'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
-                'btDownloadSpeedHardLimit': 12_582_912 // len(PORT_PAIRS),
+                'btDownloadSpeedHardLimit': CACHE_RATE // len(PORT_PAIRS),
             }))
             raw, staged = trial/'source', trial/'ready.mp4'
-            with subprocess.Popen([str(ENGINE/'node'), '--require', str(trial/'loopback.cjs'),
+            with rates.transfer(), subprocess.Popen([str(ENGINE/'node'), '--require', str(trial/'loopback.cjs'),
                                    str(ENGINE/'server.js')], env=dict(os.environ, APP_PATH=str(trial),
                                    FFMPEG_BIN=str(ENGINE/'ffmpeg'), FFPROBE_BIN=str(ENGINE/'ffprobe'),
-                                   LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1])),
+                                   LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1]),
+                                   LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//len(PORT_PAIRS)),
+                                   LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
                 try:
                     engine_ready(process, ports[0], interrupted)
@@ -298,7 +354,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports):
                     cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
                            '--max-time', '1800', '--speed-limit', '16384', '--speed-time', '75',
                            '--max-filesize', str(maxsize), '--limit-rate',
-                           str(CACHE_RATE // len(PORT_PAIRS)),
+                           str(CACHE_RATE),
                            '-o', str(raw), url]
                     def check():
                         return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)

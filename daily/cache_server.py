@@ -45,6 +45,7 @@ class Service:
             if path.is_symlink():
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
+        self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
         self.state = policy.State(self.directory/'state.json',self.media)
         config = policy.load(base/'stremio-up.json',{})
         self.addon = torrentio_endpoint(config,('italian','english'))
@@ -326,7 +327,7 @@ class Service:
                 print('Cache download',identity,'port',ports[0],flush=True)
                 cache_media.acquire(item,self.addon,self.work,
                     lambda path,captions,duration:self.state.commit(identity,path,prioritize_next,captions,duration),interrupted,
-                    lambda size:self.state.download_budget(identity,size,self.work),ports)
+                    lambda size:self.state.download_budget(identity,size,self.work),ports,self.download_rates)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:

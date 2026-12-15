@@ -1,5 +1,6 @@
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.client import HTTPConnection
 from http.server import HTTPServer
 import json
@@ -350,12 +351,16 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(slot_count,6)
         self.assertEqual(len({port for pair in media.PORT_PAIRS for port in pair}),2*slot_count)
         running = threading.Barrier(slot_count,timeout=4)
+        settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
-            running.wait()
+            with rates.transfer():
+                running.wait()
+                self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE // slot_count)
+                settled.wait()
             staged = work/(item['id']+'.mp4')
             staged.write_bytes(b'checked')
             self.assertTrue(commit(staged,{},8400))
@@ -373,6 +378,20 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(all(svc.state.ready(identity) for identity in by_port.values()))
         self.assertIn(playing['id'],svc.state.live())
         self.assertFalse(svc.state.downloads)
+
+    def test_cache_allowance_is_reclaimed_as_transfers_finish(self):
+        rates = media.DownloadRates(self.root/'download-rate')
+        with rates.transfer():
+            with ExitStack() as other_transfers:
+                for active in range(1,len(media.PORT_PAIRS)+1):
+                    if active > 1:
+                        other_transfers.enter_context(rates.transfer())
+                    self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE // active)
+            self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE)
+            with self.assertRaises(RuntimeError), rates.transfer():
+                raise RuntimeError('Transfer failed')
+            self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE)
+        self.assertEqual(rates.active, 0)
 
     def test_existing_short_movie_is_unavailable_then_quarantined_and_requeued(self):
         self.sync()
