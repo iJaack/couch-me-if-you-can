@@ -236,7 +236,13 @@ struct Player: View {
           .frame(maxWidth: .infinity, alignment: .trailing)
       } else {
         VStack(alignment: .leading, spacing: 5) {
-          Text(title.name).font(short ? .headline : .title.bold()).lineLimit(short ? 1 : 2)
+          HStack(spacing: 8) {
+            Text(title.name).font(short ? .headline : .title.bold()).lineLimit(short ? 1 : 2)
+            if short, let episode = title.episode {
+              Text(episode).font(.subheadline.weight(.medium))
+                .foregroundStyle(.white.opacity(0.86)).fixedSize()
+            }
+          }
           if !short {
             HStack(spacing: 7) {
               if model.playbackFile != nil {

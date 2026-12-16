@@ -44,7 +44,16 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<button type="button" class="playerNext" hidden>' + window.lettoIcon('next') + '</button>' +
     '<span class="playerNextLabel" hidden></span>' +
     '</div></div><section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
-  panel.querySelector('h2').textContent = title;
+  var episodeIdentity = /^(e-[1-9]\d*)-([1-9]\d*)-([1-9]\d*)$/.exec(cacheId||'');
+  var heading = panel.querySelector('h2');
+  heading.textContent = title;
+  if (episodeIdentity) {
+    var episodeLabel = document.createElement('span');
+    episodeLabel.className = 'playerEpisode';
+    episodeLabel.textContent = 'S' + episodeIdentity[2] + ' E' + episodeIdentity[3];
+    heading.appendChild(document.createTextNode(' '));
+    heading.appendChild(episodeLabel);
+  }
   panel.querySelector('.playerBrand').textContent = document.title;
   document.body.appendChild(panel);
   var video = panel.querySelector('video');
@@ -74,8 +83,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
   var resume = window.lettoResume;
   var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
-  var titleKey = /^(e-[1-9]\d*)-[1-9]\d*-[1-9]\d*$/.exec(cacheId||'');
-  var tracksKey = titleKey ? titleKey[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
+  var tracksKey = episodeIdentity ? episodeIdentity[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
   var preferences = {}, restoredAudio = false;
   if(tracksKey){
     tracksKey='letto.tracks.v1.'+tracksKey;
