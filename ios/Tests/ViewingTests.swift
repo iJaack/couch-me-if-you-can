@@ -1,10 +1,25 @@
-import AVFoundation
+import AVKit
 import XCTest
 
 @testable import TVHub
 
 @MainActor
 final class ViewingTests: XCTestCase {
+  func testBackgroundPausesWhenPictureIsUnavailable() {
+    let picture = PictureSession()
+    var paused = false
+    picture.scene(.inactive) { paused = true }
+    XCTAssertFalse(paused)
+    picture.scene(.background) { paused = true }
+    XCTAssertTrue(paused)
+    picture.enter()
+    XCTAssertFalse(picture.presenting)
+    XCTAssertNotNil(picture.message)
+    print(
+      "AVKit Picture in Picture supported on this runtime:",
+      AVPictureInPictureController.isPictureInPictureSupported())
+  }
+
   func testDoubleTapZones() {
     XCTAssertEqual(
       [0, 0.44, 0.45, 0.5, 0.55, 0.56, 1].map { Playback.jump(at: $0) },
@@ -77,6 +92,8 @@ final class ViewingTests: XCTestCase {
       XCTAssertEqual(model.shelves.guide?.first?.number, 1)
       let first = try XCTUnwrap(model.shelves.up.first(where: { $0.id == "e-2-2-1" }))
       XCTAssertEqual(model.nextEpisode(after: first)?.id, "e-2-2-2")
+      let services = try await client.providers(first)
+      XCTAssertEqual(services.map(\.id), ["netflix", "prime", "apple"])
       model.downloads.update(.offline)
       XCTAssertNil(model.nextEpisode(after: first))
       model.downloads.update(.wifi)

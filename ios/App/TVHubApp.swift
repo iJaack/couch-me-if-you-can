@@ -35,6 +35,8 @@ struct RootView: View {
           let showPlayer = model.playing != nil && !model.inPicture
           GlassDock(selection: $model.tab) { tab in
             Browser(tab: tab)
+              .accessibilityHidden(showPlayer)
+              .toolbar(showPlayer ? .hidden : .automatic, for: .tabBar)
           }
           .opacity(showPlayer ? 0 : 1)
           .accessibilityHidden(showPlayer)

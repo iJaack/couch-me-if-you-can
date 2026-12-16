@@ -104,8 +104,16 @@ final class MediaTracks {
       }
       for option in playable {
         var name = option.displayName
-        if option.hasMediaCharacteristic(.describesVideoForAccessibility) { name += " AD" }
-        if option.hasMediaCharacteristic(.containsOnlyForcedSubtitles) { name += " (Forced)" }
+        if option.hasMediaCharacteristic(.describesVideoForAccessibility),
+          !name.localizedCaseInsensitiveContains("description"), !name.hasSuffix(" AD")
+        {
+          name += " AD"
+        }
+        if option.hasMediaCharacteristic(.containsOnlyForcedSubtitles),
+          !name.localizedCaseInsensitiveContains("forced")
+        {
+          name += " (Forced)"
+        }
         if choices.contains(where: { $0.name == name }) { name += " \(choices.count + 1)" }
         choices.append(Choice(name: name, option: option))
       }

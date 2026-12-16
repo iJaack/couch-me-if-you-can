@@ -35,7 +35,9 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
   func enter() {
     guard let controller, controller.isPictureInPicturePossible else {
       message =
-        "Picture in Picture is unavailable for this video or output. Try playing on this iPhone."
+        AVPictureInPictureController.isPictureInPictureSupported()
+        ? "Picture in Picture isn’t available right now. You can keep watching here."
+        : "This device doesn’t support Picture in Picture. You can keep watching here."
       return
     }
     controller.startPictureInPicture()

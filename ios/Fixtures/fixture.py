@@ -123,7 +123,7 @@ class Fixture:
         for row in self.titles:
             if row["status"]=="Ready":
                 row.update(pinned=False,captions=["ita"])
-        self.titles[1]["episodeTitle"]="Hello, Ms. Cobel"
+        self.titles[1].update(trakt=2,episodeTitle="Hello, Ms. Cobel")
         self.titles.append(dict(self.titles[1],id="e-2-2-2",episode=2,episodeTitle="Goodbye, Mrs. Selvig",runtime=47))
         (self.media/"m-1.ita.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:41.000\nIl viaggio continua\n")
         for row in self.titles:
