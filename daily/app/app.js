@@ -19,7 +19,6 @@
 
   var KEY = { LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 461, ESC: 27 };
 
-  var GREETINGS = [[5, 'Good night'], [12, 'Good morning'], [17, 'Good afternoon'], [22, 'Good evening'], [24, 'Good night']];
   var DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
     'October', 'November', 'December'];
@@ -417,9 +416,6 @@
 
   function updateClock() {
     var now = new Date(), h = now.getHours();
-    for (var k = 0; k < GREETINGS.length; k++) {
-      if (h < GREETINGS[k][0]) { $('greeting').textContent = GREETINGS[k][1]; break; }
-    }
     var m = now.getMinutes();
     $('clock').textContent = ((h % 12) || 12) + ':' + (m < 10 ? '0' : '') + m;
     $('ampm').textContent = h < 12 ? 'am' : 'pm';

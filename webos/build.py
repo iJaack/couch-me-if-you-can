@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the public TV Hub apps from the source checkout."""
+"""Package the public webOS apps from the source checkout."""
 
 import argparse
 import json
@@ -18,6 +18,7 @@ COMMON = ('index.html', 'appinfo.json')
 HOME_FILES = COMMON + (
     'app.js', 'cache.js', 'daily.js', 'local_playback.js', 'seamless.js', 'search.js',
     'viewer.js', 'icons.js', 'style.css', 'player.css', 'viewer.css', 'fonts/OFL.txt', 'fonts/outfit.ttf',
+    'couch-icon.png', 'couch-large-icon.png',
 )
 CORNER_FILES = COMMON + ('corner.js', 'corner.css')
 
@@ -34,16 +35,17 @@ def write_js(path, symbol, data):
     path.write_text(f'window.{symbol} = {json.dumps(data, ensure_ascii=True, indent=2)};\n', encoding='utf-8')
 
 
-def stage_app(source, target, files, app_id, title):
+def stage_app(source, target, files, app_id, title=None):
     for name in files:
         destination = target / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / 'daily' / source / name, destination)
     shutil.copyfile(ROOT / 'LICENSE', target / 'LICENSE')
-    shutil.copyfile(BUILD_INPUTS / 'assets' / 'icon.png', target / 'icon.png')
 
     manifest = read_json(target / 'appinfo.json')
-    manifest.update(id=app_id, title=title, vendor='TV Hub')
+    manifest.update(id=app_id, vendor='TV Hub')
+    if title is not None:
+        manifest['title'] = title
     write_json(target / 'appinfo.json', manifest)
     return f"{app_id}_{manifest['version']}_all.ipk"
 
@@ -52,7 +54,6 @@ def stage_home(target):
     apps = read_json(BUILD_INPUTS / 'apps.json')
     catalog = read_json(BUILD_INPUTS / 'catalog.json')
     write_js(target / 'config.js', 'CONFIG', {
-        'brand': 'TV Hub',
         'cornerApp': CORNER_ID,
         'airPlayTarget': 'your LG TV',
         'bundledArtwork': False,
@@ -69,8 +70,7 @@ def stage_home(target):
         'picks': [{'name': card['name'], 'fixed': index} for index, card in enumerate(catalog['ranked'])],
     })
     shutil.copytree(BUILD_INPUTS / 'assets' / 'icons', target / 'icons')
-    for name in ('largeIcon.png', 'dawn.png'):
-        shutil.copyfile(BUILD_INPUTS / 'assets' / name, target / name)
+    shutil.copyfile(BUILD_INPUTS / 'assets' / 'dawn.png', target / 'dawn.png')
 
 
 def main():
@@ -86,8 +86,9 @@ def main():
     with TemporaryDirectory(prefix='.tvhub-build-', dir=output) as temp:
         stage = Path(temp)
         home, corner, packages = stage / 'home', stage / 'corner', stage / 'packages'
-        home_ipk = stage_app('app', home, HOME_FILES, HOME_ID, 'TV Hub')
+        home_ipk = stage_app('app', home, HOME_FILES, HOME_ID)
         corner_ipk = stage_app('corner', corner, CORNER_FILES, CORNER_ID, 'TV Hub Corner')
+        shutil.copyfile(BUILD_INPUTS / 'assets' / 'icon.png', corner / 'icon.png')
         stage_home(home)
         packages.mkdir()
         for app in (home, corner):

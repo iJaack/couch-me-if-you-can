@@ -85,16 +85,16 @@ window.createViewer = function (api) {
     }
   }
   function top(extra) {
-    return '<div class="vtop"><strong>'+safeText(config.brand||'letto')+'<i>.</i></strong>'+extra+'<time></time></div>';
+    return '<div class="vtop"><strong class="wordmark">'+safeText(document.title)+'</strong>'+extra+'<time></time></div>';
   }
   function choose() {
     feed.load();
     var previous=viewer;
     save(null);
     page=0;selected=0;
-    screen('pick',top('')+'<h1>Who’s watching?</h1><div class="pair">'+
-      '<button><div class="orb">'+safeText(libraryLabel.charAt(0).toUpperCase())+'</div>'+safeText(libraryLabel)+'<small>Letto OS</small></button>'+
-      '<button><div class="orb pink">'+safeText(homeLabel.charAt(0).toUpperCase())+'</div>'+safeText(homeLabel)+'<small>Home</small></button></div>');
+    screen('pick',top('')+'<h1>Choose where to start</h1><div class="pair">'+
+      '<button>'+window.lettoIcon('play')+safeText(libraryLabel)+'<small>Movies, series and live TV</small></button>'+
+      '<button>'+window.lettoIcon('apps')+safeText(homeLabel)+'<small>Streaming apps and TV inputs</small></button></div>');
     row('.pair button',[function(){enter('cinema');},function(){enter('grid');}]);
     focus(0,previous==='grid'?1:0);
   }

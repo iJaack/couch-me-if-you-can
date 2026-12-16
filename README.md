@@ -1,6 +1,6 @@
-# TV Hub
+# Couch Me If You Can
 
-TV Hub is an independent home screen project for LG webOS. It brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
+Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
 
 Start with the [first public preview](https://github.com/iJaack/tv-hub/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
@@ -33,7 +33,7 @@ Once the upload succeeds, subscribe to installation progress.
 ssh -t "$tv" "luna-send -i luna://com.webos.appInstallService/dev/install '{\"id\":\"io.github.ijaack.tvhub\",\"ipkUrl\":\"$remote_dir/tvhub.ipk\",\"subscribe\":true}'"
 ```
 
-Wait until the installer reports `details.state` as `installed`. Press Ctrl+C to close the subscription if it stays open. Then remove the uploaded file and open **TV Hub** from LG Home.
+Wait until the installer reports `details.state` as `installed`. Press Ctrl+C to close the subscription if it stays open. Then remove the uploaded file and open the app from LG Home. The current build is called **Couch Me If You Can**.
 
 ```sh
 ssh "$tv" "rm '$remote_dir/tvhub.ipk' && rmdir '$remote_dir'"
@@ -48,7 +48,7 @@ ares-install -d my-tv dist/io.github.ijaack.tvhub_1.2.20_all.ipk
 ares-launch -d my-tv io.github.ijaack.tvhub
 ```
 
-### Use TV Hub
+### Use the app
 
 Open **Library** for the demo shelves or **Apps** for the starter shortcuts. The shortcuts open streaming apps already installed on the TV. App IDs and availability can vary by region and webOS version. To customize them, edit [the starter app list](webos/apps.json) and rebuild. Remove the app from LG Home, or use `ares-install -d my-tv --remove io.github.ijaack.tvhub` for a CLI-registered TV.
 

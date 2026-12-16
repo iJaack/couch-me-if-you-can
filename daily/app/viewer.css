@@ -1,18 +1,25 @@
-[data-mode="pick"]{background:radial-gradient(ellipse at 29% 92%,#11343788,transparent 58%),radial-gradient(ellipse at 80% 75%,#432d4155,transparent 48%),#090e14;text-align:center}
-[data-mode="pick"] h1{font-size:4.7vw;letter-spacing:-.18vw;font-weight:450;margin:6.7vw 0 4vw}
-.pair{justify-content:center;}
-.pair button{text-align:center;font-size:2.7vw;letter-spacing:-.06vw;font-weight:500}
-.pair small{display:block;color:#a6b0bd;font-size:1.85vw;margin-top:.32vw;font-weight:400;letter-spacing:0}
-.orb{position:relative;display:grid;place-items:center;isolation:isolate;width:14.5vw;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle at 60% 75%,#efdfb3,transparent 37%),linear-gradient(155deg,#185366,#6cd7c2);overflow:hidden;margin:0 auto 2vw;font-size:5.7vw;font-weight:400;text-shadow:0 1px 6px #0003}
-.orb:after,.orb:before{content:'';position:absolute;inset:50% -45% -50%;background:#0b475597;border-radius:45%;transform:rotate(-19deg);z-index:-1}
-.orb:after{inset:67% -30% -67%;background:#092b40ab;transform:rotate(20deg)}
-.pink{background:radial-gradient(circle at 66% 70%,#ffe4a0,transparent 39%),linear-gradient(145deg,#a65175,#ffb385)}
-.pink:before{background:#a34357aa;transform:rotate(20deg)}
-.pink:after{background:#54264dc7;transform:rotate(-14deg)}
+[data-mode="pick"] {
+  background: radial-gradient(ellipse at 42% 52%, #2f2864, transparent 72%);
+}
 
-#viewer button.active,.pair button.active .orb{outline:.32vw solid #9af4d6;outline-offset:.45vw}
-#viewer .pair button.active{outline:none}
-#viewer .pair button:last-child .orb{outline-color:#ffc1ab}
+[data-mode="pick"] h1 {
+  width: 1112px;
+  margin: 115px auto 48px;
+  font-size: 78px;
+  line-height: 1.1;
+  font-weight: 550;
+  letter-spacing: -0.035em;
+}
+
+.pair { justify-content: center; }
+
+.pair small {
+  display: block;
+  margin-top: 9px;
+  color: #d3cee4;
+  font-size: 28px;
+  font-weight: 400;
+}
 
 .wall{position:absolute;inset:0;z-index:-1;background-size:cover;background-position:center;background-repeat:no-repeat;-webkit-mask-image:linear-gradient(90deg,transparent 15%,black 45%)}
 .hero{position:absolute;top:12.5vw;width:49vw}
@@ -34,7 +41,30 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer {position:absolute;top:0;left:0;width:1920px;height:1080px;padding:64px 90px;background-color:#080e13;font-size:36px;z-index:5;overflow:hidden}
 #viewer[hidden]{display:none}
 #viewer button{background-color:transparent;border:0;border-radius:20px;color:white;font:inherit;outline:none}
-#viewer .pair button{font-size:52px;font-weight:500;margin:0 66px}
+#viewer .pair button {
+  width: 532px;
+  min-height: 275px;
+  padding: 38px;
+  border: 2px solid #625c80;
+  border-radius: 30px;
+  background: #1c1930;
+  text-align: left;
+  font-size: 50px;
+  font-weight: 550;
+}
+
+#viewer .pair button + button { margin-left: 48px; }
+
+#viewer .pair .controlIcon {
+  display: block;
+  width: 58px;
+  height: 58px;
+  margin-bottom: 28px;
+  padding: 11px;
+  border-radius: 16px;
+  background: #3a3262;
+  color: #e6deff;
+}
 #viewer .pair,.row,.vtop,.appRow{display:flex;align-items:center}
 #viewer .vtop{height:66px;font-size:35px;text-shadow:0 1px 5px #000}
 #viewer[data-mode="search"]{background:#0b1524}
@@ -50,8 +80,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 .searchPosters button strong{padding-top:10px}
 .searchPosters button span,.searchCredit{color:#c5d2de;font-size:23px}
 .searchCredit{margin-top:7px}
-.vtop strong{font-size:64px;letter-spacing:-3px;margin-right:auto}
-.vtop strong i{color:#92f2d3}
+.vtop .wordmark{margin-right:auto}
 .vtop button{padding:9px 16px;margin-right:28px}
 .vtop .libraryIcon{position:relative;display:flex;align-items:center;justify-content:center;flex:0 0 66px;width:66px;height:58px;padding:0;margin-right:19px}
 .vtop .libraryIcon .controlIcon{width:37px;height:37px;display:block}
@@ -62,9 +91,11 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .showCard{font-size:36px;font-weight:500;text-align:left;background-position:center;background-size:cover}
 #viewer .showCard + .showCard,.appRow button + button{margin-left:30px}
 #viewer button.active{outline:none;box-shadow:0 0 0 7px #080e13,0 0 0 13px #9af4d6}
-#viewer .pair button.active{box-shadow:none}
-#viewer .pair button.active .orb{outline:none;box-shadow:0 0 0 8px #080e13,0 0 0 14px #9af4d6}
-#viewer .pair button.active:last-child .orb{box-shadow:0 0 0 8px #080e13,0 0 0 14px #ffc1ab}
+#viewer .pair button.active {
+  border-color: #e1d7ff;
+  background: #312851;
+  box-shadow: 0 0 0 6px #100d1c, 0 0 0 12px #e1d7ff;
+}
 #viewer .wall{top:0;bottom:0;left:0;right:0}
 #viewer .hero h1{font-size:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-4px}
 #viewer .hero .blurb{width:840px}
@@ -84,9 +115,6 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 .waitingReveal #viewer{visibility:hidden}
 .seamless #viewer .pair,.seamless #viewer .vtop,.seamless #viewer h1{animation:wakeRise 540ms ease-out both}
 .seamless #viewer .pair{animation-delay:140ms}
-.orb{height:14.5vw}
-.orb:before,.orb:after{top:50%;right:-45%;bottom:-50%;left:-45%}
-.orb:after{top:67%;right:-30%;bottom:-67%;left:-30%}
 #viewer .showCard{min-width:0;height:237px;align-items:flex-start}
 #viewer .vtop button,#viewer .info button{color:white}
 #viewer .showCard{overflow:hidden}
