@@ -61,12 +61,13 @@
     }
   }
 
-  function launch(id, title, params, series, up) {
+  function launch(id, title, params, series, up, done) {
     luna('luna://com.webos.applicationManager/launch', { id: id, params: params || {} }, function (res) {
       if (res.returnValue === false) {
-        if (up && params) return launch(id, title, series, null, true);
+        if (up && params) return launch(id, title, series, null, true, done);
+        if (done) return done(false);
         toast("Can't open " + (title || id));
-      }
+      } else if (done) done(true);
     });
   }
 
@@ -543,6 +544,8 @@
 
   document.addEventListener('keydown', function (e) {
     var k = e.keyCode;
+    if (!editing && zone !== 'inputs' && (k === KEY.BACK || k === KEY.ESC) &&
+        (e.repeat || viewer.returnFromManagement())) { e.preventDefault(); return; }
     if (k === KEY.OK && okDown) { e.preventDefault(); return; }   // key repeat while held
     if (k === KEY.OK) okDown = true;
     if (editing) {

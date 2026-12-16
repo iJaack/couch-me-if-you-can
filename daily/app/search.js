@@ -1,15 +1,24 @@
 window.lettoSearch = function (cache, makeCard) {
   'use strict';
-  var query='', results=[], selected='', status='', timer, generation=0, panel, loading=false;
+  var query='', results=[], selected='', status='', timer, generation=0, panel, loading=false, failed=false, dockIndex=2, keyboardHandler;
 
   function mount(host, actions, back, launch) {
     var field=host.querySelector('.searchField');
     var grid=host.querySelector('.searchPosters');
     var feedback=host.querySelector('.searchStatus');
     var clear=host.querySelector('.searchClear');
+    var retry=host.querySelector('.searchRetry');
+    var editing=false;
+    field.readOnly=true;
+    if(keyboardHandler)document.removeEventListener('keyboardStateChange',keyboardHandler);
+    keyboardHandler=function(e){
+      if(current()&&e.detail)editing=e.detail.visibility;
+    };
+    document.addEventListener('keyboardStateChange',keyboardHandler);
     var tabs=Array.prototype.slice.call(host.querySelectorAll('.dock button'));
     tabs.forEach(function(tab,i){
-      tab.onclick=function(){clearTimeout(timer);generation++;panel=null;loading=false;actions[i]();};
+      tab.onfocus=function(){dockIndex=i;};
+      tab.onclick=function(){if(i!==2)leave(actions[i]);else focus(field);};
     });
     panel=grid;
     field.value=query;
@@ -22,6 +31,8 @@ window.lettoSearch = function (cache, makeCard) {
 
     function paint() {
       if(!current())return;
+      clear.hidden=!field.value;
+      retry.hidden=!failed;
       var focused=grid.contains(document.activeElement);
       var scroll=grid.scrollTop, restore=null;
       grid.textContent='';
@@ -63,6 +74,7 @@ window.lettoSearch = function (cache, makeCard) {
       var term=field.value.trim();
       if(!resumeAvailability&&term===query&&(results.length||loading))return;
       var stamp=++generation;
+      failed=false;
       if(!resumeAvailability){
         query=term;results=[];selected='';
         status=term.length<2?'Enter at least two characters':'Searching…';
@@ -75,7 +87,7 @@ window.lettoSearch = function (cache, makeCard) {
         loading=false;
         if(!reply||!Array.isArray(reply.titles)){
           if(availability)results.forEach(function(t){if(t.availability==='Checking availability…')t.availability='Availability unknown';});
-          else status='Search unavailable. Try again.';
+          else {failed=true;status='Search unavailable. Try again.';}
           paint();
           return;
         }
@@ -87,33 +99,54 @@ window.lettoSearch = function (cache, makeCard) {
       cache.search(term,resumeAvailability,function(reply){receive(reply,!!resumeAvailability);});
     }
 
-    function leave(){
-      clearTimeout(timer);generation++;panel=null;loading=false;back();
+    function leave(next){
+      if(field.value.trim()!==query){query=field.value.trim();results=[];selected='';status='';}
+      clearTimeout(timer);generation++;panel=null;loading=false;
+      document.removeEventListener('keyboardStateChange',keyboardHandler);
+      next();
     }
-    field.oninput=function(){clearTimeout(timer);timer=setTimeout(lookup,260);};
+    function edit(){
+      editing=true;
+      field.readOnly=false;
+      field.blur();
+      focus(field);
+    }
+    function stopEditing(){
+      editing=false;
+      field.blur();
+      field.readOnly=true;
+      focus(field);
+    }
+    field.onclick=function(){if(field.readOnly)edit();};
+    field.oninput=function(){clear.hidden=!field.value;clearTimeout(timer);timer=setTimeout(lookup,260);};
+    retry.onclick=function(){focus(field);lookup();};
     clear.onclick=function(){
       clearTimeout(timer);
       field.value='';
       lookup();
-      field.focus();
+      stopEditing();
     };
     host.onkeydown=function(e){
       if(!current()||document.getElementById('lettoLocalPlayer'))return;
       var key=e.keyCode, active=document.activeElement, buttons=Array.prototype.slice.call(grid.children);
       var i=buttons.indexOf(active), tab=tabs.indexOf(active), target=null;
       if(key===27||key===461){
-        if(active===field&&buttons.length)focus(buttons[0]);
-        else leave();
+        if(!e.repeat){
+          if(editing)stopEditing();
+          else leave(back);
+        }
         e.preventDefault();e.stopPropagation();return;
       }
       if(active===field){
         if(key===13){
-          clearTimeout(timer);lookup();
-          if(grid.firstElementChild)focus(grid.firstElementChild);
-          else field.blur();
-        } else if(key===40)target=buttons[0];
-        else if(key===38)target=tabs[2];
-        else if(key===39&&!field.value)target=clear;
+          if(!e.repeat){
+            if(editing){clearTimeout(timer);lookup();stopEditing();}
+            else edit();
+          }
+        } else if(editing)return;
+        else if(key===40)target=retry.hidden?buttons[0]:retry;
+        else if(key===38)target=tabs[dockIndex];
+        else if(key===39&&!clear.hidden)target=clear;
         else return;
       }else if(tab>=0){
         if(key===40)target=field;
@@ -121,21 +154,21 @@ window.lettoSearch = function (cache, makeCard) {
         else if(key===39)target=tabs[tab+1];
         else if(key===13&&!e.repeat)active.click();
         else return;
-      }else if(active===clear){
+      }else if(active===clear||active===retry){
         if(key===37)target=field;
-        else if(key===38)target=tabs[2];
-        else if(key===40)target=buttons[0];
-        else if(key===13&&!e.repeat)clear.click();
+        else if(key===38)target=active===retry?field:tabs[dockIndex];
+        else if(key===40)target=active===clear&&!retry.hidden?retry:buttons[0];
+        else if(key===13&&!e.repeat)active.click();
         else return;
       }else if(i>=0){
         if(key===38)target=i===0?field:buttons[i-1];
         else if(key===40)target=buttons[i+1];
-        else if(key===39)target=clear;
+        else if(key===39&&!clear.hidden)target=clear;
         else if(key===13&&!e.repeat)active.click();
         else return;
       }else if(key===40||key===13){target=buttons[0]||field;}
       else return;
-      if(target)focus(target);
+      if(target){field.readOnly=true;focus(target);}
       e.preventDefault();e.stopPropagation();
     };
     if(!status&&!results.length)status='Enter at least two characters';

@@ -83,7 +83,7 @@
   padding: 12px 20px;
   border: 1px solid #ffffff39;
   border-radius: 32px;
-  background: #292421;
+  background: #14171dc4;
   font-size: 27px;
   letter-spacing: -.025em;
 }
@@ -91,20 +91,20 @@
   padding: 28px 34px;
   border: 1px solid #ffffff35;
   border-radius: 32px;
-  background: #231c18ee;
+  background: #14171dc4;
 }
-.playerTimeline input { background: linear-gradient(90deg,#fff3e7 var(--played,0%),#ffffff55 var(--played,0%)); }
-.playerTimeline input::-webkit-slider-thumb { background: #fff3e7; }
-#lettoLocalPlayer .playerActions button { position: relative; border-radius: 50%; background: #40342d; }
-#lettoLocalPlayer .playerActions .playerPlay { background: #fff3e7; color: #271d16; }
+.playerTimeline input { background: linear-gradient(90deg,#f5f6fb var(--played,0%),#ffffff55 var(--played,0%)); }
+.playerTimeline input::-webkit-slider-thumb { background: #f5f6fb; }
+#lettoLocalPlayer .playerActions button { position: relative; border-radius: 50%; background: #14171dc4; }
+#lettoLocalPlayer .playerActions .playerPlay { background: #f5f6fb; color: #191c24; }
 #lettoLocalPlayer .playerBackTen, #lettoLocalPlayer .playerForwardTen { font-size: 49px; line-height: 1; }
 #lettoLocalPlayer .playerActions small { position: absolute; bottom: 12px; font-size: 16px; }
-.playerMenu { bottom: 36%; border-radius: 30px; background: #2b221dee; }
-#lettoLocalPlayer .playerMenu button { border-radius: 30px; background: #40342d; }
-#lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #f1cbb0; color: #ffe8d6; }
+.playerMenu { bottom: 36%; border-radius: 30px; background: #222631ee; }
+#lettoLocalPlayer .playerMenu button { border-radius: 30px; background: #14171dc4; }
+#lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #ffffff3d; }
 @supports ((backdrop-filter: blur(14px)) or (-webkit-backdrop-filter: blur(14px))) {
   .playerControls, .playerMenu {
-    background: #2b221dc4;
+    background: #14171da3;
     -webkit-backdrop-filter: blur(14px);
     backdrop-filter: blur(14px);
   }
@@ -112,14 +112,18 @@
 
 #lettoLocalPlayer button:focus {
   outline: none;
-  background: #fff3e7;
-  border-color: #fff3e7;
-  color: #271d16;
+  background: #f5f6fb;
+  border-color: #f5f6fb;
+  color: #191c24;
 }
-#lettoLocalPlayer .playerActions .playerPlay { background: #cbb19d; }
+#lettoLocalPlayer .playerActions .playerPlay { background: #b8bdca; }
 #lettoLocalPlayer .playerActions button:focus,
 #lettoLocalPlayer .playerMenu button:focus {
-  background: #fff3e7;
-  color: #271d16;
+  background: #f5f6fb;
+  color: #191c24;
 }
-#lettoLocalPlayer input:focus { outline: none; box-shadow: 0 0 0 6px #9f755d; }
+#lettoLocalPlayer input:focus { outline: none; box-shadow: 0 0 0 6px #f5f6fb; }
+
+#lettoLocalPlayer .playerMenu [aria-pressed="true"]::after { content: '✓'; float: right; }
+#lettoLocalPlayer .playerActions button:focus:active,
+#lettoLocalPlayer .playerMenu button:focus:active { background: #d7dae3; }

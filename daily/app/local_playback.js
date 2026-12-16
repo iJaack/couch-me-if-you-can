@@ -236,37 +236,46 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     menu.appendChild(heading);
   }
 
-  function option(label, selected, action) {
+  function option(label, selected, group, action) {
     var button = document.createElement('button');
     button.type = 'button';
     button.setAttribute('aria-pressed',String(selected));
     button.textContent = label;
-    button.onclick = function () { action(); closeMenu(); };
+    button.dataset.trackGroup=group;
+    button.onclick = function () {
+      action();
+      Array.prototype.forEach.call(menu.querySelectorAll('[data-track-group="'+group+'"]'),function(track){
+        track.setAttribute('aria-pressed',String(track===button));
+      });
+      button.focus();
+    };
     menu.appendChild(button);
     return button;
   }
 
   function openMenu() {
     menu.textContent = '';
-    var audio = video.audioTracks;
+    var audio = video.audioTracks, firstAudio, selectedAudio;
     if (audio && audio.length) {
       section('Audio');
       for (var i=0;i<audio.length;i++) {
         (function (index) {
           var track=audio[index], code=languageCode(track.language);
           var label=code==='ita'?'Italian':code==='eng'?'English':track.label||code.toUpperCase()||'Track '+(index+1);
-          option(label,track.enabled,function () {
+          var button=option(label,track.enabled,'audio',function () {
             selectAudio(audio,index);
             restoredAudio=true;
             remember('audio',{code:code,label:track.label||'',item:cacheId,index:index});
           });
+          if(!firstAudio)firstAudio=button;
+          if(track.enabled)selectedAudio=button;
         }(i));
       }
     }
     section('Subtitles');
-    var selected = option('Off',!choice,function () { setSubtitle(null);remember('subtitle',null); });
+    var selected = option('Off',!choice,'subtitles',function () { setSubtitle(null);remember('subtitle',null); });
     tracks.filter(function (entry) { return !entry.failed; }).forEach(function (entry) {
-      var button = option(entry.label,choice===entry,function () { setSubtitle(entry);remember('subtitle',entry.code); });
+      var button = option(entry.label,choice===entry,'subtitles',function () { setSubtitle(entry);remember('subtitle',entry.code); });
       if (choice===entry) selected = button;
     });
     if (!tracks.some(function (entry) { return !entry.failed; })) {
@@ -278,7 +287,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     languages.setAttribute('aria-expanded','true');
     updateCaption();
     showControls();
-    selected.focus();
+    (selectedAudio||firstAudio||selected).focus();
   }
 
   function closeMenu() {
@@ -368,18 +377,19 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if (key===13 && current>=0 && !e.repeat) buttons[current].click();
       if (key===38 || key===40) buttons[Math.max(0,Math.min(buttons.length-1,current+(key===38?-1:1)))].focus();
     } else if (key===38 && !e.repeat) {
-      openMenu();
+      scrubber.focus();
     } else if (key===40 && !e.repeat) {
       toggle.focus();
     } else if (key===13 && !e.repeat) {
       var selected=document.activeElement;
-      if(selected===next||selected===languages||selected===backTen||selected===forwardTen)selected.click();
+      if(selected===scrubber)toggle.focus();
+      else if(selected===next||selected===languages||selected===backTen||selected===forwardTen)selected.click();
       else togglePlay();
     } else if (key===37 || key===39) {
       var controls=[backTen,toggle,forwardTen,languages];
       if(!next.disabled&&!next.hidden)controls.push(next);
       var index=controls.indexOf(document.activeElement);
-      if(index<0)seek(video.currentTime+(key===37?-10:10));
+      if(document.activeElement===scrubber||index<0)seek(video.currentTime+(key===37?-10:10));
       else controls[Math.max(0,Math.min(controls.length-1,index+(key===37?-1:1)))].focus();
     }
   }
@@ -421,6 +431,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   window.addEventListener('letto-cache-state',updateNext);
   window.addEventListener('pagehide',savePosition);
   document.addEventListener('visibilitychange',onVisibility);
+  toggle.focus();
   video.src = url;
   updateNext();
   display();

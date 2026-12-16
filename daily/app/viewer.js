@@ -6,7 +6,8 @@ window.createViewer = function (api) {
   var lastWake, viewer, storageKey = 'letto.viewer', guideTimer, request = 0;
   var tv = 'com.webos.app.livetv';
   var config = window.CONFIG || {};
-  var section = 'home', heroRow = -1, dialog;
+  var section = 'home', heroRow = -1, dialog, dialogOpener;
+  var views={}, history=[], dockFocus={}, contentFocus={};
   host.id = 'viewer';
   document.body.appendChild(host);
   function save(value) {
@@ -44,7 +45,8 @@ window.createViewer = function (api) {
     if(el.textContent!==text)el.textContent=text;
   }
   function screen(next, content) {
-    dialog=null;heroRow=-1;
+    dialog=dialogOpener=null;heroRow=-1;
+    host.onkeydown=null;
     clearTimeout(artTimer);wallItem=null;stackIndex=-1;active=hero=wall=stack=null;
     clearInterval(guideTimer);
     request++;
@@ -71,6 +73,10 @@ window.createViewer = function (api) {
     if(next===active && (!onShelf||shelves[y-1].offset===shelves[y-1].left))return;
     if(active)active.classList.remove('active');
     active=next;
+    if(mode==='cinema'||mode==='apps'){
+      if(y===0&&x<4)dockFocus[view()]=x;
+      if(y>0)contentFocus[view()]=[y,x];
+    }
     active.classList.add('active');
     if(mode==='apps'&&y>0)active.scrollIntoView({block:'nearest'});
     active.focus({preventScroll:true});
@@ -98,17 +104,77 @@ window.createViewer = function (api) {
       return '<button type="button"'+(label===selected?' aria-current="page"':'')+'>'+window.lettoIcon(['home','library','search','apps'][i])+label+'</button>';
     }).join('')+'</nav>';
   }
-  function dockActions(){return [home,openLibrary,search,apps];}
-  function showSection(next){
-    if(section!==next)first=page;
+  function view(){return mode==='cinema'?section:mode;}
+  function snapshot(){
+    return {view:view(),row:y,index:x,page:page,first:first,selected:selected,item:currentItem(),
+      shelves:shelves.map(function(s){return {name:s.name,left:s.left,cursor:s.cursor};})};
+  }
+  function sameItem(a,b){
+    return a&&b&&a.name===b.name&&a.cacheId===b.cacheId&&a.cacheLookup===b.cacheLookup;
+  }
+  function locate(anchor){
+    page=Math.min(anchor.page,Math.max(0,shelves.length-1));
+    selected=shelves.length?Math.min(anchor.selected,shelves[page].items.length-1):0;
+    first=Math.min(anchor.first,page);
+    shelves.some(function(s,i){
+      var index=s.items.findIndex(function(t){return sameItem(t,anchor.item);});
+      if(index<0)return false;
+      page=i;selected=index;return true;
+    });
+    shelves.forEach(function(s){
+      var saved=anchor.shelves.find(function(state){return state.name===s.name;});
+      if(!saved)return;
+      s.cursor=Math.min(saved.cursor,s.items.length-1);
+      s.left=Math.min(saved.left,Math.max(0,s.items.length-size));
+    });
+  }
+  function render(next,anchor,exact){
+    if(next==='search'){search();return;}
+    if(next==='apps'){apps(anchor,exact);return;}
     section=next;
-    cinema();
+    paginate(feed.library());
+    if(anchor)locate(anchor);
+    cinema(anchor,exact);
     cacheUpdate();
   }
-  function home(){showSection('home');}
-  function openLibrary(){showSection('library');}
+  function dockActions(){
+    return ['home','library','search','apps'].map(function(next){
+      return function(){
+        var origin=snapshot();
+        if(next===origin.view){
+          if(next==='search')host.querySelector('.searchField').focus();
+          else restoreContent();
+          return;
+        }
+        views[origin.view]=origin;
+        var earlier=history.findIndex(function(entry){return entry.view===next;});
+        if(earlier>=0)history.length=earlier;
+        else {
+          var content=contentFocus[origin.view];
+          if(origin.row===0&&content&&next==='search'){
+            origin.row=content[0];origin.index=content[1];
+          }
+          history.push(origin);
+        }
+        render(next,views[next],false);
+      };
+    });
+  }
+  function backToView(){
+    var origin=history.pop();
+    if(!origin){render('home',views.home,false);return;}
+    views[view()]=snapshot();
+    render(origin.view,origin,true);
+  }
+  function restoreContent(){
+    var saved=contentFocus[view()];
+    if(saved&&saved[0]<rows.length)focus(saved[0],saved[1]);
+    else if(mode==='cinema'&&heroRow>0)focus(heroRow,0);
+    else if(rows.length>1)focus(1,0);
+  }
   function choose() {
     feed.load();
+    views={};history=[];dockFocus={};contentFocus={};
     section='home';
     enter('cinema');
   }
@@ -141,7 +207,7 @@ window.createViewer = function (api) {
     function artwork(){
       if(wallItem===item)return;
       wallItem=item;
-      wall.style.backgroundImage='linear-gradient(0deg,#171311 5%,rgba(23,19,17,.92) 36%,transparent 70%,rgba(0,0,0,.46)),linear-gradient(90deg,#171311 19%,rgba(23,19,17,.6) 40%,transparent 75%),'+background(item);
+      wall.style.backgroundImage='linear-gradient(0deg,#111318 5%,rgba(17,19,24,.92) 36%,transparent 70%,rgba(0,0,0,.46)),linear-gradient(90deg,#111318 19%,rgba(17,19,24,.6) 40%,transparent 75%),'+background(item);
     }
     if(!wallItem)artwork();
     else if(wallItem!==item)artTimer=setTimeout(artwork,185);
@@ -255,7 +321,7 @@ window.createViewer = function (api) {
         if(!button.painted){
           var item=s.items[j];
           var art=button.querySelector('.cardArtwork');
-          if(item.number)art.style.backgroundImage='linear-gradient(0deg,#171311,transparent),'+background(item);
+          if(item.number)art.style.backgroundImage='linear-gradient(0deg,#111318,transparent),'+background(item);
           else art.style.backgroundImage=item.poster?'url('+item.poster+')':background(item);
           button.painted=true;
         }
@@ -280,13 +346,20 @@ window.createViewer = function (api) {
     if(!dialog)return;
     host.removeChild(dialog);
     dialog=null;
-    if(active)active.focus();
+    var opener=dialogOpener;
+    dialogOpener=null;
+    if(opener&&host.contains(opener)){opener.classList.add('active');opener.focus();}
+
   }
   function showDialog(title, message, actions){
+    var opener=dialog?dialogOpener:active;
     closeDialog();
+    dialogOpener=opener;
+    if(opener)opener.classList.remove('active');
     dialog=document.createElement('section');
     dialog.className='viewerDialog';
     dialog.setAttribute('role','dialog');
+    dialog.setAttribute('aria-modal','true');
     dialog.setAttribute('aria-label',title);
     var body=document.createElement('div');
     var heading=document.createElement('h2');
@@ -295,11 +368,16 @@ window.createViewer = function (api) {
     copy.textContent=message;
     body.appendChild(heading);
     body.appendChild(copy);
-    actions.concat([['Back',closeDialog]]).forEach(function(action,i){
+    actions.concat([['Close',closeDialog]]).forEach(function(action,i){
       var button=document.createElement('button');
       button.type='button';
       button.textContent=action[0];
       button.onclick=action[1];
+      button.onfocus=function(){
+        var previous=body.querySelector('.active');
+        if(previous)previous.classList.remove('active');
+        button.classList.add('active');
+      };
       body.appendChild(button);
       if(!i)button.classList.add('active');
     });
@@ -309,41 +387,55 @@ window.createViewer = function (api) {
   }
   function provider(item){
     if(item.app)api.launch(item.app,item.name,item.params,item.series,item.up);
-    else apps();
+    else dockActions()[3]();
   }
-  function play(item){
+  function play(item,recovery){
     if(!item)return;
     var cache=window.lettoCache;
     var status=cache.info(item);
+    var detailsDialog=recovery?recovery.details:dialog;
     cache.play(item,function(){
+      if(recovery&&dialog!==recovery.node)return;
       if(!status||(status.status!=='Ready'&&status.status!=='Mini offline')){provider(item);return;}
       var actions=[['Retry Mini',function(){
-        var retry=dialog.querySelector('button');
+        var node=dialog, retry=node.querySelector('button');
+        if(retry.getAttribute('aria-disabled')==='true')return;
+        retry.setAttribute('aria-disabled','true');
         retry.textContent='Checking Mini…';
         var timeout=setTimeout(done,6000);
         window.addEventListener('letto-cache-state',done);
         cache.refresh();
         function done(){
+          if(dialog===node&&cache.connection()!=='Mini connected'&&!timedOut())return;
           clearTimeout(timeout);
           window.removeEventListener('letto-cache-state',done);
-          if(!dialog||!dialog.contains(retry))return;
-          retry.textContent=cache.connection()==='Mini connected'?'Mini connected':'Retry Mini';
-          if(cache.connection()==='Mini connected'){
-            closeDialog();
-            showDialog(item.name,'Mini is connected. Select Play to try again.',[['Play',function(){closeDialog();play(item);}]]);
-          }
+          if(dialog!==node)return;
+          retry.removeAttribute('aria-disabled');
+          retry.textContent='Retry Mini';
+          if(cache.connection()==='Mini connected')play(item,{node:node,details:detailsDialog});
+          else node.querySelector('p').textContent='The Mini is still unavailable. Try again or close.';
         }
+        var started=Date.now();
+        function timedOut(){return Date.now()-started>=5900;}
       }]];
       if(item.app)actions.push(['Open '+item.source,function(){closeDialog();provider(item);}]);
       showDialog('Cached video unavailable','Check the Mini connection and try again.',actions);
-    },function(){cacheUpdate(true);refreshLibrary(false);cache.refresh();});
+    },function(){
+      cacheUpdate(true);refreshLibrary(false);cache.refresh();
+    },recovery?function(){
+      if(dialog!==recovery.node)return false;
+      closeDialog();
+      if(detailsDialog)details(item);
+      recovery=null;
+      return true;
+    }:null);
   }
-  function details(){
-    var item=currentItem();
+  function details(item){
+    item=item&&item.name?item:currentItem();
     if(item)showDialog(item.name,item.description||[item.source,item.episode,item.meta].filter(Boolean).join(' · '),
-      [[item.progress?'Resume':hero.remaining.textContent,function(){closeDialog();play(item);}]]);
+      [[item.progress?'Resume':item.number?'Watch live':window.lettoCache.info(item)?'Play':'Open',function(){play(item);}]]);
   }
-  function cinema(){
+  function cinema(anchor,exact){
     function action(icon,label,kind){
       return '<button type="button" class="libraryIcon '+(kind||'')+'" aria-label="'+label+'">'+window.lettoIcon(icon)+'</button>';
     }
@@ -360,7 +452,8 @@ window.createViewer = function (api) {
       '<div class="hero"><small></small><h1></h1><p class="heroAction"></p><p class="blurb"></p><div class="heroButtons">'+
       '<button class="resumeAction" type="button"><span class="resumePlay" aria-hidden="true"></span>'+
       '<span class="resumeRemaining"></span></button><button type="button" class="detailsAction" aria-label="Details">'+window.lettoIcon('info')+'</button></div></div>'+
-      '<div class="shelf"><div class="stack">'+html+'</div></div>');
+      '<div class="shelf"><div class="stack">'+html+'</div></div>'+
+      (shelves.length?'':'<div class="emptyLibrary"><p>No titles available</p><button>Search</button></div>'));
     host.dataset.section=section;
     updateConnection();
     stack=host.querySelector('.stack');
@@ -389,7 +482,7 @@ window.createViewer = function (api) {
       s.prev.onclick=function(){jump(i,-1);};
       s.next.onclick=function(){jump(i,1);};
       row('#rail'+i+' .showCard',s.items.map(function(t){
-        return function(){play(t);};
+        return function(){if(section==='library')details(t);else play(t);};
       }));
       s.items.forEach(function(t,j){
         if(t.number)t.label=rows[i+1][j].querySelector('.label');
@@ -404,21 +497,29 @@ window.createViewer = function (api) {
       heroRow=rows.length;
       row('.heroButtons button',[function(){play(currentItem());},details]);
     }
-    if(!shelves.length){host.querySelector('.hero').hidden=true;focus(0,0);}
-    else if(section==='home'){paint();feature();focus(heroRow,0);}
-    else focus(page+1,selected);
+    if(!shelves.length){
+      host.querySelector('.hero').hidden=true;
+      row('.emptyLibrary button',[dockActions()[2]]);
+    }else if(section==='home'){paint();feature();}
+    var target=heroRow>0?heroRow:Math.min(page+1,rows.length-1);
+    var index=heroRow>0?0:selected;
+    if(anchor&&exact){
+      target=anchor.row===0?0:(anchor.view==='home'&&anchor.row===anchor.shelves.length+1&&heroRow>0?heroRow:Math.min(page+1,rows.length-1));
+      index=target===0||target===heroRow?anchor.index:selected;
+    }
+    focus(target,index);
     guide();
     guideTimer=setInterval(guide,60000);
   }
   function cacheUpdate(fromFeed){
     updateConnection();
-    if(mode!=='cinema'||!shelves.length||dialog||document.querySelector('#lettoLocalPlayer'))return;
+    if(mode!=='cinema'||dialog||document.querySelector('#lettoLocalPlayer'))return;
     var revision=window.lettoCache.feed();
     if(!fromFeed&&revision&&revision!==deliveredFeed&&revision!==loadingFeed){
       loadingFeed=revision;
       feed.load(function(){deliveredFeed=revision;loadingFeed=null;cacheUpdate(true);},function(){loadingFeed=null;});
     }
-    var current=shelves[page].items[selected], fresh=feed.library(), previousRow=y, previousIndex=x, wasHero=y===heroRow;
+    var anchor=snapshot(), fresh=feed.library();
     var same=fresh.length===library.length&&fresh.every(function(t,i){
       var previous=library[i];
       return t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
@@ -429,17 +530,8 @@ window.createViewer = function (api) {
     });
     if(!same){
       paginate(fresh);
-      shelves.some(function(s,i){
-        return s.items.some(function(t,j){
-          if(t.name!==current.name||t.cacheId!==current.cacheId||(!t.up&&t.cacheLookup!==current.cacheLookup))return false;
-          page=i;selected=j;
-          return true;
-        });
-      });
-      cinema();
-      if(previousRow===0)focus(0,previousIndex);
-      else if(wasHero&&heroRow>0)focus(heroRow,previousIndex);
-      else if(shelves.length)focus(page+1,selected);
+      locate(anchor);
+      cinema(anchor,true);
       return;
     }
     library.forEach(function(t){
@@ -460,47 +552,74 @@ window.createViewer = function (api) {
     screen('search',top(dock('Search'))+'<h1 class="pageTitle">Search</h1>'+
       '<div class="searchBar"><input class="searchField" type="search" aria-label="Search movies and series" placeholder="Search movies and series" maxlength="80">'+
       '<button class="searchClear" type="button" aria-label="Clear search">×</button></div>'+
-      '<p class="searchStatus" role="status"></p><div class="searchPosters"></div>'+
+      '<p class="searchStatus" role="status"></p><button class="searchRetry" type="button" hidden>Retry</button><div class="searchPosters"></div>'+
       '<p class="searchCredit">Italian availability by JustWatch</p>');
-    finder.mount(host,dockActions(),function(){cinema();focus(0,2);cacheUpdate();},function(t){api.launch(t.app,t.name,t.params,null,true);});
+    finder.mount(host,dockActions(),backToView,function(t){api.launch(t.app,t.name,t.params,null,true);});
   }
   var lastWheel=0;
   host.addEventListener('wheel',function(e){
-    if(mode!=='cinema'||!shelves.length||dialog||!e.deltaY)return;
+    if(mode!=='cinema'||dialog||!e.deltaY)return;
     e.preventDefault();
     if(Date.now()-lastWheel<65)return;
     lastWheel=Date.now();
     jump(Math.min(shelves.length-1,Math.max(0,page+(e.deltaY>0?1:-1))),0);
   });
-  function apps(){
+  function apps(anchor,exact){
     var list=api.apps(), html=top(dock('Apps'))+'<div class="appsTitle"><h1 class="pageTitle">Apps</h1>'+
-      '<button class="manageApps">Manage shortcuts</button></div><div class="appShelf">';
+      '<button class="manageApps">Manage Apps</button></div><p class="appNotice" role="status"></p><div class="appShelf">';
     for(var i=0;i<list.length;i+=5)html+='<div class="appRow">'+list.slice(i,i+5).map(function(a){
       return '<button aria-label="'+safeText(a.title).replace(/"/g,'&quot;')+'"><img src="'+a.icon+'" alt=""><span>'+safeText(a.title)+'</span></button>';
     }).join('')+'</div>';
     screen('apps',html+'</div>');
-    row('.dock button,.manageApps',dockActions().concat([function(){enter('grid');}]));
+    row('.dock button,.manageApps',dockActions().concat([function(){history.push(snapshot());enter('grid');}]));
     for(var j=0;j<list.length;j+=5)row('.appRow:nth-child('+(1+j/5)+') button',
-      list.slice(j,j+5).map(function(a){return function(){api.launch(a.id,a.title);};}));
-    focus(0,3);
+      list.slice(j,j+5).map(function(a){return function(){
+        var notice=host.querySelector('.appNotice');
+        notice.textContent='Opening '+a.title+'…';
+        api.launch(a.id,a.title,null,null,false,function(opened){
+          notice.textContent=opened?'':a.title+' could not be opened.';
+        });
+      };}));
+    if(anchor&&exact)focus(anchor.row,anchor.index);
+    else if(anchor&&anchor.row>0)focus(anchor.row,anchor.index);
+    else focus(0,3);
   }
   function airplay(){
+    history.push(snapshot());
     var target=safeText(config.airPlayTarget||'Letto');
     screen('airplay',top('')+'<div class="info"><h1>AirPlay</h1>On your iPhone or Mac, open Control Centre, choose Screen Mirroring and select '+target+'.<br><button>Back</button></div>');
-    row('button',[cinema]);focus(0,0);
+    row('button',[backToView]);focus(0,0);
   }
+  var pressedButton;
+  document.addEventListener('keyup',function(e){
+    if(e.keyCode!==13||!pressedButton)return;
+    var button=pressedButton;
+    pressedButton=null;
+    button.classList.remove('pressed');
+    if(button===document.activeElement&&host.contains(button))button.click();
+    e.preventDefault();e.stopImmediatePropagation();
+  },true);
+  window.addEventListener('blur',function(){
+    if(pressedButton)pressedButton.classList.remove('pressed');
+    pressedButton=null;
+  });
   document.addEventListener('keydown',function(e){
     var k=e.keyCode;
     if(mode==='grid'||mode==='search'||document.getElementById('lettoLocalPlayer')||
        [13,37,38,39,40,461,27].indexOf(k)<0)return;
     e.preventDefault();e.stopImmediatePropagation();
+    if(e.repeat&&(k===27||k===461||k===13))return;
+    if(k===13){
+      pressedButton=dialog?dialog.querySelector('.active'):active;
+      if(pressedButton)pressedButton.classList.add('pressed');
+      return;
+    }
     if(dialog){
       var buttons=Array.prototype.slice.call(dialog.querySelectorAll('button'));
       var current=dialog.querySelector('.active');
       var index=buttons.indexOf(current);
       if(k===27||k===461)closeDialog();
-      else if(k===13&&!e.repeat)current.click();
-      else if(k!==13){
+      else {
         current.classList.remove('active');
         var next=buttons[Math.max(0,Math.min(buttons.length-1,index+(k===37||k===38?-1:1)))];
         next.classList.add('active');
@@ -508,20 +627,25 @@ window.createViewer = function (api) {
       }
       return;
     }
+    if((mode==='cinema'||mode==='apps')&&(k===38||k===40)&&y===0){
+      if(k===40)restoreContent();
+      return;
+    }
+    if(mode==='apps'&&k===38&&y===1)return focus(0,x===0?(dockFocus.apps===undefined?3:dockFocus.apps):4);
     if(mode==='cinema'&&(k===38||k===40)){
-      if(!shelves.length)return;
-      if(y===heroRow)return k===38?focus(0,0):focus(page+1,selected);
-      if(y===0)return k===40&&focus(heroRow>0?heroRow:page+1,heroRow>0?0:selected);
+      var tab=dockFocus[section];
+      if(tab===undefined)tab=section==='home'?0:1;
+      if(!shelves.length){if(k===38)focus(0,tab);return;}
+      if(y===heroRow)return k===38?focus(0,tab):focus(page+1,selected);
       if(k===38&&section==='home'&&y===1)return focus(heroRow,0);
-      if(k===38&&y===1)return focus(0,1);
+      if(k===38&&y===1)return focus(0,tab);
       var dest=y+(k===38?-1:1);
       if(dest>=1&&dest<=shelves.length)focus(dest,shelves[dest-1].cursor);
       return;
     }
-    if(k===13){if(!e.repeat)rows[y][x].click();}
-    else if(k===461||k===27){
-      if(mode==='apps'||mode==='airplay')cinema();
-      else if(mode==='cinema'&&(section==='library'||y!==heroRow))home();
+    if(k===461||k===27){
+      if(mode==='apps'||mode==='airplay'||section==='library')backToView();
+      else if(mode==='cinema'&&heroRow>0)focus(heroRow,0);
     } else focus(y+(k===38?-1:k===40?1:0),x+(k===37?-1:k===39?1:0));
   },true);
   function route(e){
@@ -541,7 +665,7 @@ window.createViewer = function (api) {
       try{stored=localStorage.getItem(storageKey);}catch(ignore){}
       if(p.lettoShortcut&&(stored==='grid'||stored==='cinema'))enter(stored);
       else choose();
-    }else if(p.lettoShortcut&&viewer==='cinema')enter('cinema');
+    }else if(p.lettoShortcut&&viewer==='cinema'&&mode==='cinema'&&active)active.focus();
   }
   ['webOSLaunch','webOSRelaunch'].forEach(function(n){
     document.addEventListener(n,route);window.addEventListener(n,route);
@@ -549,7 +673,11 @@ window.createViewer = function (api) {
   document.addEventListener('visibilitychange',function(){
     if(!document.hidden && viewer==='cinema'){
       refreshLibrary(true);window.lettoCache.refresh();if(mode==='cinema')guide();
+      if((mode==='apps'||mode==='airplay')&&active)active.focus();
     }
   });
-  return {choose:choose,start:route};
+  return {choose:choose,start:route,returnFromManagement:function(){
+    if(mode!=='grid'||!history.length)return false;
+    save('cinema');backToView();return true;
+  }};
 };
