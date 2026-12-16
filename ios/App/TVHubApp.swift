@@ -1,0 +1,595 @@
+import SwiftData
+import SwiftUI
+import TVHubGlass
+
+@main
+struct TVHubApp: App {
+  var body: some Scene {
+    WindowGroup { RootView() }
+      .modelContainer(for: LocalLibrary.self)
+  }
+}
+
+struct RootView: View {
+  @Environment(\.modelContext) private var context
+  @Environment(\.scenePhase) private var phase
+  @State private var model = Screening()
+
+  var body: some View {
+    Group {
+      if !model.loaded {
+        ProgressView()
+      } else if model.client == nil || model.repairing {
+        PairView()
+          .safeAreaInset(edge: .bottom) {
+            if model.repairing {
+              Button("Cancel pairing") {
+                model.repairing = false
+                model.notice = nil
+              }
+              .buttonStyle(.glass).disabled(model.busy)
+            }
+          }
+      } else {
+        ZStack {
+          GlassDock(selection: $model.tab) { tab in
+            Browser(tab: tab)
+          }
+          .opacity(model.playing == nil ? 1 : 0)
+          .accessibilityHidden(model.playing != nil)
+          .allowsHitTesting(model.playing == nil)
+          if let playing = model.playing {
+            Player(title: playing)
+              .background(Color.black.ignoresSafeArea())
+              .accessibilityElement(children: .contain)
+              .accessibilityAddTraits(.isModal)
+          }
+        }
+      }
+    }
+    .environment(model)
+    .preferredColorScheme(.dark)
+    .tint(.white)
+    .task { await model.restore(using: context) }
+    .onChange(of: model.downloads.path) { old, path in
+      if path == .offline {
+        model.route = .disconnected
+        model.connectionError = .offline
+        model.notice = HubError.offline.localizedDescription
+      } else if old == .offline && model.loaded {
+        Task { await model.refresh() }
+      }
+    }
+    .onChange(of: phase) { _, value in
+      if value == .active, model.loaded, model.playing == nil {
+        Task { await model.refresh() }
+      } else if value == .background {
+        model.persist()
+      }
+    }
+  }
+}
+
+/// Work in the local safe area. The fold can move when the window or rail changes.
+struct Panels {
+  let width: CGFloat
+  let height: CGFloat
+  var vertical: CGRect?
+  var horizontal: CGRect?
+
+  init(_ geometry: GeometryProxy) {
+    width = geometry.size.width
+    height = geometry.size.height
+    if #available(iOS 27.1, *), let gap = geometry.reservedRegions(kind: .division).first?.frame {
+      if gap.height > gap.width { vertical = gap } else { horizontal = gap }
+    }
+  }
+
+  var wide: Bool { vertical != nil || (width >= 730 && horizontal == nil) }
+  // Measure the whole window, since an open Duo can have a narrow detail column.
+  var compactActions: Bool { !wide && horizontal == nil && min(width, height) < 580 }
+  var leadingWidth: CGFloat { vertical?.minX ?? width * 0.53 }
+  var gutter: CGFloat { vertical?.width ?? 18 }
+}
+
+private struct Browser: View {
+  let tab: GlassDestination
+  @Environment(Screening.self) private var model
+  @State private var shelfID: String?
+  @State private var inlineDetails = false
+  @FocusState private var searching: Bool
+
+  @Environment(\.dynamicTypeSize) private var type
+
+  private var selected: Title? {
+    if tab == .home { return model.homeFeature }
+    let candidates: [Title] =
+      switch tab {
+      case .search: model.results
+      case .discover: model.shelves.recommendedRows.flatMap(\.titles)
+      case .library: model.downloads.titles + model.libraryTitles
+      case .home: []
+      }
+    if let current = model.selection[tab], let match = candidates.first(where: { $0 == current }) {
+      return match
+    }
+    return candidates.first
+  }
+
+  var body: some View {
+    GeometryReader { geo in
+      let panels = Panels(geo)
+      let current = selected
+      let inline = panels.wide || panels.horizontal != nil
+      let presentsDetail =
+        current != nil && model.playing == nil && !inline && model.showDetail && model.tab == tab
+      ZStack {
+        Color.black.ignoresSafeArea()
+        if let current {
+          Artwork(title: current)
+            .blur(radius: 56, opaque: true)
+            .overlay(.black.opacity(0.88))
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+        if tab == .home && current == nil {
+          ContentUnavailableView {
+            Label(model.busy ? "Loading library" : "No titles yet", systemImage: "play.tv")
+          } description: {
+            Text(model.notice ?? "Your TV Hub shelves will appear here.")
+          } actions: {
+            Button("Refresh") { Task { await model.refresh() } }.disabled(model.busy).buttonStyle(
+              .glass)
+            Button("Connection") { model.showConnection = true }
+          }
+        } else if panels.wide {
+          HStack(spacing: panels.gutter) {
+            preview(current, height: panels.height).frame(width: panels.leadingWidth)
+            shelves(compact: false, height: panels.height)
+          }
+        } else if let fold = panels.horizontal {
+          VStack(spacing: fold.height) {
+            preview(current, height: fold.minY, bleed: geo.safeAreaInsets).frame(height: fold.minY)
+            shelves(compact: false, height: panels.height - fold.maxY)
+          }
+        } else {
+          shelves(
+            compact: true, height: panels.height, bleed: geo.safeAreaInsets, width: panels.width,
+            compactActions: panels.compactActions
+          )
+          .opacity(presentsDetail ? 0 : 1)
+        }
+      }
+      .onChange(of: inline, initial: true) { _, value in inlineDetails = value }
+      .sheet(
+        isPresented: Binding(
+          get: { presentsDetail },
+          set: {
+            // SwiftUI can dismiss the old sheet after rotation. Consult the live
+            // layout, not the portrait GeometryProxy captured by that sheet.
+            if !$0 && model.playing == nil && model.tab == tab && !inlineDetails {
+              model.showDetail = false
+            }
+          })
+      ) {
+        if let current {
+          GeometryReader { sheet in
+            feature(
+              current, height: sheet.size.height, isSheet: true, bleed: sheet.safeAreaInsets,
+              compactActions: panels.compactActions
+            )
+            .background(.black)
+            .presentScreening(active: true)
+          }
+          .presentationDragIndicator(.hidden)
+        }
+      }
+      .presentScreening(active: model.tab == tab && !presentsDetail)
+    }
+    .task(id: model.criteria) {
+      if tab == .search { await model.search(reuse: true) }
+    }
+    .task {
+      if tab == .discover { await model.loadRecommendations() }
+    }
+  }
+
+  @ViewBuilder private func preview(
+    _ title: Title?, height: CGFloat, bleed: EdgeInsets = EdgeInsets()
+  ) -> some View {
+    if let title {
+      feature(title, height: height, isSheet: false, bleed: bleed)
+    } else {
+      GlassConnectionButton(status: model.route) { model.showConnection = true }
+        .padding(.horizontal, 25).padding(.top, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+  }
+
+  private var searchField: some View {
+    @Bindable var model = model
+    return GlassSearchField("Title, year or IMDb ID", query: $model.query, focus: $searching)
+      .onAppear { if model.tab == .search && model.query.isEmpty { searching = true } }
+  }
+
+  @ViewBuilder
+  private func header(compact: Bool, aligned: Bool) -> some View {
+    let heading = Text(tab.rawValue).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+    let connection = GlassConnectionButton(status: model.route) { model.showConnection = true }
+    if aligned && tab == .search {
+      HStack(spacing: 14) {
+        searchField
+        connection
+      }
+    } else if compact {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 14) {
+          heading.fixedSize()
+          Spacer(minLength: 0)
+          connection.fixedSize()
+        }
+        VStack(alignment: .leading, spacing: 8) {
+          heading
+          connection
+        }
+      }
+    } else {
+      heading
+    }
+  }
+
+  private func feature(
+    _ title: Title, height: CGFloat, isSheet: Bool, bleed: EdgeInsets = EdgeInsets(),
+    compactActions: Bool = false
+  ) -> some View {
+    ScrollView {
+      Hero(
+        title: title, height: height, detailed: true, dismissible: isSheet, bleed: bleed,
+        compactActions: compactActions)
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .scrollIndicators(.hidden)
+    .id(title.id)
+  }
+
+  private func shelves(
+    compact: Bool, height: CGFloat, bleed: EdgeInsets = EdgeInsets(), width: CGFloat = 0,
+    compactActions: Bool = false
+  )
+    -> some View
+  {
+    @Bindable var model = model
+    // On the open Duo, leave the trailing status cluster to the system.
+    let lift = compact ? Self.headerLift(bleed) : 0
+    let aligned = tab != .home && lift > 0 && width >= 580 && type < .xxLarge
+    var backdrop = bleed
+    backdrop.top -= lift
+    return ScrollView {
+      LazyVStack(alignment: .leading, spacing: tab == .search ? 15 : 22) {
+        if compact && tab == .home, let hero = model.homeFeature {
+          Hero(
+            title: hero, height: min(max(height * 0.525, 303), 450) + lift,
+            detailed: false, dismissible: false, bleed: backdrop,
+            compactActions: compactActions
+          )
+          .id("feature")
+        } else if tab != .home {
+          header(compact: compact, aligned: aligned)
+            .frame(minHeight: 50)
+            .padding(.horizontal, 18)
+            .padding(.trailing, aligned ? 126 : 0)
+        }
+        if tab == .library
+          || (tab == .home && (!model.downloads.titles.isEmpty || model.downloads.path == .offline))
+        {
+          Button {
+            model.downloads.panel = .library
+          } label: {
+            HStack(spacing: 8) {
+              Label("Downloads", systemImage: "arrow.down.circle").font(.title3.bold())
+              Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(
+                .secondary)
+            }.frame(minHeight: 44)
+          }.buttonStyle(.plain).padding(.horizontal, 18)
+          if !model.downloads.titles.isEmpty {
+            ScrollView(.horizontal) {
+              LazyHStack(spacing: 12) {
+                ForEach(model.downloads.titles) { title in
+                  tile(title, compact: compact, landscape: false).frame(width: compact ? 114 : 105)
+                }
+              }.padding(.horizontal, 18)
+            }.scrollIndicators(.hidden)
+          }
+        }
+        if let notice = model.notice {
+          VStack(alignment: .leading, spacing: 6) {
+            Label("Library out of date", systemImage: "exclamationmark.triangle").font(.headline)
+            Text(notice).font(.subheadline)
+            if model.connectionError == .expired {
+              Button("Pair again") { model.repairing = true }.buttonStyle(.glass).disabled(
+                model.busy)
+            } else {
+              Button("Retry") { Task { await model.refresh() } }.buttonStyle(.glass).disabled(
+                model.busy)
+            }
+          }.padding(.horizontal, 18)
+        }
+        if tab == .home {
+          if !model.continuing.isEmpty {
+            shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)
+          }
+          if !model.shelves.up.isEmpty {
+            shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
+          }
+          if !model.shelves.library.isEmpty {
+            shelf("Watchlist", titles: model.shelves.library.unique, compact: compact)
+          }
+          if !model.shelves.ready.isEmpty {
+            shelf("Ready to Watch", titles: model.shelves.ready.unique, compact: compact)
+          }
+          if !model.shelves.discover.isEmpty {
+            shelf("For You", titles: model.shelves.discover.unique, compact: compact)
+          }
+        } else if tab == .discover {
+          let rows = model.shelves.recommendedRows
+          ForEach(rows) { row in
+            shelf(row.heading, titles: row.titles, compact: compact)
+          }
+          if model.loadingRecommendations {
+            ProgressView().frame(maxWidth: .infinity)
+          } else if let issue = model.recommendationError {
+            VStack(alignment: .leading, spacing: 10) {
+              Text(issue)
+              Button("Retry recommendations") {
+                Task { await model.loadRecommendations(force: true) }
+              }
+              .buttonStyle(.glass)
+            }.padding(.horizontal, 18)
+          } else if rows.isEmpty {
+            ContentUnavailableView("No recommendations yet", systemImage: "safari")
+          }
+        } else if tab == .search {
+          if !aligned { searchField.padding(.horizontal, 18) }
+          Picker("Type", selection: $model.filter) {
+            Text("All").tag(SearchKind.all)
+            Text("Movies").tag(SearchKind.movie)
+            Text("Series").tag(SearchKind.show)
+          }.pickerStyle(.segmented).controlSize(.large).padding(.horizontal, 18)
+          results(compact: compact)
+        } else if model.libraryTitles.isEmpty && model.downloads.titles.isEmpty {
+          ContentUnavailableView(
+            "Your library is empty", systemImage: "bookmark",
+            description: Text("Choose Download on a movie or episode to watch it offline."))
+        } else {
+          grid(model.libraryTitles, compact: compact)
+        }
+      }
+      .scrollTargetLayout()
+      .padding(.top, aligned ? 24 : compact ? (tab == .home ? 0 : 8) : 18)
+      .padding(.bottom, 28)
+    }
+    .refreshable {
+      await model.refresh()
+      if tab == .discover { await model.loadRecommendations(force: true) }
+      if tab == .search { await model.search() }
+    }
+    .scrollPosition(id: $shelfID)
+    .scrollIndicators(.hidden)
+    .scrollDismissesKeyboard(.immediately)
+    .padding(.top, tab == .home ? -lift : aligned ? -bleed.top : 0)
+  }
+
+  private static func headerLift(_ bleed: EdgeInsets) -> CGFloat {
+    guard #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone,
+      bleed.top >= 72
+    else { return 0 }
+    return bleed.top - 24
+  }
+
+  private func shelf(_ heading: String, titles: [Title], landscape: Bool = false, compact: Bool)
+    -> some View
+  {
+    VStack(alignment: .leading, spacing: 11) {
+      Text(heading)
+        .font(.title3.bold())
+        .accessibilityAddTraits(.isHeader)
+        .padding(.leading, 18)
+      ScrollView(.horizontal) {
+        LazyHStack(alignment: .top, spacing: 12) {
+          ForEach(titles) { title in
+            tile(title, compact: compact, landscape: landscape)
+              .containerRelativeFrame(.horizontal) { width, _ in
+                if tab == .discover {
+                  let count: CGFloat = type.isAccessibilitySize ? 2.26 : (width > 550 ? 5.32 : 3.26)
+                  return ((width + 18) / count - 12).rounded(.down)
+                }
+                let count = max(1, ((width + 12) / (landscape ? 164 : 107)).rounded(.down))
+                return ((width + 12) / count - 12).rounded(.down)
+              }
+          }
+        }
+        .scrollTargetLayout()
+      }
+      .contentMargins(.horizontal, 18, for: .scrollContent)
+      .scrollTargetBehavior(.viewAligned)
+      .scrollIndicators(.hidden)
+      .mask {
+        LinearGradient(
+          stops: [
+            .init(color: .black, location: tab == .discover ? 0.94 : 0.985),
+            .init(color: .clear, location: 1),
+          ],
+          startPoint: .leading, endPoint: .trailing
+        )
+        .padding(.trailing, tab == .discover ? 0 : 10)
+      }
+    }
+    .id(heading)
+  }
+
+  @ViewBuilder private func results(compact: Bool) -> some View {
+    let titles = model.results
+    let term = model.criteria.term
+    if let warning = model.searchWarning {
+      HStack {
+        Text(warning).font(.subheadline)
+        Button("Retry search") { Task { await model.search() } }.buttonStyle(.glass)
+      }.padding(.horizontal, 18)
+    }
+    if term.isEmpty {
+      if titles.isEmpty {
+        ContentUnavailableView("Search movies and series", systemImage: "magnifyingglass")
+      } else {
+        grid(titles, compact: compact)
+      }
+    } else {
+      ForEach(titles) { title in
+        Button {
+          select(title)
+        } label: {
+          HStack(spacing: 16) {
+            Artwork(title: title, kind: .thumbnail)
+              .frame(width: 76, height: 112).clipShape(.rect(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 6) {
+              Text(title.name).font(.headline)
+              Text(title.metadata).font(.subheadline).foregroundStyle(.secondary)
+              Label(
+                model.downloads.availability(title),
+                systemImage: model.downloads.ready(title) ? "checkmark.circle.fill" : title.icon
+              )
+              .font(.caption.weight(.medium)).foregroundStyle(
+                title.ready ? Color.mint : Color.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+          }
+          .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title.name)
+        .accessibilityValue(title.metadata + ", " + model.downloads.availability(title))
+        .accessibilityAddTraits(!compact && model.selection[tab] == title ? .isSelected : [])
+        .padding(.horizontal, 18)
+      }
+      if let issue = model.searchError {
+        VStack(alignment: .leading, spacing: 10) {
+          Text(issue)
+          Button("Retry search") { Task { await model.loadPage() } }.buttonStyle(.glass)
+        }.padding(.horizontal, 18)
+      } else if model.hasMore {
+        ProgressView().frame(maxWidth: .infinity)
+          .task(id: model.nextPage) { await model.loadPage() }
+      } else if model.searching {
+        ProgressView().frame(maxWidth: .infinity)
+      } else if titles.isEmpty {
+        ContentUnavailableView.search(text: term)
+      }
+    }
+    Text("Information courtesy of IMDb (https://www.imdb.com). Used with permission.")
+      .font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 18)
+  }
+
+  private func grid(_ titles: [Title], compact: Bool) -> some View {
+    LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 12)], spacing: 15) {
+      ForEach(titles) { tile($0, compact: compact, landscape: false) }
+    }.padding(.horizontal, 18)
+  }
+
+  private func select(_ title: Title) {
+    searching = false
+    model.selection[tab] = title
+    model.showDetail = true
+  }
+
+  private func tile(_ title: Title, compact: Bool, landscape: Bool) -> some View {
+    let selected = !compact && model.selection[tab] == title
+    let progress = model.position(title)
+    return Button {
+      select(title)
+    } label: {
+      VStack(alignment: .leading, spacing: 8) {
+        Color.clear
+          .aspectRatio(landscape ? 1.77 : 0.68, contentMode: .fit)
+          .overlay { Artwork(title: title, kind: landscape ? .background : .poster) }
+          .overlay(alignment: .bottomLeading) {
+            if landscape {
+              ZStack(alignment: .bottomLeading) {
+                LinearGradient(
+                  colors: [.clear, .black.opacity(0.68)],
+                  startPoint: .center, endPoint: .bottom)
+                GeometryReader { geo in
+                  Capsule().fill(.white.opacity(0.32))
+                    .overlay(alignment: .leading) {
+                      Capsule().fill(.white).frame(width: geo.size.width * progress)
+                    }
+                }
+                .frame(height: 3).padding(10)
+              }
+            }
+          }
+          .overlay(alignment: .topTrailing) {
+            if model.downloads.ready(title) {
+              Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette)
+                .foregroundStyle(.black, .mint).font(.title3).padding(6).accessibilityHidden(true)
+            }
+          }
+          .clipShape(.rect(cornerRadius: 12))
+          .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(
+              .white.opacity(selected ? 1 : 0.12),
+              lineWidth: selected ? 2.5 : 0.6)
+          }
+        if landscape {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(title.name).font(.subheadline.bold())
+            let remaining = model.remaining(title)
+            Text([title.episode, "\(remaining)m left"].compactMap { $0 }.joined(separator: " · "))
+              .foregroundStyle(.secondary).font(.caption)
+          }
+        }
+      }
+      .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(title.name)
+    .accessibilityValue(
+      [
+        model.downloads.availability(title), title.episode,
+        landscape ? "\(Int(progress * 100)) percent watched" : nil,
+      ]
+      .compactMap { $0 }.joined(separator: ", ")
+    )
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+}
+
+extension View {
+  fileprivate func presentScreening(active: Bool) -> some View {
+    modifier(ScreeningPresentation(active: active))
+  }
+}
+
+private struct ScreeningPresentation: ViewModifier {
+  @Environment(Screening.self) private var model
+  let active: Bool
+
+  func body(content: Content) -> some View {
+    content
+      .sheet(
+        isPresented: Binding(
+          get: { active && model.showConnection },
+          set: { if active { model.showConnection = $0 } })
+      ) {
+        RouteSheet()
+      }
+      .sheet(
+        isPresented: Binding(
+          get: {
+            active && model.playing == nil && !model.showConnection && model.downloads.panel != nil
+          },
+          set: { if active && !$0 { model.downloads.panel = nil } })
+      ) {
+        DownloadSheet()
+      }
+  }
+}

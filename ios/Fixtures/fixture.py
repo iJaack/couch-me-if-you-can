@@ -1,0 +1,138 @@
+"""Local debug server with a synthetic video. Never use a real TV library here."""
+import argparse
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"Companion"))
+from mobile import Access, Handler, Mobile, digest, store
+import catalogue
+
+class DownloadFixture(Handler):
+    """Slow full transfers for interaction tests. Keep streaming ranges fast."""
+    def stream(self,key,identity):
+        if identity=="m-8":
+            return self.reply(404)
+        if identity=="m-6":
+            return self.reply(409)
+        if identity=="e-5-1-1":
+            return self.reply(403)
+        if self.command=="HEAD" or self.headers.get("Range"):
+            return super().stream(key,identity)
+        original=self.wfile
+        class Paced:
+            def write(self,chunk):
+                if len(chunk)>65536:
+                    time.sleep(0.055)
+                return original.write(chunk)
+            def flush(self):
+                original.flush()
+        self.wfile=Paced()
+        try:
+            print("download",identity,flush=True)
+            return super().stream(key,identity)
+        finally:
+            self.wfile=original
+
+
+class FixtureAccess(Access):
+    # This fixture has no personal data and is isolated from the real server.
+    def trusted(self,login):
+        return True
+
+    def pair(self,code):
+        store(self.root/"pair.json",dict(code=digest("012345ABCDEF"),expires=time.time()+300))
+        return super().pair(code)
+
+
+class Fixture:
+    def __init__(self,media):
+        self.media=media
+        def row(index,name,imdb,year,minutes,episode=None,status="Ready",synopsis=""):
+            card=dict(id=f"m-{index}",name=name,imdb="tt"+imdb,year=year,runtime=minutes,type="show" if episode else "movie",
+                      status=status,synopsis=synopsis)
+            if episode:
+                card.update(id=f"e-{index}-{episode[0]}-{episode[1]}",season=episode[0],episode=episode[1])
+            return card
+
+        self.titles=[
+            row(1,"Dune: Part Two","15239678",2024,166,
+                synopsis="On Arrakis, Paul faces a choice between the life he wants and a future he fears."),
+            row(2,"Severance","11280740",2022,53,(2,1),
+                synopsis="Back on the severed floor, Mark tries to find his team."),
+            row(3,"The Bear","14452776",2022,35,(2,9)),
+            row(4,"Interstellar","0816692",2014,169),
+            row(5,"Silo","14688458",2023,59,(1,1)),
+            row(6,"Blade Runner 2049","1856101",2017,164),
+            row(7,"Wednesday","13443470",2022,49,(1,2),"Queued"),
+            row(8,"Klaus","4729430",2019,96),
+            row(9,"Inception","1375666",2010,148,status="Unavailable"),
+            row(10,"Oppenheimer","15398776",2023,180)]
+        def extra(name,code,year,minutes=None,kind="movie"):
+            return dict(id="imdb-tt"+code,imdb="tt"+code,name=name,year=year,runtime=minutes,
+                        status="Unavailable",type=kind,synopsis="")
+        self.dune=[self.titles[0],extra("Dune","1160419",2021,155),
+            extra("Dune: Prophecy","10466872",2024,kind="show"),
+            extra("Dune","0087182",1984,137),extra("Frank Herbert’s Dune","0142032",2000,kind="show"),
+            extra("Children of Dune","0287839",2003,kind="show"),extra("Jodorowsky’s Dune","1935156",2013,90)]
+        for item in self.dune[4:6]:
+            item["miniseries"]=True
+        self.groups=[
+            ("Because you watched Severance",[self.titles[4],extra("Devs","8134186",2020,kind="show"),
+             extra("Dark","5753856",2017,kind="show"),extra("Mr. Robot","4158110",2015,kind="show"),
+             extra("Station Eleven","10574236",2021,kind="show"),extra("Foundation","0804484",2021,kind="show")]),
+            ("More like Dune: Part Two",[extra("Arrival","2543164",2016,116),self.titles[5],self.titles[3],
+             extra("Mad Max: Fury Road","1392190",2015),extra("Alien","0078748",1979),extra("Mickey 17","12299608",2025)]),
+            ("If you liked The Bear",[extra("Boiling Point","11127680",2021),extra("The Menu","9764362",2022),
+             extra("Chef","2883512",2014),extra("Burnt","2503944",2015),extra("Succession","7660850",2018,kind="show"),
+             extra("Aftersun","19770238",2022)]),
+            ("Because you watched Andor",[extra("Fallout","12637874",2024,kind="show"),self.dune[2],
+             extra("Slow Horses","5875444",2022,kind="show"),self.dune[1],extra("Heat","0113277",1995)])]
+        self.index=None
+    def library(self):
+        return dict(up=self.titles[:4],library=self.titles[4:8],ready=self.titles[9:],
+                    discover=[item for _,items in self.groups for item in items],
+                    recommendations=[dict(heading=heading,ids=[i["id"] for i in items]) for heading,items in self.groups])
+    def recommendations(self,kind):
+        return []
+    def search_page(self,q,kind,page,source):
+        data=self.dune if q.lower()=="dune" else self.search(q)
+        if not data and q!="blank" and self.index:
+            rows,more=catalogue.search(self.index,q,kind,page)
+            return dict(titles=[dict(row,id="imdb-"+row["imdb"],status="Unavailable",synopsis="") for row in rows],
+                        next="imdb" if more else None,missing=[])
+        data=[i for i in data if kind in ("all",i["type"])]
+        return dict(titles=data[(page-1)*4:page*4],next="all" if len(data)>page*4 else None,missing=[])
+    def search(self,q):
+        if q=="slow":
+            time.sleep(1.0)
+            return self.titles[:1]
+        if q=="error":
+            raise OSError()
+        return [t for t in self.titles if q.casefold() in t["name"].casefold()]
+    def event(self,identity,session,action):
+        print(action,identity,flush=True)
+        return True
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("video",type=Path)
+    parser.add_argument("--catalogue",type=Path)
+    parser.add_argument("--downloads",action="store_true",help="Pace full GETs and inject missing, expired session and denied media")
+    args=parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        root=Path(folder)
+        store(root/"owner.json",{"owner":digest("fixture")})
+        backend=Fixture(root)
+        backend.index=args.catalogue
+        (root/"video.mp4").write_bytes(args.video.read_bytes())
+        for title in backend.titles:
+            if title["status"]=="Ready":
+                os.link(root/"video.mp4",root/(title["id"]+".mp4"))
+        server=Mobile(19190,FixtureAccess(root),backend)
+        if args.downloads:
+            server.RequestHandlerClass=DownloadFixture
+        server.serve_forever()

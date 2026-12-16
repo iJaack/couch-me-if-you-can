@@ -49,3 +49,13 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+
+!/ios/
+/ios/.build/
+/ios/*.xcodeproj/
+/ios/.swiftpm/
+/ios/Build/
+/ios/*.ipa
+/ios/*.xcarchive
+catalogue.db*
+title.*.tsv*

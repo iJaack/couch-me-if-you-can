@@ -1,0 +1,479 @@
+"""Loopback-only TV Hub adapter for Tailscale Serve. Python standard library only."""
+import argparse
+import contextlib
+import hashlib
+import hmac
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import catalogue
+
+MEDIA = re.compile(r"(?:m-[1-9]\d{0,11}|e-[1-9]\d{0,11}-[1-9]\d{0,2}-[1-9]\d{0,3})",re.ASCII)
+LOCK = threading.RLock()
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def store(path, data):
+    with tempfile.NamedTemporaryFile(mode="w",dir=path.parent,delete=False) as f:
+        json.dump(data,f)
+    os.replace(f.name,path)
+
+
+def issue(root):
+    # The operator displays this once on a private terminal, never in server logs.
+    code = secrets.token_hex(6).upper()
+    store(root/"pair.json",dict(code=digest(code),expires=time.time()+600))
+    return code
+
+
+class Access:
+    def __init__(self,root):
+        self.root=root
+        self.owner=read(root/"owner.json")["owner"]
+        self.devices=root/"devices.json"
+
+    def trusted(self,login):
+        return bool(login) and hmac.compare_digest(self.owner,digest(login.strip().lower()))
+
+    def keys(self):
+        return read(self.devices) if self.devices.exists() else {}
+
+    def pair(self,code):
+        with LOCK:
+            pending=self.root/"pair.json"
+            if not pending.exists() or not isinstance(code,str):
+                return None
+            value=read(pending)
+            if value["expires"]<=time.time() or not hmac.compare_digest(value["code"],digest(code.strip().upper())):
+                return None
+            pending.unlink()
+            token=secrets.token_urlsafe(32)
+            keys={k:v for k,v in self.keys().items() if v>time.time()}
+            keys[digest(token)]=time.time()+180*86400
+            store(self.devices,keys)
+            return token
+
+    def authenticate(self,header):
+        if not header.startswith("Bearer "):
+            return None
+        key=digest(header[7:])
+        return key if self.keys().get(key,0)>time.time() else None
+
+    def forget(self,key):
+        with LOCK:
+            keys=self.keys()
+            keys.pop(key,None)
+            store(self.devices,keys)
+
+
+def number(value):
+    return value if type(value) is int and 0 < value <= 86400 else None
+
+
+def card(data,identity,status="Unavailable"):
+    row=dict(id=identity,name=str(data["name"])[:160],status=status,
+             synopsis=str(data.get("summary") or "")[:1200])
+    kind=data.get("type") or data.get("kind")
+    if kind in ("series","show") or identity.startswith("e-") or data.get("episode"):
+        row["type"]="show"
+        if data.get("miniseries") is True:
+            row["miniseries"]=True
+    elif kind=="movie" or identity.startswith("m-"):
+        row["type"]="movie"
+    for key in ("season","episode","year","runtime"):
+        if number(data.get(key)):
+            row[key]=data[key]
+    imdb=data.get("imdb")
+    if imdb and re.fullmatch("tt[0-9]{7,10}",str(imdb)):
+        row["imdb"]=imdb
+    art=data.get("poster") or data.get("art") or data.get("img")
+    if isinstance(art,str) and art.startswith("https://media.trakt.tv/"):
+        row["poster"]=art
+    jpeg=data.get("jpeg")
+    if isinstance(jpeg,str) and len(jpeg)<180000 and jpeg.startswith("/9j/"):
+        row["jpeg"]=jpeg
+    return row
+
+
+class Companion:
+    def __init__(self,base,index=None,trakt=None):
+        self.base=base
+        self.index=index
+        self.trakt=trakt
+        self.media=base/"media-cache"/"media"
+        self.prefix="/"+read(base/"lan-cache.json")["token"]+"/api/"
+
+    def call(self,path,payload=None):
+        with contextlib.closing(HTTPConnection("127.0.0.1",19186,timeout=15)) as conn:
+            conn.request("GET" if payload is None else "POST",self.prefix+path,
+                         None if payload is None else json.dumps(payload),
+                         {"Content-Type":"application/json"})
+            response=conn.getresponse()
+            if response.status!=200:
+                raise OSError("Companion unavailable")
+            return json.loads(response.read(4_000_000))
+
+    def event(self,identity,session,action):
+        return self.call("event",dict(id=identity,session=session,action=action)).get("ok") is True
+
+    def items(self):
+        return read(self.base/"media-cache"/"state.json")["items"]
+
+    def library(self):
+        public=self.call("state")
+        feed=read(self.base/"daily.json")
+        items=self.items()
+        def row(data,identity):
+            info={**data,**items.get(identity,{})}
+            return card(info,identity,public["items"].get(identity,{}).get("status","Unavailable"))
+        up=[]
+        for item in feed.get("up",[])[:40]:
+            key="|".join(str(item.get(k) or "") for k in ("slug","season","episode","name"))
+            up.append(row(item,public["up"].get(key,"up-"+digest(key)[:20])))
+        listed=public.get("watchlistShows",[])+public.get("films",[])
+        library=[row(i,i["id"]) for i in listed[:100]]
+        present={x["id"] for x in up+library}
+        ready=[row(items[i],i) for i,v in public["items"].items() if i in items and i not in present
+               and v.get("status")=="Ready"][:80]
+        rec={}
+        groups=[]
+        for group in feed.get("collections",[]):
+            seed=(group.get("seed") or "").strip()
+            # An empty seed is the release calendar, not a recommendation.
+            if "seed" in group and not seed:
+                continue
+            ids=[]
+            for item in group["cards"][:20]:
+                key=item.get("imdb") or (item["name"].casefold()+"|"+str(item.get("year","")))
+                ident="pick-"+digest(key)[:20]
+                if ident not in rec:
+                    rec[ident]=card({"type":"show",**item},ident)
+                    ids.append(ident)
+            if ids and seed:
+                groups.append(dict(heading="Because you watched "+seed[:120],ids=ids))
+            if len(groups)>=10:
+                break
+        return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups)
+
+    def catalogue_cards(self,results):
+        # Match only trusted IDs. A film and a remake can have the same title.
+        by_id={}
+        try:
+            public=self.call("state")
+            items=self.items()
+            for identity in dict.fromkeys([*public.get("up",{}).values(),*public["items"]]):
+                if identity not in items or public["items"].get(identity,{}).get("status")!="Ready":
+                    continue
+                item=items[identity]
+                kind="movie" if identity.startswith("m-") else "show"
+                for field in ("imdb","trakt"):
+                    if item.get(field):
+                        by_id.setdefault((kind,field,item[field]),(identity,item))
+        except (OSError,ValueError,KeyError):
+            pass  # Catalogue access still works while the cache service is down.
+        cards={}
+        for item in results:
+            kind=item["type"]
+            hit=by_id.get((kind,"imdb",item.get("imdb"))) or by_id.get((kind,"trakt",item.get("trakt")))
+            if hit and item.get("imdb") and hit[1].get("imdb") not in (None,item["imdb"]):
+                hit=None
+            if hit:
+                ident,source=hit
+                result=card({**item,**source},ident,"Ready")
+            else:
+                ident="imdb-"+item["imdb"] if item.get("imdb") else f"search-{kind}-{item['trakt']}"
+                result=card(item,ident)
+            key=result.get("imdb") or ident
+            if key not in cards or (result["status"]=="Ready" and cards[key]["status"]!="Ready"):
+                cards[key]=result
+            elif result.get("miniseries"):
+                cards[key]["miniseries"]=True
+        return list(cards.values())
+
+    def search_page(self,query,kind,page,source):
+        results,more,missing=[],[],[]
+        for name in (["trakt","imdb"] if source=="all" else [source]):
+            try:
+                if name=="trakt" and self.trakt:
+                    rows,has_more=self.trakt.search(query,kind,page)
+                elif name=="imdb" and self.index:
+                    rows,has_more=catalogue.search(self.index,query,kind,page)
+                else:
+                    raise OSError()
+            except (OSError,ValueError,TypeError,sqlite3.Error):
+                missing.append(name)
+                continue
+            results.extend(rows)
+            if has_more:
+                more.append(name)
+        if len(missing)==(2 if source=="all" else 1):
+            raise OSError("Catalogue unavailable")
+        return dict(titles=self.catalogue_cards(results),missing=missing,
+                    next="all" if len(more)==2 else next(iter(more),None))
+
+    def recommendations(self,kind):
+        if not self.trakt:
+            raise OSError("Trakt unavailable")
+        return self.catalogue_cards(self.trakt.recommendations(kind))
+
+    def search(self,query):
+        items=self.items()
+        results=[]
+        for item in self.call("search?"+urlencode({"q":query}))["titles"][:15]:
+            cached=item.get("cached") or {}
+            identity=cached.get("id")
+            if identity and identity in items:
+                results.append(card({**item,**items[identity]},identity,"Ready"))
+            else:
+                results.append(card(item,"search-"+item["type"]+"-"+str(item["trakt"])))
+        return results
+
+
+def span(header,total):
+    if not header:
+        return 0,total-1
+    match=re.fullmatch(r"bytes=([0-9]{0,16})-([0-9]{0,16})",header)
+    if not match or not any(match.groups()):
+        return None
+    a,b=match.groups()
+    start=int(a) if a else max(total-int(b),0)
+    end=min(total-1,int(b)) if a and b else total-1
+    return (start,end) if 0<=start<=end<total else None
+
+
+class Mobile(ThreadingHTTPServer):
+    daemon_threads=True
+    def __init__(self,port,access,backend):
+        self.access=access
+        self.backend=backend
+        self.leases={}
+        super().__init__(("127.0.0.1",port),Handler)
+
+    def lease(self,key,identity,session,action):
+        if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
+            return False
+        with LOCK:
+            now=time.monotonic()
+            self.leases={k:v for k,v in self.leases.items() if v>now}
+            entry=(key,identity,session)
+            if action=="start":
+                if sum(k[0]==key for k in self.leases)>=6:
+                    return False
+            elif entry not in self.leases:
+                return False
+            if not self.backend.event(identity,session,action):
+                return False
+            if action=="stop":
+                self.leases.pop(entry,None)
+            else:
+                self.leases[entry]=now+135
+            return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(25)
+
+    def reply(self,status,data=None,extra=None):
+        body=b"" if data is None else json.dumps(data,ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(body)))
+        self.send_header("Cache-Control","private, no-store")
+        for k,v in (extra or {}).items():
+            self.send_header(k,v)
+        self.end_headers()
+        if self.command!="HEAD":
+            self.wfile.write(body)
+
+    def catalogue(self,payload):
+        # Size is a hint for the confirmation UI. The download checks the
+        # leased response again in case the cache has changed since browsing.
+        for key in ("up","library","ready","discover","titles"):
+            for row in payload.get(key,[]) or []:
+                if not isinstance(row,dict) or row.get("status")!="Ready":
+                    continue
+                identity=row.get("id")
+                if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
+                    continue
+                with contextlib.suppress(OSError):
+                    metadata=(self.server.backend.media/(identity+".mp4")).lstat()
+                    if stat.S_ISREG(metadata.st_mode) and metadata.st_size>0:
+                        row["bytes"]=metadata.st_size
+        return self.reply(200,payload)
+
+    def stream(self,key,identity):
+        session=self.headers.get("X-Playback-Session","")
+        entry=(key,identity,session)
+        if not MEDIA.fullmatch(identity) or self.server.leases.get(entry,0)<=time.monotonic():
+            return self.reply(403)
+        target=self.server.backend.media/(identity+".mp4")
+        try:
+            fd=os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        except OSError:
+            return self.reply(404)
+        with os.fdopen(fd,"rb") as f:
+            s=os.fstat(fd)
+            if not stat.S_ISREG(s.st_mode) or not s.st_size:
+                return self.reply(404)
+            header=self.headers.get("Range")
+            bounds=span(header,s.st_size)
+            if bounds is None:
+                return self.reply(416,extra={"Content-Range":f"bytes */{s.st_size}"})
+            start,end=bounds
+            remaining=end-start+1
+            self.send_response(206 if header else 200)
+            self.send_header("Content-Type","video/mp4")
+            self.send_header("Accept-Ranges","bytes")
+            self.send_header("Cache-Control","private, no-store")
+            self.send_header("Content-Length",str(remaining))
+            if header:
+                self.send_header("Content-Range",f"bytes {start}-{end}/{s.st_size}")
+            self.end_headers()
+            if self.command=="HEAD":
+                return
+            f.seek(start)
+            while remaining and self.server.leases.get(entry,0)>time.monotonic():
+                chunk=f.read(min(remaining,256*1024))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining-=len(chunk)
+
+    def route(self):
+        access=self.server.access
+        if not access.trusted(self.headers.get("Tailscale-User-Login")):
+            return self.reply(403)
+        u=urlsplit(self.path)
+        data={}
+        if self.command=="POST":
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=1024:
+                return self.reply(400)
+            data=json.loads(self.rfile.read(size))
+            if not isinstance(data,dict):
+                return self.reply(400)
+            if u.path=="/v1/pair":
+                token=access.pair(data.get("code"))
+                return self.reply(200,dict(token=token)) if token else self.reply(401)
+        key=access.authenticate(self.headers.get("Authorization",""))
+        if not key:
+            return self.reply(401)
+        if self.command=="POST":
+            if u.path=="/v1/disconnect":
+                for entry in list(self.server.leases):
+                    if entry[0]==key:
+                        with contextlib.suppress(OSError):
+                            self.server.lease(*entry,"stop")
+                access.forget(key)
+                return self.reply(200,dict(ok=True))
+            if u.path=="/v1/lease":
+                action=data.get("action")
+                session=data.get("session")
+                if action not in ("start","heartbeat","stop") or not isinstance(session,str) or not re.fullmatch("[a-f0-9-]{32,40}",session):
+                    return self.reply(400)
+                if self.server.lease(key,data.get("id"),session,action):
+                    return self.reply(200,dict(ok=True))
+                identity=data.get("id")
+                if action=="start" and isinstance(identity,str) and MEDIA.fullmatch(identity):
+                    try:
+                        metadata=(self.server.backend.media/(identity+".mp4")).lstat()
+                    except FileNotFoundError:
+                        return self.reply(404)
+                    except OSError:
+                        return self.reply(503)
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size<=0:
+                        return self.reply(404)
+                return self.reply(409)
+        elif u.path.startswith("/v1/media/"):
+            return self.stream(key,u.path[len("/v1/media/"):])
+        elif u.path=="/v1/library":
+            return self.catalogue(self.server.backend.library())
+        elif u.path=="/v1/recommendations":
+            kind=parse_qs(u.query).get("type",[""])[0]
+            if kind not in ("movie","show"):
+                return self.reply(400)
+            return self.catalogue(dict(titles=self.server.backend.recommendations(kind)))
+        elif u.path=="/v1/search":
+            params=parse_qs(u.query,keep_blank_values=True)
+            query=" ".join(params.get("q",[""])[0].split())
+            if "page" in params:
+                page=params["page"][0]
+                kind=params.get("type",["all"])[0]
+                source=params.get("source",["all"])[0]
+                if (not 1<=len(query)<=80 or not re.fullmatch("[1-9][0-9]{0,6}",page)
+                    or kind not in ("all","movie","show") or source not in ("all","imdb","trakt")):
+                    return self.reply(400)
+                return self.catalogue(self.server.backend.search_page(query,kind,int(page),source))
+            if not 2<=len(query)<=80:
+                return self.reply(400)
+            return self.catalogue(dict(titles=self.server.backend.search(query)))
+        self.reply(404)
+
+    def dispatch(self):
+        try:
+            self.route()
+        except (BrokenPipeError,ConnectionResetError):
+            return
+        except (ValueError,TypeError,KeyError,OSError):
+            with contextlib.suppress(OSError):
+                self.reply(503)
+
+    do_GET=do_POST=do_HEAD=dispatch
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("command",choices=["serve","issue","revoke-all","configure"])
+    parser.add_argument("--root",type=Path,default=Path(__file__).resolve().parent)
+    parser.add_argument("--base",type=Path,default=Path.home()/"Library/Application Support/Letto")
+    args=parser.parse_args()
+    os.umask(0o077)
+    if args.command=="configure":
+        import sys
+        status=json.load(sys.stdin)
+        login=status["User"][str(status["Self"]["UserID"])]["LoginName"].strip().lower()
+        if not login:
+            raise SystemExit("A personal Tailscale owner is required.")
+        store(args.root/"owner.json",dict(owner=digest(login)))
+    elif args.command=="issue":
+        print(issue(args.root))
+    elif args.command=="revoke-all":
+        store(args.root/"devices.json",{})
+        (args.root/"pair.json").unlink(missing_ok=True)
+    else:
+        import sys
+        sys.path.insert(0,str(args.base.resolve()))
+        try:
+            import trakt_api
+            provider=catalogue.Trakt(args.base,trakt_api)
+        except ImportError:
+            provider=None
+        backend=Companion(args.base,args.root/"catalogue.db",provider)
+        Mobile(19189,Access(args.root),backend).serve_forever()
+
+
+if __name__=="__main__":
+    main()

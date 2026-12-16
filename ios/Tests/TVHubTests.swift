@@ -1,0 +1,267 @@
+import AVFoundation
+import SwiftData
+import XCTest
+
+@testable import TVHub
+
+final class TVHubTests: XCTestCase {
+  func testLetteringOnPoster() {
+    let small = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.03)
+    let wordmark = CGRect(x: 0.12, y: 0.14, width: 0.76, height: 0.12)
+    XCTAssertFalse(PosterLettering.containsTitle("Silo", in: []))
+    XCTAssertFalse(
+      PosterLettering.containsTitle("Silo", in: [.init(text: "Coming soon", bounds: small)]))
+    XCTAssertTrue(
+      PosterLettering.containsTitle("Pokémon", in: [.init(text: "POKEMON", bounds: small)]))
+    XCTAssertTrue(
+      PosterLettering.containsTitle("Dune", in: [.init(text: "→UnC", bounds: wordmark)]))
+  }
+
+  func testOnlyPersonalRecommendationsAndAtMostTenRows() throws {
+    var shelves = Shelves()
+    shelves.discover = (1...14).map {
+      Title(id: "pick-\($0)", name: "Suggestion \($0)", status: "Unavailable", synopsis: "")
+    }
+    XCTAssertTrue(shelves.recommendedRows.isEmpty)
+    shelves.recommendations = [.init(heading: "Empty", ids: ["missing"])]
+    for i in 1...12 {
+      shelves.recommendations?.append(.init(heading: "Seed \(i)", ids: ["pick-\(i)", "pick-1"]))
+    }
+    let rows = shelves.recommendedRows
+    XCTAssertEqual(rows.count, 10)
+    XCTAssertEqual(rows.flatMap(\.titles), Array(shelves.discover.prefix(10)))
+    shelves.recommendations = []
+    shelves.personalized = ["movie": [shelves.discover[0]]]
+    XCTAssertEqual(shelves.recommendedRows.first?.heading, "Movies for you")
+  }
+
+  @MainActor
+  func testSearchPreservesRemakesAndReadyState() {
+    let model = Screening()
+    let available = Title(
+      id: "m-1", name: "Dune", status: "Ready", synopsis: "", imdb: "tt1160419", yearNumber: 2021)
+    let duplicate = Title(
+      id: "search-1", name: "Dune", status: "Unavailable", synopsis: "", imdb: "tt1160419")
+    let original = Title(
+      id: "imdb-tt0087182", name: "Dune", status: "Unavailable", synopsis: "", imdb: "tt0087182",
+      yearNumber: 1984)
+    XCTAssertEqual([duplicate, original, available].catalogueTitles, [available, original])
+    model.snapshot.shelves.ready = [available]
+    model.toggle(duplicate)
+    model.toggle(original)
+    XCTAssertTrue(model.isSaved(available))
+    model.query = "Dune"
+    XCTAssertEqual(model.results, [available, original])
+    model.toggle(available)
+    XCTAssertEqual(model.saved, [original])
+    model.query = "tt0087182"
+    XCTAssertEqual(model.results, [original])
+    model.query = "1984"
+    XCTAssertEqual(model.results, [original])
+    model.filter = .show
+    XCTAssertTrue(model.results.isEmpty)
+    model.start(original)
+    XCTAssertNil(model.playing)
+  }
+  func testPrivateAddress() throws {
+    let origin = "https://mini.example.ts.net:10443"
+    XCTAssertEqual(try Pairing.address(" \(origin)\n").absoluteString, origin)
+    for invalid in [
+      "http://mini.example.ts.net:10443", "https://mini.example.ts.net",
+      "https://example.com:10443", "https://mini.example.ts.net.evil.com:10443",
+      "https://me@mini.example.ts.net:10443", "https://100.64.0.10:10443",
+      origin + "/x", origin + "?code=1", origin + "#fragment",
+    ] {
+      XCTAssertThrowsError(try Pairing.address(invalid))
+    }
+  }
+
+  func testIdentityAndOrdering() throws {
+    let raw =
+      #"{"up":[{"id":"e-1-2-9","name":"First","season":2,"episode":9,"status":"Queued","synopsis":""}],"library":[{"id":"m-2","name":"Second","status":"Ready","synopsis":""}],"ready":[],"discover":[]}"#
+    let feed = try JSONDecoder().decode(Shelves.self, from: Data(raw.utf8))
+    XCTAssertEqual(feed.all.map(\.name), ["First", "Second"])
+    XCTAssertTrue(feed.up[0].queued)
+    XCTAssertEqual(feed.up[0].episode, "S2 E9")
+    XCTAssertEqual(feed.featured, feed.library[0])
+    XCTAssertEqual((feed.up + feed.up).unique.count, 1)
+  }
+
+  @MainActor
+  func testLocalLibrary() async throws {
+    let store = try ModelContainer(
+      for: LocalLibrary.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    let title = Title(id: "m-1", name: "Fixture", status: "Ready", synopsis: "")
+    let model = Screening()
+    model.client = Companion(
+      pairing: Pairing(
+        origin: try Pairing.address("https://mini.example.ts.net:10443"), token: "fixture"))
+    let first = Title(id: "m-2", name: "First", status: "Ready", synopsis: "")
+    model.snapshot.shelves.up = [first, title]
+    XCTAssertEqual(model.homeFeature, first)
+    model.toggle(title)
+    model.snapshot.progress[title.id] = ProgressMark(seconds: 10, duration: 40, date: Date())
+    model.selection[.home] = title
+    model.showDetail = true
+    model.tab = .search
+    XCTAssertEqual(model.selection[.home], title)
+    XCTAssertFalse(model.showDetail)
+    model.tab = .home
+    XCTAssertTrue(model.showDetail)
+    XCTAssertEqual(model.homeFeature, title)
+    XCTAssertEqual(model.continuing, [title])
+    XCTAssertEqual(model.position(title), 0.25)
+    let row = LocalLibrary(try JSONEncoder().encode(model.snapshot))
+    store.mainContext.insert(row)
+    try store.mainContext.save()
+    let rows = try ModelContext(store).fetch(FetchDescriptor<LocalLibrary>())
+    let saved = try JSONDecoder().decode(Snapshot.self, from: try XCTUnwrap(rows.first).payload)
+    XCTAssertEqual(saved.saved, [title])
+    XCTAssertEqual(saved.progress[title.id]?.seconds, 10)
+    model.start(title, restart: true)
+    XCTAssertEqual(model.position(title), 0)
+    model.toggle(title)
+    XCTAssertTrue(model.saved.isEmpty)
+  }
+
+  #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testCataloguePagesAndFilters() async throws {
+      let pairing = try await Companion.pair(
+        address: "http://127.0.0.1:19190", code: "012345ABCDEF")
+      let model = Screening()
+      model.client = Companion(pairing: pairing)
+      await model.refresh()
+      await model.loadRecommendations()
+      XCTAssertEqual(model.shelves.recommendedRows.count, 4)
+      model.query = "dune"
+      await model.search()
+      XCTAssertTrue(model.hasMore)
+      XCTAssertEqual(model.hits.count, 4)
+      await model.loadPage()
+      XCTAssertFalse(model.hasMore)
+      XCTAssertEqual(model.results.count, 7)
+      XCTAssertEqual(model.results.filter(\.ready).map(\.name), ["Dune: Part Two"])
+      XCTAssertEqual(model.results.filter { $0.name == "Dune" }.map(\.year), ["2021", "1984"])
+      model.filter = .show
+      await model.search()
+      XCTAssertEqual(model.results.map(\.format), ["Series", "Miniseries", "Miniseries"])
+      model.filter = .movie
+      await model.search()
+      XCTAssertEqual(model.results.count, 4)
+      model.query = "error"
+      await model.search()
+      XCTAssertNotNil(model.searchError)
+      model.query = ""
+      await model.search()
+      XCTAssertNil(model.searchError)
+      XCTAssertTrue(model.hits.isEmpty)
+      try await model.client?.disconnect()
+    }
+
+    @MainActor
+    func testRetryAfterPairingLoss() async throws {
+      let address = "http://127.0.0.1:19190"
+      func connect() async throws -> Companion {
+        Companion(pairing: try await Companion.pair(address: address, code: "012345ABCDEF"))
+      }
+      let model = Screening()
+      let first = try await connect()
+      model.client = first
+      await model.refresh()
+      let title = try XCTUnwrap(model.shelves.featured)
+      let saved = ProgressMark(seconds: 12, duration: 42, date: Date())
+      model.snapshot.progress[title.id] = saved
+      try await first.disconnect()
+      await model.refresh()
+      XCTAssertNotNil(model.notice)
+      XCTAssertEqual(model.shelves.featured, title)
+      let playback = Playback()
+      await playback.run(title, model: model)
+      XCTAssertNotNil(playback.error)
+      XCTAssertEqual(model.snapshot.progress[title.id]?.seconds, 12)
+
+      let renewed = try await connect()
+      model.client = renewed
+      await model.refresh()
+      XCTAssertNil(model.notice)
+      playback.playing = true
+      let runner = Task { await playback.run(title, model: model) }
+      defer { runner.cancel() }
+      for _ in 0..<90 {
+        if playback.player.currentTime().seconds >= 12 { break }
+        try await Task.sleep(for: .milliseconds(120))
+      }
+      XCTAssertNil(playback.error)
+      XCTAssertGreaterThanOrEqual(playback.player.currentTime().seconds, 12)
+      runner.cancel()
+      await runner.value
+      try await renewed.disconnect()
+    }
+
+    @MainActor
+    func testPrivatePlaybackFixture() async throws {
+      let address = "http://127.0.0.1:19190"
+      do {
+        _ = try await Companion.pair(address: address, code: "000000000000")
+        XCTFail("Invalid code succeeded")
+      } catch HubError.pairing {}
+      let pairing = try await Companion.pair(address: address, code: "012345ABCDEF")
+      let client = Companion(pairing: pairing)
+      let model = Screening()
+      model.client = client
+      await model.refresh()
+      XCTAssertEqual(model.shelves.up.count, 4)
+      let video = try XCTUnwrap(model.shelves.featured)
+      model.query = "slow"
+      let oldSearch = Task { await model.search() }
+      try await Task.sleep(for: .milliseconds(450))
+      model.query = "silo"
+      await model.search()
+      await oldSearch.value
+      XCTAssertEqual(model.hits.map(\.name), ["Silo"])
+      model.query = "error"
+      await model.search()
+      XCTAssertNotNil(model.searchError)
+      model.query = "blank"
+      await model.search()
+      XCTAssertNil(model.searchError)
+      XCTAssertTrue(model.hits.isEmpty)
+      let playback = Playback()
+      let runner = Task { await playback.run(video, model: model) }
+      defer { runner.cancel() }
+      for _ in 0..<100 {
+        if playback.seconds > 0.3 || playback.error != nil { break }
+        try await Task.sleep(for: .milliseconds(120))
+      }
+      XCTAssertNil(playback.error)
+      XCTAssertGreaterThan(playback.seconds, 0.3)
+      XCTAssertGreaterThan(playback.duration, 20)
+      playback.setPlaying(false)
+      playback.seek(0.5)
+      try await Task.sleep(for: .seconds(1))
+      XCTAssertEqual(playback.player.currentTime().seconds, playback.duration / 2, accuracy: 0.6)
+      playback.save(video, model: model)
+      XCTAssertEqual(model.position(video), 0.5, accuracy: 0.02)
+      runner.cancel()
+      await runner.value
+      let resume = Playback()
+      let again = Task { await resume.run(video, model: model) }
+      for _ in 0..<70 {
+        if resume.player.currentTime().seconds > playback.duration * 0.49 || resume.error != nil {
+          break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertNil(resume.error)
+      XCTAssertGreaterThan(resume.player.currentTime().seconds, playback.duration * 0.49)
+      again.cancel()
+      await again.value
+      try await client.disconnect()
+      do {
+        _ = try await client.library()
+        XCTFail("Revoked pairing succeeded")
+      } catch HubError.expired {}
+    }
+  #endif
+}

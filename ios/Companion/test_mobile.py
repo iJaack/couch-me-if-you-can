@@ -1,0 +1,187 @@
+import json
+from http.client import HTTPConnection
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from mobile import Access, Companion, Mobile, digest, issue, span, store
+
+
+class Backend:
+    def __init__(self,media):
+        self.media=media
+        self.events=[]
+    def library(self):
+        return {"up":[],"ready":[],"discover":[],"library":[]}
+    def event(self,*entry):
+        self.events.append(entry)
+        return True
+    def search(self,q):
+        return [{"name":q}]
+    def search_page(self,q,kind,page,source):
+        return dict(titles=[q,kind,page,source])
+    def recommendations(self,kind):
+        return [kind]
+
+
+class TestMobile(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        store(self.root/"owner.json",{"owner":digest("person")})
+        self.backend=Backend(self.root)
+        self.video=self.root/"m-1.mp4"
+        self.video.write_bytes(b"0123456789")
+        self.server=Mobile(0,Access(self.root),self.backend)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever,args=(0.03,),daemon=True).start()
+        self.session="a"*32
+        self.token=None
+
+    def send(self,path,data=None,user="person",headers=None,method=None):
+        h={"Tailscale-User-Login":user}
+        if self.token:
+            h["Authorization"]="Bearer "+self.token
+        h.update(headers or {})
+        c=HTTPConnection("127.0.0.1",self.server.server_port,timeout=3)
+        try:
+            c.request(method or ("POST" if data else "GET"),"/v1/"+path,
+                      json.dumps(data) if data else None,h)
+            r=c.getresponse()
+            body=r.read()
+            if body and r.getheader("Content-Type")=="application/json":
+                body=json.loads(body)
+            return r.status,body,dict(r.getheaders())
+        finally:
+            c.close()
+
+    def pair(self):
+        code=issue(self.root)
+        self.token=self.send("pair",{"code":code})[1]["token"]
+        self.assertNotIn(self.token,(self.root/"devices.json").read_text())
+        self.assertEqual(self.send("pair",{"code":code})[0],401)
+
+    def lease(self,action):
+        return self.send("lease",{"id":"m-1","action":action,"session":self.session})[0]
+
+    def stream(self,r="bytes=3-5",method="GET"):
+        return self.send("media/m-1",headers={"Range":r,"X-Playback-Session":self.session},method=method)
+
+    def test_pairing_boundary(self):
+        self.assertEqual(self.send("library")[0],401)
+        code=issue(self.root)
+        self.assertEqual(self.send("pair",{"code":code},user="not-owner")[0],403)
+        self.assertEqual(self.send("pair",{"code":"bad"})[0],401)
+        with patch("mobile.time.time",return_value=9_000_000_000):
+            self.assertEqual(self.send("pair",{"code":code})[0],401)
+        self.pair()
+        self.assertEqual(self.send("library",user="")[0],403)
+        self.assertEqual(self.send("library")[0],200)
+        self.assertEqual(self.send("search?q=The%20Bear")[1]["titles"][0]["name"],"The Bear")
+        self.assertEqual(self.send("search?q=x")[0],400)
+        self.assertEqual(self.send("disconnect",{"confirm":True})[0],200)
+        self.assertEqual(self.send("library")[0],401)
+
+    def test_catalogue_http_contract(self):
+        self.assertEqual(self.send("search?q=X&page=1")[0],401)
+        self.assertEqual(self.send("recommendations?type=movie")[0],401)
+        self.pair()
+        self.assertEqual(self.send("search?q=A%2BB&type=show&page=2&source=imdb")[1]["titles"],
+                         ["A+B","show",2,"imdb"])
+        self.assertEqual(self.send("search?q=X&page=1")[0],200)
+        self.assertEqual(self.send("recommendations?type=movie")[1]["titles"],["movie"])
+        for suffix in ("0","-1","1&type=person","1&source=bogus","1.1",""):
+            self.assertEqual(self.send("search?q=test&page="+suffix)[0],400)
+        self.assertEqual(self.send("recommendations?type=person")[0],400)
+
+    def test_download_metadata_and_whole_file(self):
+        self.pair()
+        self.backend.library=lambda: dict(up=[dict(id="m-1",status="Ready"),
+            dict(id="m-2",status="Ready"),dict(id="m-1",status="Queued")])
+        (self.root/"m-2.mp4").symlink_to(self.video)
+        first,link,queued=self.send("library")[1]["up"]
+        self.assertEqual(first["bytes"],10)
+        self.assertNotIn("bytes",link)
+        self.assertNotIn("bytes",queued)
+        self.assertEqual(self.backend.events,[])
+        headers={"X-Playback-Session":self.session}
+        self.assertEqual(self.send("media/m-1",headers=headers)[0],403)
+        self.assertEqual(self.lease("start"),200)
+        status,payload,info=self.send("media/m-1",headers=headers,method="HEAD")
+        self.assertEqual((status,payload,info["Content-Length"]),(200,b"","10"))
+        self.assertEqual(self.send("media/m-1",headers=headers)[:2],(200,self.video.read_bytes()))
+        self.video.unlink()
+        self.assertEqual(self.send("media/m-1",headers=headers)[0],404)
+        self.assertEqual(self.lease("stop"),200)
+
+    def test_lease_denial_distinguishes_eviction_from_busy(self):
+        self.pair()
+        with patch.object(self.backend,"event",return_value=False):
+            self.assertEqual(self.lease("start"),409)
+            self.video.unlink()
+            self.assertEqual(self.lease("start"),404)
+            self.video.touch()
+            self.assertEqual(self.lease("start"),404)
+            self.video.unlink()
+            self.video.symlink_to(self.root/"owner.json")
+            self.assertEqual(self.lease("start"),404)
+            self.assertEqual(self.lease("heartbeat"),409)
+
+    def test_leases(self):
+        self.assertEqual(self.stream()[0],401)
+        self.pair()
+        self.assertEqual(self.stream()[0],403)
+        self.assertEqual(self.lease("start"),200)
+        status,data,headers=self.stream()
+        self.assertEqual((status,data,headers["Content-Range"]),(206,b"345","bytes 3-5/10"))
+        self.assertEqual(self.stream("bytes=7-")[1],b"789")
+        self.assertEqual(self.stream("bytes=-2")[1],b"89")
+        self.assertEqual(self.stream("bytes=0-1","HEAD")[1],b"")
+        self.assertEqual(self.stream("bytes=11-")[0],416)
+        self.assertEqual(self.lease("heartbeat"),200)
+        first=self.token
+        self.pair()
+        self.assertEqual(self.stream()[0],403)
+        self.assertEqual(self.lease("stop"),409)
+        self.token=first
+        self.assertEqual(self.lease("stop"),200)
+        self.assertEqual(self.stream()[0],403)
+        self.assertEqual(self.lease("start"),200)
+        with patch("mobile.time.monotonic",return_value=1e12):
+            self.assertEqual(self.stream()[0],403)
+        self.assertEqual(self.lease("start"),200)
+        self.assertEqual(self.send("disconnect",{"confirm":True})[0],200)
+        self.assertEqual(self.backend.events[-1][2],"stop")
+
+    def test_no_other_controls(self):
+        self.pair()
+        self.assertEqual(self.send("home")[0],404)
+        self.assertEqual(self.lease("complete"),400)
+        self.assertEqual(self.lease("pin"),400)
+        self.assertEqual(self.send("media/../owner.json")[0],403)
+        self.assertEqual(self.lease("start"),200)
+        self.video.unlink()
+        self.video.symlink_to(self.root/"owner.json")
+        self.assertEqual(self.stream()[0],404)
+        for value in ("bytes=4-1","bytes=1-2,3-4","items=0-1","bytes=-0","bytes=-"):
+            self.assertIsNone(span(value,100))
+
+    def test_shelf_adaptation(self):
+        f=self.root
+        store(f/"lan-cache.json",{"token":"private"})
+        store(f/"daily.json",dict(up=[dict(name="Two",slug="two",season=2,episode=3),dict(name="First")],
+                                   collections=[dict(cards=[dict(name="Third",summary="hi")])]))
+        (f/"media-cache").mkdir()
+        store(f/"media-cache/state.json",dict(items={"e-2-2-3":dict(name="Two",season=2,episode=3,secret="private")}))
+        b=Companion(f)
+        b.call=lambda x: dict(up={"two|2|3|Two":"e-2-2-3"},films=[dict(id="m-1",name="Film")],
+                              items={"e-2-2-3":dict(status="Ready"),"m-1":dict(status="Queued")})
+        data=b.library()
+        self.assertEqual([x["name"] for x in data["up"]],["Two","First"])
+        self.assertEqual(data["up"][0]["status"],"Ready")
+        self.assertEqual(data["library"][0]["status"],"Queued")
+        self.assertEqual(data["discover"][0]["synopsis"],"hi")
+        self.assertNotIn("private",json.dumps(data))

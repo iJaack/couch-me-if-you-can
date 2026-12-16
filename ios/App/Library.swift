@@ -1,0 +1,471 @@
+import Nuke
+import SwiftData
+import SwiftUI
+import TVHubGlass
+
+enum SearchKind: String, Codable, Sendable {
+  case all, movie, show
+}
+
+struct CatalogueQuery: Equatable, Sendable {
+  let term: String
+  let kind: SearchKind
+
+  func matches(_ title: Title) -> Bool {
+    (kind == .all || title.category == kind)
+      && (term.isEmpty
+        || title.name.localizedStandardContains(term) || title.year == term
+        || title.imdb?.lowercased() == term.lowercased()
+        || "\(title.name) \(title.year)".localizedStandardContains(term))
+  }
+}
+
+struct Title: Codable, Hashable, Identifiable, Sendable {
+  let id: String
+  let name: String
+  let status: String
+  let synopsis: String
+  var imdb: String?
+  var poster: String?
+  var jpeg: String?
+  var season: Int?
+  var episodeNumber: Int?
+  var yearNumber: Int?
+  var minutes: Int?
+  var type: SearchKind?
+  var miniseries: Bool?
+  var bytes: Int64?
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
+    case episodeNumber = "episode"
+    case yearNumber = "year"
+    case minutes = "runtime"
+  }
+
+  static func == (lhs: Title, rhs: Title) -> Bool { lhs.id == rhs.id }
+  func hash(into hasher: inout Hasher) { hasher.combine(id) }
+  var ready: Bool { status == "Ready" }
+  var queued: Bool { ["Queued", "Caching", "Downloading", "Preparing"].contains(status) }
+  var availability: String { ready ? "Cached on the Mini" : queued ? "Queued" : "Not cached" }
+  var icon: String { ready ? "checkmark.icloud" : queued ? "clock" : "icloud.slash" }
+  var year: String { yearNumber.map(String.init) ?? "" }
+  var category: SearchKind { type ?? (episode != nil || id.hasPrefix("e-") ? .show : .movie) }
+  var catalogueID: String { imdb ?? id }
+  var format: String { miniseries == true ? "Miniseries" : category == .show ? "Series" : "Movie" }
+  var metadata: String {
+    [year, format, episode ?? runtime]
+      .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+  }
+  var episode: String? {
+    guard let season, let episodeNumber else { return nil }
+    return "S\(season) E\(episodeNumber)"
+  }
+  var runtime: String {
+    guard let m = minutes else { return "" }
+    return m < 60 ? "\(m)m" : "\(m / 60)h \(m % 60)m"
+  }
+}
+
+extension Array where Element == Title {
+  var unique: [Title] {
+    var ids = Set<String>()
+    return filter { ids.insert($0.id).inserted }
+  }
+
+  var catalogueTitles: [Title] {
+    var positions: [String: Int] = [:]
+    var result: [Title] = []
+    for title in self {
+      if let position = positions[title.catalogueID] ?? positions[title.id] {
+        if title.ready && !result[position].ready { result[position] = title }
+        positions[title.catalogueID] = position
+        positions[title.id] = position
+      } else {
+        positions[title.catalogueID] = result.count
+        positions[title.id] = result.count
+        result.append(title)
+      }
+    }
+    return result
+  }
+}
+
+struct RecommendationGroup: Codable, Sendable {
+  let heading: String
+  let ids: [String]
+}
+
+struct RecommendationRow: Identifiable {
+  let heading: String
+  let titles: [Title]
+  var id: String { heading }
+}
+
+struct Shelves: Codable, Sendable {
+  var up: [Title] = []
+  var library: [Title] = []
+  var ready: [Title] = []
+  var discover: [Title] = []
+  var recommendations: [RecommendationGroup]?
+  var personalized: [String: [Title]]?
+  var recommendedRows: [RecommendationRow] {
+    let cards = Dictionary(uniqueKeysWithValues: discover.unique.map { ($0.id, $0) })
+    var groups = (recommendations ?? []).map { group in
+      (group.heading, group.ids.compactMap { cards[$0] })
+    }
+    for (key, heading) in [("movie", "Movies for you"), ("show", "Series for you")] {
+      if let titles = personalized?[key] { groups.append((heading, titles)) }
+    }
+    var rows: [RecommendationRow] = []
+    var seen = Set<String>()
+    for (heading, titles) in groups {
+      guard !heading.isEmpty, !rows.contains(where: { $0.heading == heading }) else { continue }
+      let fresh = titles.filter { seen.insert($0.catalogueID).inserted }
+      if !fresh.isEmpty { rows.append(.init(heading: heading, titles: fresh)) }
+      if rows.count == 10 { break }
+    }
+    return rows
+  }
+  var all: [Title] { (up + library + ready + discover).unique }
+  var featured: Title? { all.first(where: \.ready) ?? all.first }
+}
+
+struct ProgressMark: Codable {
+  let seconds: Double
+  let duration: Double
+  let date: Date
+  var fraction: Double { duration > 0 ? min(max(seconds / duration, 0), 1) : 0 }
+}
+
+struct Snapshot: Codable {
+  var shelves = Shelves()
+  var saved = [Title]()
+  var progress = [String: ProgressMark]()
+  var updated: Date?
+}
+
+@Model
+final class LocalLibrary {
+  var payload: Data
+  init(_ data: Data) { payload = data }
+}
+
+@MainActor @Observable
+final class Screening {
+  var tab = GlassDestination.home
+  var selection: [GlassDestination: Title] = [:]
+  var route = GlassConnectionButton.Status.disconnected
+  var showConnection = false
+  private var detailTab: GlassDestination?
+  var showDetail: Bool {
+    get { detailTab == tab }
+    set { detailTab = newValue ? tab : nil }
+  }
+  var playing: Title?
+  private(set) var playbackFile: URL?
+  let downloads: Downloads
+  var repairing = false
+  var connectionError: HubError?
+
+  init(downloads: Downloads = Downloads()) {
+    self.downloads = downloads
+  }
+  var query = ""
+  var filter: SearchKind = .all
+  var criteria: CatalogueQuery {
+    CatalogueQuery(term: query.trimmingCharacters(in: .whitespacesAndNewlines), kind: filter)
+  }
+  var hits = [Title]()
+  var results: [Title] {
+    let current = criteria
+    let matches = (downloads.available + shelves.all + saved).filter(current.matches)
+    let remote = current == activeQuery ? hits : []
+    return (matches.filter(\.ready) + remote + matches).catalogueTitles
+  }
+  var libraryTitles: [Title] { (saved + shelves.library).catalogueTitles }
+  private var activeQuery: CatalogueQuery?
+  private(set) var nextPage = 1
+  private var nextSource: String?
+  var hasMore: Bool { nextSource != nil && nextPage > 1 && searchError == nil }
+  private(set) var searchWarning: String?
+  private(set) var loadingRecommendations = false
+  private(set) var recommendationError: String?
+  private var lastRecommendations: Date?
+  var searching = false
+  var searchError: String?
+  var notice: String?
+  var busy = false
+  var loaded = false
+  var client: Companion? {
+    didSet { if let client { downloads.attach(client) } }
+  }
+  var snapshot = Snapshot()
+  private var context: ModelContext?
+  private var record: LocalLibrary?
+  private var requestID = UUID()
+
+  var saved: [Title] { snapshot.saved }
+  var shelves: Shelves { snapshot.shelves }
+  // Keep the side-by-side selection visible when the feature becomes a shelf header.
+  var homeFeature: Title? { selection[.home] ?? shelves.featured ?? downloads.titles.first }
+  var continuing: [Title] {
+    (downloads.available + shelves.all).unique.filter {
+      $0.ready && position($0) > 0 && position($0) < 1
+    }.sorted {
+      (snapshot.progress[$0.id]?.date ?? .distantPast)
+        > (snapshot.progress[$1.id]?.date ?? .distantPast)
+    }
+  }
+
+  func position(_ title: Title) -> Double { snapshot.progress[title.id]?.fraction ?? 0 }
+  func remaining(_ title: Title) -> Int {
+    guard let mark = snapshot.progress[title.id] else { return 0 }
+    return max(0, Int(ceil((mark.duration - mark.seconds) / 60)))
+  }
+
+  func persist() {
+    guard let context, client != nil else { return }
+    do {
+      let bytes = try JSONEncoder().encode(snapshot)
+      if let record {
+        record.payload = bytes
+      } else {
+        let row = LocalLibrary(bytes)
+        context.insert(row)
+        record = row
+      }
+      try context.save()
+    } catch { notice = HubError.library.localizedDescription }
+  }
+
+  func restore(using context: ModelContext) async {
+    guard !loaded else { return }
+    self.context = context
+    do {
+      if let pair = try Pairing.current() {
+        client = Companion(pairing: pair)
+        record = try context.fetch(FetchDescriptor<LocalLibrary>()).first
+        if let record {
+          snapshot = (try? JSONDecoder().decode(Snapshot.self, from: record.payload)) ?? Snapshot()
+        }
+      }
+    } catch { notice = error.localizedDescription }
+    loaded = true
+    await refresh()
+  }
+
+  func pair(_ invite: PairInvite) async -> HubError? {
+    guard !busy, client == nil || repairing else { return nil }
+    if let client, client.pairing.origin.host != invite.origin.host { return .address }
+    busy = true
+    notice = nil
+    do {
+      let pairing = try await Companion.pair(
+        address: invite.origin.absoluteString, code: invite.code)
+      let live = Companion(pairing: pairing)
+      do { try pairing.store(replacing: repairing) } catch {
+        try? await live.disconnect()
+        throw error
+      }
+      client = live
+      repairing = false
+    } catch {
+      busy = false
+      return HubError.connection(error)
+    }
+    busy = false
+    await refresh()
+    return nil
+  }
+
+  func refresh() async {
+    guard let client, !busy, !repairing else { return }
+    guard downloads.path != .offline else {
+      route = .disconnected
+      connectionError = .offline
+      notice = HubError.offline.localizedDescription
+      return
+    }
+    busy = true
+    defer { busy = false }
+    do {
+      var fresh = try await client.library()
+      guard client.pairing == self.client?.pairing else { return }
+      fresh.personalized = shelves.personalized
+      notice = nil
+      connectionError = nil
+      downloads.reconcile(fresh.all, previous: shelves.all)
+      snapshot.shelves = fresh
+      snapshot.updated = Date()
+      let cards = fresh.all
+      snapshot.saved = saved.map { old in
+        cards.first { $0.id == old.id } ?? cards.first {
+          $0.catalogueID == old.catalogueID && $0.ready
+        } ?? old
+      }
+      selection = selection.mapValues { old in cards.first { $0.id == old.id } ?? old }
+      route = .privateNetwork
+      persist()
+    } catch {
+      if !Task.isCancelled {
+        route = .disconnected
+        connectionError = HubError.connection(error)
+        notice = message(error)
+      }
+    }
+  }
+
+  func loadRecommendations(force: Bool = false) async {
+    guard let client, !loadingRecommendations, (shelves.recommendations?.count ?? 0) < 10,
+      force || (lastRecommendations?.timeIntervalSinceNow ?? -601) < -600
+    else { return }
+    loadingRecommendations = true
+    defer { loadingRecommendations = false }
+    recommendationError = nil
+    var rows = shelves.personalized ?? [:]
+    for kind in [SearchKind.movie, .show] {
+      do {
+        let titles = try await client.recommendations(kind)
+        guard !Task.isCancelled, self.client?.pairing == client.pairing else { return }
+        rows[kind.rawValue] = titles
+        snapshot.shelves.personalized = rows
+      } catch {
+        guard !Task.isCancelled, self.client?.pairing == client.pairing else { return }
+        recommendationError = "Some recommendations couldn’t be updated."
+      }
+    }
+    if recommendationError == nil { lastRecommendations = Date() }
+    persist()
+  }
+
+  func search(reuse: Bool = false) async {
+    if reuse, criteria == activeQuery, nextPage > 1 { return }
+    requestID = UUID()
+    activeQuery = criteria
+    selection[.search] = nil
+    if detailTab == .search { detailTab = nil }
+    hits = []
+    searchError = nil
+    searchWarning = nil
+    searching = false
+    nextPage = 1
+    nextSource = "all"
+    guard !criteria.term.isEmpty else { return }
+    await loadPage()
+  }
+
+  func loadPage() async {
+    guard !searching, let source = nextSource, let client, let current = activeQuery,
+      current == criteria, !current.term.isEmpty
+    else { return }
+    let id = requestID
+    let page = nextPage
+    searchError = nil
+    searching = true
+    defer { if id == requestID { searching = false } }
+    do {
+      if page == 1 { try await Task.sleep(for: .milliseconds(300)) }
+      let response = try await client.search(current, page: page, source: source)
+      guard !Task.isCancelled, id == requestID, criteria == current else { return }
+      hits =
+        (hits + response.titles.filter { current.kind == .all || $0.category == current.kind })
+        .catalogueTitles
+      nextPage += 1
+      nextSource = response.next
+      if let missing = response.missing {
+        if !missing.isEmpty {
+          searchWarning =
+            missing.contains("imdb") ? "IMDb is unavailable." : "Trakt is unavailable."
+        }
+      } else {
+        searchWarning = "Update the Mini companion to search the full index."
+      }
+    } catch {
+      if id == requestID && !Task.isCancelled { searchError = message(error) }
+    }
+  }
+
+  func isSaved(_ title: Title) -> Bool { saved.contains { $0.catalogueID == title.catalogueID } }
+
+  func toggle(_ title: Title) {
+    if isSaved(title) {
+      snapshot.saved.removeAll { $0.catalogueID == title.catalogueID }
+    } else {
+      snapshot.saved.insert(title, at: 0)
+    }
+    persist()
+  }
+
+  func start(_ title: Title, restart: Bool = false, streamOnly: Bool = false) {
+    guard client != nil else { return }
+    if !streamOnly && downloads.files[title.id] != nil {
+      guard let url = downloads.localURL(title) else {
+        downloads.panel = .manage(title)
+        return
+      }
+      playbackFile = url
+    } else {
+      guard title.ready, !downloads.missing.contains(title.id) else {
+        downloads.panel = .streamIssue(title, .unavailable)
+        return
+      }
+      if downloads.path == .offline {
+        downloads.panel = .streamIssue(title, .offline)
+        return
+      }
+      playbackFile = nil
+    }
+    downloads.panel = nil
+    if restart || position(title) >= 1 { snapshot.progress[title.id] = nil }
+    playing = title
+  }
+
+  func disconnect() async {
+    guard !busy, let client else { return }
+    busy = true
+    defer { busy = false }
+    requestID = UUID()
+    playing = nil
+    var localOnly = false
+    do { try await client.disconnect() } catch HubError.expired {} catch { localOnly = true }
+    do {
+      try downloads.erase()
+      try context?.delete(model: LocalLibrary.self)
+      try context?.save()
+      try Pairing.clear()
+    } catch {
+      notice = error.localizedDescription
+      return
+    }
+    record = nil
+    playbackFile = nil
+    connectionError = nil
+    snapshot = Snapshot()
+    selection = [:]
+    hits = []
+    query = ""
+    filter = .all
+    activeQuery = nil
+    searching = false
+    searchWarning = nil
+    nextSource = nil
+    recommendationError = nil
+    lastRecommendations = nil
+    tab = .home
+    showConnection = false
+    showDetail = false
+    searchError = nil
+    ImagePipeline.shared.cache.removeAll()
+    route = .disconnected
+    self.client = nil
+    notice =
+      localOnly
+      ? "Removed from this phone. The Mini couldn’t be reached. Revoke the old pairing on your Mac."
+      : nil
+  }
+
+  private func message(_ error: Error) -> String {
+    HubError.connection(error).localizedDescription
+  }
+}

@@ -1,0 +1,92 @@
+# TV Hub for iPhone Duo
+
+TV Hub browses the household TV feed. Build 0.1 (4) can stream compatible MP4 files from the Mini and download individual movies or episodes to iPhone. The phone retains existing saves, watch progress and the last catalog snapshot. Trakt and the TV watchlist remain read-only.
+
+## Watch on iPhone
+
+- Choose **Stream** to watch the copy on the Mini. Leave Tailscale connected. A title with no playable source shows its availability.
+- Choose **Download** to save this movie or episode. Keep the app open. On cellular or a restricted connection, check the size and wait for Wi-Fi or allow data for this transfer. That permission ends at cancellation, completion or a new app launch. Catalog requests, size checks and streaming can use mobile data separately.
+- Tap the percentage to pause or cancel. An unapproved move from Wi-Fi to cellular stops the transfer. With no connection, reconnect to restart. After relaunch, resume explicitly. The Mini does not provide a stable file validator, so interrupted transfers restart from the beginning. A partial file cannot play.
+- Once TV Hub has checked the size, video track and duration and saved a checksum, **Play** opens the iPhone copy even offline. **Library → Downloads** lists your copies. A missing Mini video leaves the phone copy playable. Without either copy, choose **View Downloads** to find something else.
+- Choose **Downloaded → Remove from iPhone** to free space. This keeps your Mini copy and watch position. After a failed integrity check, repair the copy or explicitly choose to stream when connected. TV Hub never silently switches local playback to the network.
+- If pairing expires, **Pair again** with the same Mini to keep your downloads. **Disconnect** removes the local library, downloads and pairing. Revoking a phone on the server prevents future server requests. It cannot remove videos that phone already holds offline.
+
+## Pair an iPhone
+
+1. If you belong to the internal TestFlight group, install **Couch Me If You Can** on iOS 26 or later. To build from source, see [Build and test](#build-and-test). On your Home Screen, look for the orange running sofa on purple labeled **TV Hub**. Duo posture support requires iOS 27.1 or later.
+2. Connect Tailscale on the phone as the same user as the Mini. Keep it connected at home and away. Cellular playback uses mobile data.
+3. On the Mac with the configured `mac-mini` SSH alias, open [pair.command](pair.command). In TV Hub, tap **Scan Mac QR**, allow the camera and point it at the Mac. Check the displayed Mini name and port against the Mac, then tap **Pair this device**. Nothing is sent to the Mini until you confirm.
+4. If the camera is unavailable, choose **Enter manually** and enter the private address and 12-character code from the same window. For a terminal-only display, run `./pair.command --text`. Issuing another code replaces the old one. Each code works once and expires in ten minutes.
+5. Choose a cached title and tap **Stream**. After downloading, tap **Play** to watch the iPhone copy. Tap the connection indicator to check the Mini or disconnect.
+
+If the Mini cannot be found, check the Tailscale connection and DNS on the phone. For a timeout, check that the Mini is awake. Tap **Try again** while the code is valid. For an invalid or expired code, reopen the command and scan the new QR.
+
+The credential stays in this device’s Keychain and expires after 180 days. The app uses a private HTTPS address ending in `.ts.net:10443` for shelves, search, leases and media. It can fetch artwork from MetaHub by IMDb ID and from Trakt’s media host. Artwork requests carry no pairing credentials.
+
+## Companion on the Mini
+
+The companion runs as a per-user LaunchAgent named `me.jaack.tvhub.mobile`. It reads the existing Letto configuration on the Mini and forwards selected operations to the local TV service. Tailscale Serve proxies just the mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding and use Serve only. No public Funnel or changes to the household listener are required.
+
+For a **new** installation only, place [mobile.py](Companion/mobile.py), [catalogue.py](Companion/catalogue.py) and [install.sh](Companion/install.sh) in the Mini owner’s private `~/Library/Application Support/TV Hub Mobile` directory. Run `./install.sh` there once after the TV service and Tailscale are running. The installer refuses an occupied port or a previous setup. Check `tailscale serve status` and `launchctl print "gui/$(id -u)/me.jaack.tvhub.mobile"` on the Mini.
+
+If a phone is lost or disconnected while offline, the operator can invalidate **all** mobile pairings and any outstanding code by running `/opt/homebrew/bin/python3 mobile.py revoke-all` in the companion directory. All phones must pair again. To retire mobile access, remove only the mobile listener with `tailscale serve --https=10443 off`, unload the mobile agent with `launchctl bootout "gui/$(id -u)/me.jaack.tvhub.mobile"`, and move its plist out of LaunchAgents. Verify the other listeners remain active. Preserve the shared TV configuration and cache.
+
+The included companion adds optional byte counts for ready videos and distinguishes missing files from busy playback sessions. Downloads also work with the previous media contract. TV Hub acquires a separate lease, checks the size with HEAD, performs a single authenticated GET and renews the lease during longer downloads. iPhone copies live in Application Support, excluded from backup. The app verifies the checksum before local playback.
+
+## Search and Discover
+
+Search matches your on-device shelves and saved titles. The updated companion adds paged Trakt results and an optional personal IMDb index. Use a title, an alternate title, a year, a title with a year, or an IMDb title ID. The All, Movies and Series filters apply to both local and remote results. Search loads each active source in pages of 25. When one source is unavailable the other stays usable. The previous iPhone build can still request the original unpaged search.
+
+The companion reads Trakt through Letto’s installed `trakt_api.py` and `local_settings.py` under the same lock used by the TV service for session renewal. It sends search terms to Trakt. IMDb lookups run locally. Discover shows at most ten personal rows from related titles in the viewing queue and Trakt’s movie and series recommendations. The release calendar and general charts are excluded. Existing saves remain readable. Stream and Download require the exact cached movie or episode. Play requires a completed local copy. The app checks visible poster lettering with on-device Vision and uses a logo or readable title over unlettered artwork.
+
+### Build or refresh a personal index
+
+Use the [IMDb non-commercial datasets](https://developer.imdb.com/non-commercial-datasets/) only for personal use under [IMDb’s terms](https://help.imdb.com/article/imdb/general-information/can-i-use-imdb-data-in-my-software/G5JTRESSHJBBHTGX). The files contain a subset of IMDb. The index includes non-adult films, shorts, TV movies, specials, videos, series and miniseries with available translated names. Individual episodes, games and people are outside this search. Keep both source files and the database private and out of the app, repository and distribution packages.
+
+On the authorized host, run the following in the private companion directory with Python 3 and SQLite FTS5. Allow several GB of temporary space for the downloads, import and any previous index.
+
+```sh
+(
+  set -eu
+  umask 077
+  input="$(mktemp -d)"
+  trap 'rm -f "$input/title.basics.tsv.gz" "$input/title.akas.tsv.gz" && rmdir "$input"' EXIT
+  for dataset in title.basics title.akas; do
+    curl -q --fail --location --retry 2 --output "$input/$dataset.tsv.gz" \
+      "https://datasets.imdbws.com/$dataset.tsv.gz"
+  done
+  /opt/homebrew/bin/python3 -B catalogue.py "$input" --target "$PWD/catalogue.db"
+)
+```
+
+The importer replaces the previous database atomically after reading both gzip streams and checking the text index. Repeat to refresh. Information courtesy of IMDb (https://www.imdb.com). Used with permission.
+
+For an authorized upgrade of an existing installation, retain the previous companion source, replace the two Python files together and restart only the mobile agent. Keep the existing pairing state, owner, listener and TV service. Check the original library and search, then a paged search with a known ID. To roll back, restore the previous companion source and app build and restart the mobile agent. The database is independent of pairing and playback state. No installer rerun or TV changes are needed.
+
+## Build and test
+
+Use Xcode 27.3 with the iOS 27 SDK, XcodeGen, Python 3 and FFmpeg. Run from this directory. XcodeGen uses [project.yml](project.yml), the local [TVHubGlass](Packages/TVHubGlass/Package.swift) package and Nuke 13.0.0.
+
+```sh
+xcodegen generate
+python3 -m unittest discover -s Companion
+work="$(mktemp -d)"
+ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=24 -t 42 -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$work/test.mp4"
+python3 Fixtures/fixture.py "$work/test.mp4" --downloads
+```
+
+Leave the fixture running in that terminal while testing. Only a simulator Debug build accepts `http://127.0.0.1:19190` with the fixture code `012345ABCDEF`. Use a fresh, isolated Duo simulator. Never pair a UI test with a household library.
+
+- Run `./pair.command --check` on the Mac to generate and decode a synthetic QR locally without issuing a real code. The normal window reads the address and code through a pipe and closes after ten minutes.
+- Run the TVHub test scheme for URL checks, shelf ordering, persistence, search cancellation, media playback, seeking, resume and revocation.
+- Use the fixture’s `--downloads` mode for the DownloadTests in both schemes. It paces full transfers and simulates missing media for Klaus, a denied request for Silo and an expired session for Blade Runner 2049. Range requests to the ordinary sample stay fast. Follow each `DOWNLOAD_POSE` line within five seconds on the isolated Duo. At `DOWNLOAD_FRAME` capture the indicated display at native resolution. Simulator Debug builds accept `TVHUB_TEST_PATH` values `wifi`, `cellular`, `both` and `off`. These simulate route decisions. They cannot verify carrier behavior.
+- Run TVHubDuo’s PairFlowTests on an isolated simulator to cover mock scanner input, approval, manual pairing and recovery with the loopback fixture. Run testConfirmationLayout again on the open display and in both half-open orientations. On a real phone also check the camera permission prompt, QR focus, cancellation and successful scan.
+- Run `DuoTests/testCatalogue` in the TVHubDuo scheme on the open portrait display to check the status row, search, typed filters, paging, source actions, availability and recovery. The synthetic Dune search uses small pages so the test exercises continuation. The fixture accepts `--catalogue /path/to/catalogue.db` for additional local queries.
+- Run `DuoTests/testDuo` in the TVHubDuo scheme with the simulator initially closed in portrait. Follow the `DUO_POSE` lines in the test log, moving the hinge within six seconds. Apply the requested orientation within five seconds at each `DUO_ORIENTATION` line. At `DUO_FRAME`, capture the active display at native resolution. The cover and inner screens have different display IDs. Use the book frame for half-open landscape and the laptop frame for half-open portrait in Frames CLI.
+- Stop the fixture with Control-C and remove its temporary video after testing. Test data and the loopback address are excluded from the Release app.
+
+## Internal beta
+
+Archive the TVHub Release scheme for iOS. Use a matching App Store distribution profile for `me.jaack.tvhub` and export with `testFlightInternalTestingOnly=true`. Verify the signature, version, build, distribution entitlements and exported internal-only flag. Use the authorized asc profile to confirm the exact App Store Connect record and upload. Verify processing and internal group membership before calling the build available.
+
+On a physical Duo, test Wi-Fi only, cellular only, both enabled and both disabled. With both enabled start a Wi-Fi download and turn Wi-Fi off. Verify no video bytes on cellular until permission is granted. Recheck the size, pause, wait, cancel, and try a fresh transfer. With both off, relaunch, play and seek a completed copy, remove it and verify recovery. Then turn on cellular alone and use Tailscale. Check search, cached playback, seeking, an interruption and retry, and resume after relaunch. Check both panels, rotation, Split View, VoiceOver and larger text. Simulator captures and Mac access to the private endpoint cover separate parts of this path.

@@ -4,6 +4,10 @@ Couch Me If You Can is an independent home screen project for LG webOS. It bring
 
 Start with the [first public preview](https://github.com/iJaack/couch-me-if-you-can/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
+## Watch on iPhone
+
+The [iPhone app and Mac mini companion](ios/README.md) support private streaming over Tailscale and offline downloads. **Stream** reads the Mini copy. **Play** opens a verified iPhone download. See the [build instructions](ios/README.md#build-and-test) to run the SwiftUI app from source. TestFlight access is limited to internal testers.
+
 ## Build and install on LG webOS
 
 Install Python 3 and the LG webOS TV CLI, then run this from the checkout. The builder uses the bundled starter catalogue, app shortcuts, and artwork. It works before you configure a companion server. [LG webOS TV CLI installation](https://webostv.developer.lge.com/develop/tools/webos-tv-cli-installation)
