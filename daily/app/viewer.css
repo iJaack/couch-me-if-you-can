@@ -167,7 +167,6 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .hero .resumeAction:hover .resumePlay{background-color:#22483f}
 /* A single composited outline can move without repainting two card images. */
 #viewer .rail .showCard.active{box-shadow:none}
-#viewer .focusRing{position:absolute;top:78px;left:19px;width:324px;height:190px;pointer-events:none;border-radius:16px;box-shadow:0 0 0 5px #080e13,0 0 0 10px #9af4d6;will-change:transform}
 #viewer .hero{contain:layout style}
 #viewer .wall{-webkit-mask-image:none}
 #viewer .pager{font-size:25px}
@@ -196,7 +195,10 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   font-size: 30px;
   letter-spacing: -.5px;
 }
-#viewer .wordmark::before { width: 52px; height: 52px; flex-basis: 52px; margin-right: 13px; border-radius: 12px; }
+/* webOS Chromium 68 paints the image reliably as a flex child. */
+#viewer .wordmark::before { content: none; }
+#viewer .wordmark img { width: 49px; height: 49px; flex: 0 0 49px; margin-right: 14px; border-radius: 12px; }
+#viewer[data-mode="search"], #viewer[data-mode="apps"] { padding-top: 35px; }
 #viewer .vtop time { margin-left: 24px; color: #eedfd4; font-size: 25px; }
 #viewer .dock {
   position: absolute;
@@ -210,7 +212,10 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   box-shadow: inset 0 1px 0 #ffffff35, 0 12px 26px #0005;
 }
 #viewer .dock button {
-  min-width: 133px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 145px;
   height: 56px;
   padding: 0 21px;
   margin: 0;
@@ -219,14 +224,8 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   font-weight: 600;
   color: #eee2d8;
 }
+#viewer .dock .controlIcon { width: 27px; height: 27px; margin-right: 10px; }
 #viewer .dock [aria-current="page"] { color: #fff; background: #ffffff28; }
-#viewer button.active,
-#viewer[data-mode="search"] button:focus,
-#viewer .searchField:focus {
-  outline: 4px solid #fff4e8;
-  outline-offset: 3px;
-  box-shadow: none;
-}
 #viewer .connection {
   padding: 12px 20px;
   border: 1px solid #ffffff35;
@@ -242,6 +241,10 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .utility button,
 #viewer .hero .detailsAction {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
   width: 65px;
   height: 65px;
   margin-left: 14px;
@@ -249,7 +252,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   border-radius: 50%;
   background: #312925;
 }
-#viewer .utility .controlIcon { width: 33px; height: 33px; vertical-align: middle; }
+#viewer .utility .controlIcon { display: block; width: 33px; height: 33px; }
 #viewer .utility [aria-disabled="true"] { opacity: .54; }
 #viewer .utility [aria-pressed="true"] { color: #e8c098; }
 #viewer .utility .active::after {
@@ -285,34 +288,65 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   min-height: 65px;
   padding: 0 25px;
   border-radius: 37px;
-  background: #fff5eb;
-  color: #231b16;
+  background: #cbb19d;
+  color: #251b15;
   font-size: 27px;
   font-weight: 650;
 }
 #viewer .hero .resumePlay { width: 25px; height: 25px; margin-right: 12px; border: 0; }
 #viewer .hero .resumePlay::before { border-left-color: #231b16; }
 #viewer .hero .resumeAction:hover .resumePlay { background: transparent; }
-#viewer .hero .detailsAction { font-size: 38px; }
+#viewer .hero .detailsAction .controlIcon { display: block; width: 34px; height: 34px; }
+#viewer .hero .blurb:empty { display: none; }
 #viewer .libraryTitle { display: none; }
-#viewer .shelf { top: 651px; bottom: 42px; }
-#viewer .rail { height: 384px; }
+#viewer .shelf { top: 628px; height: 420px; bottom: auto; }
+#viewer .rail { height: 420px; }
+#viewer .clip { padding-top: 4px; padding-bottom: 4px; }
 #viewer .rail h3 { font-weight: 650; }
 #viewer .heading.current, #viewer .heading:hover, #viewer .pager button { color: #f3dbc7; }
-#viewer .rail .showCard, #viewer .focusRing { height: 303px; border-radius: 21px; }
-#viewer .rail .showCard { background-color: #392e28; }
-#viewer .rail .showCard.active { outline: none; }
-#viewer .rail .showCard small { color: #f1dfd0; }
-#viewer .focusRing { box-shadow: 0 0 0 4px #171311, 0 0 0 8px #fff4e8; }
+#viewer .rail .showCard { height: 330px; border-radius: 18px; }
+#viewer .rail .showCard {
+  flex: 0 0 222px;
+  justify-content: flex-start;
+  align-items: stretch;
+  padding: 0;
+  background: #201a17;
+  text-shadow: none;
+}
+#viewer .showCard .cardArtwork {
+  position: relative;
+  flex: 1;
+  background: #392e28 center / cover no-repeat;
+  border-radius: 18px;
+}
+#viewer .showCard .cardText {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 82px;
+  padding: 9px 10px 11px;
+}
+#viewer .showCard .label { font-size: 24px; font-weight: 650; }
+#viewer .rail .showCard small { color: #ded0c4; font-size: 21px; }
+#viewer .rail .showCard.inProgress { padding-bottom: 0; }
+#viewer .showCard.inProgress .cardText { padding-bottom: 18px; }
+#viewer .showCard .resumeTrack { left: 10px; right: 10px; bottom: 6px; height: 4px; }
+#viewer .showCard .cacheFlag {
+  max-width: calc(100% - 24px);
+  left: 12px;
+  top: 12px;
+  font-family: inherit;
+  font-size: 17px;
+}
 #viewer .resumeTrack b { background: #fff4e8; }
 #viewer .live, #viewer .releaseTag { background: #f0d1b4; color: #39251b; }
 #viewer[data-mode="cinema"][data-section="library"] .hero,
 #viewer[data-mode="cinema"][data-section="library"] .wall { display: none; }
 #viewer[data-mode="cinema"][data-section="library"] .libraryTitle { display: block; margin: 45px 0 0; font-size: 74px; }
-#viewer[data-section="library"] .shelf { top: 260px; bottom: 195px; }
+#viewer[data-section="library"] .shelf { top: 260px; height: 610px; }
 #viewer[data-section="library"] .rail { height: 614px; }
-#viewer[data-section="library"] .rail .showCard,
-#viewer[data-section="library"] .focusRing { height: 520px; }
+#viewer[data-section="library"] .rail .showCard { flex-basis: 324px; height: 520px; }
 #viewer[data-mode="apps"], #viewer[data-mode="search"] { background: radial-gradient(ellipse at 68% 0%, #382a25, #171311 64%); }
 #viewer .pageTitle { margin: 42px 0 20px; font-size: 66px; letter-spacing: -.048em; }
 #viewer .appsTitle { display: flex; align-items: baseline; justify-content: space-between; }
@@ -381,4 +415,39 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
     -webkit-backdrop-filter: blur(14px);
     backdrop-filter: blur(14px);
   }
+}
+
+/* Keep remote focus distinct from the current page with a filled control. */
+#viewer button.active,
+#viewer .dock button.active,
+#viewer .utility button.active,
+#viewer .hero .resumeAction.active,
+#viewer .hero .detailsAction.active,
+#viewer .pair button.active,
+#viewer .rail .showCard.active,
+
+#viewer[data-mode="search"] button:focus {
+  outline: none;
+  box-shadow: none;
+  border-color: #fff5eb;
+  background: #fff5eb;
+  color: #251b15;
+}
+#viewer .rail .showCard.active .cardArtwork { filter: brightness(1.13); }
+#viewer .rail .showCard.active small { color: inherit; }
+#viewer .rail .showCard.active .resumeTrack { background: #a58e7d; }
+#viewer .rail .showCard.active .resumeTrack b { background: #53372a; }
+#viewer .searchPosters button:focus span { color: inherit; }
+#viewer .searchField:focus {
+  outline: none;
+  border-color: #d3b39a;
+  background: #5c483b;
+}
+#viewer .searchField::placeholder { color: #e6d6c9; }
+#viewer .utility .active[aria-disabled="true"] { opacity: .8; }
+#viewer .viewerDialog .active { background: #fff5eb; color: #251b15; }
+#viewer .appRow button.active img {
+  background: #4c3830;
+  border-radius: 6px;
+  box-shadow: 0 0 0 5px #4c3830;
 }

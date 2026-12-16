@@ -16,7 +16,7 @@ window.createViewer = function (api) {
       else localStorage.removeItem(storageKey);
     } catch (ignore) {}
   }
-  var page=0, size=5, cardPitch=354, selected=0, library=[], shelves=[], first=0;
+  var page=0, size=5, selected=0, library=[], shelves=[], first=0;
   var ranked=window.lettoCatalog.ranked.slice(), live=window.lettoCatalog.live.slice();
   var films=window.lettoCatalog.films||[
     {name:'Klaus', source:'Netflix', app:'netflix', art:'k.jpg', meta:'2019  ·  1h 36m  ·  Animation',
@@ -39,13 +39,13 @@ window.createViewer = function (api) {
   function time(d) { return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2); }
   function clock() { var t=host.querySelector('time'); if(t)t.textContent=time(new Date()); }
   setInterval(clock,10000);
-  var artTimer,wallItem,stack,stackIndex=-1,ring,active,hero,wall;
+  var artTimer,wallItem,stack,stackIndex=-1,active,hero,wall;
   function setText(el,text){
     if(el.textContent!==text)el.textContent=text;
   }
   function screen(next, content) {
     dialog=null;heroRow=-1;
-    clearTimeout(artTimer);wallItem=null;stackIndex=-1;active=ring=hero=wall=stack=null;
+    clearTimeout(artTimer);wallItem=null;stackIndex=-1;active=hero=wall=stack=null;
     clearInterval(guideTimer);
     request++;
     mode=next;
@@ -74,7 +74,6 @@ window.createViewer = function (api) {
     active.classList.add('active');
     if(mode==='apps'&&y>0)active.scrollIntoView({block:'nearest'});
     active.focus({preventScroll:true});
-    if(ring)ring.hidden=!onShelf;
     if(onShelf){
       page=y-1;selected=x;
       var shelf=shelves[page];
@@ -83,20 +82,20 @@ window.createViewer = function (api) {
       if(x>=shelf.left+size)shelf.left=x-size+1;
       if(page<first)first=page;
       if(section==='library'||page>first)first=page;
-      ring.style.transform='translate3d('+((x-shelf.left)*cardPitch)+'px,'+((page-first)*railHeight())+'px,0)';
       paint();feature();
     }
   }
-  function railHeight(){return section==='library'?614:384;}
+  function railHeight(){return section==='library'?614:420;}
+  function cardPitch(){return section==='library'?354:252;}
   function brand(){
-    return '<strong class="wordmark">'+safeText(document.title)+'</strong>';
+    return '<strong class="wordmark"><img src="couch-large-icon.png" alt="">'+safeText(document.title)+'</strong>';
   }
   function top(extra) {
     return '<div class="vtop">'+brand()+extra+'<time></time></div>';
   }
   function dock(selected) {
-    return '<nav class="dock" aria-label="Main navigation">'+['Home','Library','Search','Apps'].map(function(label){
-      return '<button type="button"'+(label===selected?' aria-current="page"':'')+'>'+label+'</button>';
+    return '<nav class="dock" aria-label="Main navigation">'+['Home','Library','Search','Apps'].map(function(label,i){
+      return '<button type="button"'+(label===selected?' aria-current="page"':'')+'>'+window.lettoIcon(['home','library','search','apps'][i])+label+'</button>';
     }).join('')+'</nav>';
   }
   function dockActions(){return [home,openLibrary,search,apps];}
@@ -151,7 +150,7 @@ window.createViewer = function (api) {
     var name=hero.title;
     var heading=event?event.name:item.name;
     setText(name,heading);
-    name.style.fontSize=(heading.length>35?47:heading.length>25?58:heading.length>18?71:88)+'px';
+    name.style.fontSize=(heading.length>35?52:heading.length>25?64:76)+'px';
     var cached=window.lettoCache.info(item);
     hero.resume.setAttribute('aria-label',(item.progress?'Resume ':'Play ')+item.name);
     hero.action.hidden=!!item.progress;
@@ -163,7 +162,7 @@ window.createViewer = function (api) {
     }
     setText(hero.action,event?item.name+'  ·  '+time(event.start)+' – '+time(event.end):item.meta||'');
     hero.action.hidden=!hero.action.textContent||!!item.progress;
-    setText(hero.summary,item.progress?'':item.next?'Next · '+time(item.next.start)+'  '+item.next.name:event?'Press OK to tune in.':item.description||'Press OK to tune in.');
+    setText(hero.summary,item.next?'Next · '+time(item.next.start)+'  '+item.next.name:event?'Press OK to tune in.':item.description||'');
     var pin=host.querySelector('.cachePin');
     if(pin){
       pin.setAttribute('aria-disabled',String(!cached||cached.status==='Mini offline'));
@@ -226,9 +225,10 @@ window.createViewer = function (api) {
     var percent=t.progress?100*t.progress.position/t.progress.duration:0;
     var progress=t.progress?'<span class="resumeTrack" aria-hidden="true"><b style="width:'+percent.toFixed(2)+'%"></b></span>':'';
     return '<button class="showCard'+(progress?' inProgress':'')+'">'+
-      '<span class="releaseTag cacheFlag"'+(badge?'':' hidden')+'>'+safeText(badge||'')+'</span>'+
+      '<span class="cardArtwork"><span class="releaseTag cacheFlag"'+(badge?'':' hidden')+'>'+safeText(badge||'')+'</span>'+
       (t.number?'<span class="live">● Live</span><span class="station">'+safeText(t.name)+'</span>':'')+
-      '<small>'+safeText(t.episode||t.source)+'</small><span class="label">'+safeText(t.name)+'</span>'+progress+'</button>';
+      '</span><span class="cardText"><span class="label">'+safeText(t.name)+'</span>'+
+      '<small>'+safeText(t.episode||t.source)+'</small>'+progress+'</span></button>';
   }
   function paint(){
     if(stackIndex!==first){
@@ -247,13 +247,16 @@ window.createViewer = function (api) {
       }
       if(s.offset===s.left)continue;
       s.offset=s.left;
-      if(s.items.length>size)s.track.style.transform='translate3d('+(-s.left*cardPitch)+'px,0,0)';
+      if(s.items.length>size)s.track.style.transform='translate3d('+(-s.left*cardPitch())+'px,0,0)';
       s.prev.disabled=s.left===0;
       s.next.disabled=s.left+size>=s.items.length;
       for(var j=Math.max(0,s.left-2);j<Math.min(s.items.length,s.left+size+2);j++){
         var button=rows[i+1][j];
         if(!button.painted){
-          button.style.backgroundImage='linear-gradient(0deg,#030710,rgba(3,7,16,.55) 35%,transparent 85%),'+background(s.items[j]);
+          var item=s.items[j];
+          var art=button.querySelector('.cardArtwork');
+          if(item.number)art.style.backgroundImage='linear-gradient(0deg,#171311,transparent),'+background(item);
+          else art.style.backgroundImage=item.poster?'url('+item.poster+')':background(item);
           button.painted=true;
         }
       }
@@ -277,6 +280,7 @@ window.createViewer = function (api) {
     if(!dialog)return;
     host.removeChild(dialog);
     dialog=null;
+    if(active)active.focus();
   }
   function showDialog(title, message, actions){
     closeDialog();
@@ -301,6 +305,7 @@ window.createViewer = function (api) {
     });
     dialog.appendChild(body);
     host.appendChild(dialog);
+    dialog.querySelector('button').focus();
   }
   function provider(item){
     if(item.app)api.launch(item.app,item.name,item.params,item.series,item.up);
@@ -336,7 +341,7 @@ window.createViewer = function (api) {
   function details(){
     var item=currentItem();
     if(item)showDialog(item.name,item.description||[item.source,item.episode,item.meta].filter(Boolean).join(' · '),
-      [[item.progress?'Resume':'Play',function(){closeDialog();play(item);}]]);
+      [[item.progress?'Resume':hero.remaining.textContent,function(){closeDialog();play(item);}]]);
   }
   function cinema(){
     function action(icon,label,kind){
@@ -354,14 +359,11 @@ window.createViewer = function (api) {
       '<div class="utility">'+utility+'</div><h1 class="libraryTitle">Library</h1>'+
       '<div class="hero"><small></small><h1></h1><p class="heroAction"></p><p class="blurb"></p><div class="heroButtons">'+
       '<button class="resumeAction" type="button"><span class="resumePlay" aria-hidden="true"></span>'+
-      '<span class="resumeRemaining"></span></button><button type="button" class="detailsAction" aria-label="Details">ⓘ</button></div></div>'+
+      '<span class="resumeRemaining"></span></button><button type="button" class="detailsAction" aria-label="Details">'+window.lettoIcon('info')+'</button></div></div>'+
       '<div class="shelf"><div class="stack">'+html+'</div></div>');
     host.dataset.section=section;
     updateConnection();
     stack=host.querySelector('.stack');
-    ring=document.createElement('div');
-    ring.className='focusRing';
-    stack.parentNode.appendChild(ring);
     wall=host.querySelector('.wall');
     var h=host.querySelector('.hero');
     hero={source:h.querySelector('small'),title:h.querySelector('h1'),action:h.querySelector('.heroAction'),
@@ -500,7 +502,9 @@ window.createViewer = function (api) {
       else if(k===13&&!e.repeat)current.click();
       else if(k!==13){
         current.classList.remove('active');
-        buttons[Math.max(0,Math.min(buttons.length-1,index+(k===37||k===38?-1:1)))].classList.add('active');
+        var next=buttons[Math.max(0,Math.min(buttons.length-1,index+(k===37||k===38?-1:1)))];
+        next.classList.add('active');
+        next.focus();
       }
       return;
     }

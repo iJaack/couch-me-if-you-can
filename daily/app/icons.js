@@ -2,6 +2,9 @@
 
 window.lettoIcon = (function () {
   var icons = {
+    home: '<path d="m3 10 9-7 9 7v11h-7v-7h-4v7H3z"/>',
+    library: '<path d="M5 4h14v17l-7-5-7 5z"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.1"/>',
     apps: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
     airplay: '<path d="M7 17H4V4h16v13h-3M12 14l5 7H7z"/>',
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',

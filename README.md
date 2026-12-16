@@ -2,7 +2,7 @@
 
 Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
 
-Start with the [first public preview](https://github.com/iJaack/tv-hub/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
+Start with the [first public preview](https://github.com/iJaack/couch-me-if-you-can/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
 ## Build and install on LG webOS
 
