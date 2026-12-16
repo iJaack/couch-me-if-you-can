@@ -194,7 +194,16 @@ def mux_audio(tracks):
         args+=['-map',f"0:{track['index']}",f'-c:{cod}','copy' if copy else 'aac',
                f'-metadata:s:{cod}',f'language={language}',f'-disposition:{cod}','default' if i==0 else '0']
         if not copy:
-            args += [f'-b:{cod}','144k']
+            channels = track.get('channels') or 2
+            if channels == 1:
+                bitrate = '144k'
+            elif channels == 2:
+                bitrate = '256k'
+            elif channels <= 6:
+                bitrate = '384k'
+            else:
+                bitrate = '512k'
+            args += [f'-b:{cod}', bitrate]
     return args
 
 
@@ -270,7 +279,7 @@ def run(args, interrupted, timeout):
 def probe(path):
     raw = subprocess.check_output(
         [FFPROBE, '-v', 'error', '-show_entries',
-         'stream=index,codec_name,codec_type,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
+         'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
          '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
