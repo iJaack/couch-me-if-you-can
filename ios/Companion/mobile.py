@@ -239,6 +239,7 @@ class Companion:
         return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
                     capabilities=["guide","providers","retention","captions"],
+                    futureLanguageAfter=public.get("futureLanguageAfter"),
                     futureLanguages=public.get("futureLanguages"))
 
     def catalogue_cards(self,results):

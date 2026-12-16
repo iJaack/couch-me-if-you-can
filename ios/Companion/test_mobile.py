@@ -205,10 +205,11 @@ class TestMobile(unittest.TestCase):
         b=Companion(f)
         b.call=lambda x: dict(up={"two|2|3|Two":"e-2-2-3"},films=[dict(id="m-1",name="Film")],
                               items={"e-2-2-3":dict(status="Ready"),"m-1":dict(status="Queued")},
-                              futureLanguages={"2":"eng"})
+                              futureLanguages={"2":"eng"},futureLanguageAfter={"2":[2,2]})
         data=b.library()
         self.assertEqual([x["name"] for x in data["up"]],["Two","First"])
         self.assertEqual(data["up"][0]["status"],"Ready")
+        self.assertEqual(data["futureLanguageAfter"],{"2":[2,2]})
         self.assertEqual(data["futureLanguages"],{"2":"eng"})
         self.assertEqual(data["library"][0]["status"],"Queued")
         self.assertEqual(data["discover"][0]["synopsis"],"hi")

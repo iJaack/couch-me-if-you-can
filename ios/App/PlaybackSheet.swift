@@ -204,6 +204,12 @@ struct PlaybackSheet: View {
         do {
           try await client.setFutureLanguage(code, for: title)
           guard client.pairing == model.client?.pairing else { return }
+          if model.shelves.futureLanguages?[showID] != code,
+            let season = title.season, let episode = title.episodeNumber
+          {
+            if model.shelves.futureLanguageAfter == nil { model.snapshot.shelves.futureLanguageAfter = [:] }
+            model.snapshot.shelves.futureLanguageAfter?[showID] = [season, episode]
+          }
           model.snapshot.shelves.futureLanguages?[showID] = code
           model.persist()
         } catch {

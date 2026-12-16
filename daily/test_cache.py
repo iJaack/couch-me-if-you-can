@@ -182,18 +182,19 @@ class MediaCache(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(media,'fetch',return_value=[]))
             stack.enter_context(patch.object(media,'select',return_value=[
-                ((4,),'a'*40,0,50_000_000),((3,),'b'*40,0,50_000_000)]))
+                ((4,),letter*40,0,50_000_000) for letter in 'abcd']))
             stack.enter_context(patch.object(media.socket,'socket'))
             stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
             stack.enter_context(patch.object(media,'engine_ready'))
             stack.enter_context(patch.object(media,'run',side_effect=run))
             stack.enter_context(patch.object(media,'probe',side_effect=[
-                (video,[english],[],1200),(video,[english,italian],[track],1200),(video,[italian],[],1200)]))
+                (video,[english],[],1200)] + [(video,[english,italian],[track],1200),(video,[italian],[],1200)]*3))
             stack.enter_context(patch.object(media,'decode_sample',return_value=True))
-            extract = stack.enter_context(patch.object(subtitles,'extract',return_value={'ita':self.root/'ita.vtt'}))
+            extract = stack.enter_context(patch.object(subtitles,'extract',side_effect=[{},{},{'ita':self.root/'ita.vtt'}]))
+            stack.enter_context(patch.object(subtitles,'find_missing',return_value={}))
             media.acquire(item,'fixture',self.root,commit,lambda:False,
                           lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
-        self.assertEqual(len(ffmpeg),1)
+        self.assertEqual(len(ffmpeg),3)
         self.assertIn('0:2',ffmpeg[0])
         self.assertNotIn('0:1',ffmpeg[0])
         self.assertEqual(extract.call_args.kwargs['codes'],('ita',))
@@ -259,6 +260,7 @@ class MediaCache(unittest.TestCase):
 
         self.cache = policy.State(self.cache.path,self.cache.media,lambda:self.now)
         self.assertEqual(self.cache.public()['futureLanguages'],{'12':'ita'})
+        self.assertEqual(self.cache.public()['futureLanguageAfter'],{'12':[2,11]})
         self.assertIsNone(self.cache.future_language(CURRENT['id']))
         self.assertTrue(self.cache.claim(identity,session,'start'))
         self.assertEqual(self.cache.task()['id'],second['id'])
@@ -280,8 +282,17 @@ class MediaCache(unittest.TestCase):
         self.assertFalse(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
         self.assertTrue(old.exists())
         self.assertTrue(self.cache.claim(identity,session,'stop'))
-        self.assertTrue(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
-        self.assertFalse(old.exists())
+        self.assertFalse(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
+        self.assertTrue(old.exists())
+        caption = self.root/'eng.vtt'
+        with self.assertRaises(OSError):
+            self.cache.commit(identity,staged,captions={'eng':caption},
+                              language='eng',signature=task['cache_signature'])
+        self.assertEqual(old.read_text(),'old cut')
+        caption.write_text('matching captions')
+        self.assertTrue(self.cache.commit(identity,staged,captions={'eng':caption},
+                                          language='eng',signature=task['cache_signature']))
+        self.assertEqual(old.read_text(),'matching captions')
         self.assertEqual(self.cache.file(identity).read_bytes(),b'validated preferred file')
         self.cache.finish(identity,language='eng')
         self.assertEqual(self.cache.task()['id'],second['id'])

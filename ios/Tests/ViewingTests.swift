@@ -76,6 +76,34 @@ final class ViewingTests: XCTestCase {
   }
 
   #if DEBUG && targetEnvironment(simulator)
+    func testFutureLanguageSelectsBothTracks() async throws {
+      let model = Screening(downloads: Downloads(watch: false))
+      model.downloads.update(.wifi)
+      model.client = Companion(
+        pairing: try await Companion.pair(address: "http://127.0.0.1:19190", code: "012345ABCDEF"))
+      await model.refresh()
+      guard model.shelves.capabilities != nil else { return }
+      let first = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
+      let next = try XCTUnwrap(model.nextEpisode(after: first))
+      model.snapshot.shelves.futureLanguages = ["2": "ita"]
+      model.snapshot.shelves.futureLanguageAfter = ["2": [2, 1]]
+      model.snapshot.tracks = [next.trackKey: TrackPreferences(subtitles: "off")]
+      XCTAssertNil(model.shelves.playbackLanguage(for: first))
+      XCTAssertEqual(model.shelves.playbackLanguage(for: next), "ita")
+      let playback = Playback()
+      let runner = Task { await playback.run(next, model: model) }
+      defer { runner.cancel() }
+      for _ in 0..<90 {
+        if playback.tracks.current[.subtitles] == "vtt-ita" { break }
+        try await Task.sleep(for: .milliseconds(120))
+      }
+      XCTAssertTrue(playback.tracks.current[.audio]?.hasPrefix("it") == true)
+      XCTAssertEqual(playback.tracks.caption(at: 20), "Il viaggio continua")
+      XCTAssertEqual(model.snapshot.tracks?[next.trackKey]?.subtitles, "off")
+      runner.cancel()
+      await runner.value
+    }
+
     func testFixtureControlsAndTracks() async throws {
       let model = Screening(downloads: Downloads(watch: false))
       model.downloads.update(.wifi)

@@ -91,6 +91,12 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(typeof preferences!=='object'||Array.isArray(preferences))preferences={};
   }
 
+  var future=episodeActions&&episodeActions.future;
+  var after=future&&future.after;
+  var preferred=episodeIdentity&&after&&
+    (Number(episodeIdentity[2])>after[0]||
+     (Number(episodeIdentity[2])===after[0]&&Number(episodeIdentity[3])>after[1]))&&future.current();
+
   function remember(key,value) {
     preferences[key]=value;
     if(tracksKey){try {localStorage.setItem(tracksKey,JSON.stringify(preferences));} catch(ignore){}}
@@ -191,7 +197,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function restoreAudio() {
-    var audio=video.audioTracks, saved=preferences.audio;
+    var audio=video.audioTracks, saved=preferred?{code:preferred}:preferences.audio;
     if(closed||restoredAudio||!saved||!audio||!audio.length)return;
     var best=-1;
     for(var i=0;i<audio.length;i++){
@@ -243,7 +249,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if (choice===entry) setSubtitle(null);
     });
   });
-  var savedSubtitle=tracks.filter(function(entry){return entry.code===preferences.subtitle;})[0];
+  var savedSubtitle=tracks.filter(function(entry){return entry.code===(preferred||preferences.subtitle);})[0];
   if(savedSubtitle)setSubtitle(savedSubtitle);
 
   function section(label) {
@@ -272,7 +278,6 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     return button;
   }
 
-  var future=episodeActions&&episodeActions.future;
   var savingFuture=false;
 
   function openMenu() {

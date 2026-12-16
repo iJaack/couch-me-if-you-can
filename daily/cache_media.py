@@ -376,7 +376,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
         alternative_tried = False
         for position, choice in enumerate([*choices, None]):
             fallback = choice is None
-            if saved and (fallback or (not preferred and choice[0][0]<2) or alternative_tried):
+            if saved and (fallback or choice[0][0]<2 or alternative_tried):
                 break
             if fallback:
                 if fastest_partial is None:
@@ -501,17 +501,18 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                         break
                 else:
                     bilingual = set(labels)==set(cache_subtitles.CODES)
-                    if saved and not preferred and not bilingual:
+                    if saved and not bilingual:
                         break
                     execute = lambda args:run(args,interrupted,30)
                     verify = cache_subtitles.sync_verifier(FFMPEG,staged,a,end,execute)
                     captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute,verify,codes=codes)
                     captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute,verify))
                     remaining = choices[position+1:]
-                    if preferred and saved and preferred not in captions:
-                        break
-                    try_alternative = (preferred not in captions and bool(remaining) if preferred else
-                                       not bilingual and any(candidate[0][0]>=2 for candidate in remaining))
+                    if preferred and preferred not in captions:
+                        # Keep looking without replacing an existing playable edition.
+                        continue
+                    try_alternative = (not preferred and not bilingual and
+                                       any(candidate[0][0]>=2 for candidate in remaining))
                     if try_alternative:
                         held = trial/'playable.mp4'
                         staged.replace(held)

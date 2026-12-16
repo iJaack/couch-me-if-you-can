@@ -302,8 +302,10 @@ class State:
         # files playable until the new source is complete and no lease is live.
         if not code or (identity not in self.db['hot'] and identity not in self.db['up']):
             return False
+        caption = cache_subtitles.sidecar(self.file(identity),code)
         return (identity not in self.live() and
-                self.db.get('language_versions',{}).get(identity)!=[list(signature),code])
+                (self.db.get('language_versions',{}).get(identity)!=[list(signature),code]
+                 or caption.is_symlink() or not caption.is_file()))
 
     def record_language(self, identity, signature, code):
         self.db.setdefault('language_versions',{})[identity]=[list(signature),code]
@@ -348,17 +350,37 @@ class State:
             runtime = self.db['items'].get(identity,{}).get('runtime')
             if self.should_stop(identity,prioritize_next,language=language,signature=signature):
                 return False
+            if language and (not captions or language not in captions):
+                return False
             if film and (duration is None or not matches_movie_runtime(runtime,duration)):
                 return False
             video = self.file(identity)
-            if signature:
-                # The old captions describe the old cut. Remove them before
-                # publishing the new video so readers cannot mix editions.
-                for code in cache_subtitles.CODES:
-                    cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
-            os.replace(staged,video)
             if language:
+                # Publish the pair under the media lock. Restore the old cut's
+                # captions if either file cannot be installed.
+                with tempfile.TemporaryDirectory(dir=self.media) as backup:
+                    target = cache_subtitles.sidecar(video,language)
+                    moved = []
+                    installed = False
+                    try:
+                        for code in cache_subtitles.CODES:
+                            old = cache_subtitles.sidecar(video,code)
+                            if old.is_symlink() or old.exists():
+                                saved = Path(backup)/old.name
+                                os.replace(old,saved)
+                                moved.append((saved,old))
+                        os.replace(captions[language],target)
+                        installed = True
+                        os.replace(staged,video)
+                    except OSError:
+                        if installed:
+                            target.unlink(missing_ok=True)
+                        for saved,old in moved:
+                            os.replace(saved,old)
+                        raise
                 self.record_language(identity,self.file_signature(identity),language)
+                return True
+            os.replace(staged,video)
             if film:
                 self.movie_checks[identity] = self.file_signature(identity),runtime
                 self.movie_repairs.discard(identity)
@@ -557,6 +579,8 @@ class State:
                     if 'point' in entry and statuses.get(identity,{}).get('status')=='Ready'}
             return dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
                         items=statuses,next=successors,resume=resume,
+                        futureLanguageAfter={show:saved['after'] for show,saved
+                                             in self.db.get('future_languages',{}).items()},
                         futureLanguages={show:saved['language'] for show,saved
                                          in self.db.get('future_languages',{}).items()})
 

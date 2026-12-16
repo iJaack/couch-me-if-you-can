@@ -122,6 +122,7 @@ struct Shelves: Codable, Sendable {
   var releases: [Title]?
   var following: [String: Title]?
   var capabilities: [String]?
+  var futureLanguageAfter: [String: [Int]]?
   var futureLanguages: [String: String]?
   var guide: [Channel]?
   var personalized: [String: [Title]]?

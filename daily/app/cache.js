@@ -153,12 +153,17 @@ window.lettoCache = (function () {
       if(!reply||!reply.ok){fallback();return;}
       if(replace&&!replace()) {event(data.id,'stop',null,session);return;}
       var heartbeat=setInterval(function(){event(data.id,'heartbeat',null,session);},25000);
-      var show=/^e-([1-9][0-9]*)-/.exec(data.id);
+      var show=/^e-([1-9][0-9]*)-([0-9]+)-([0-9]+)$/.exec(data.id);
       var future=show&&view.futureLanguages ? {
+        after:view.futureLanguageAfter&&view.futureLanguageAfter[show[1]],
         current:function(){return view&&view.futureLanguages&&view.futureLanguages[show[1]];},
         save:function(code,done){
           request('POST','event',{id:data.id,action:'future-language',language:code},function(reply){
-            if(reply&&reply.ok&&view&&view.futureLanguages)view.futureLanguages[show[1]]=code;
+            if(reply&&reply.ok&&view&&view.futureLanguages&&view.futureLanguages[show[1]]!==code){
+              view.futureLanguageAfter=view.futureLanguageAfter||{};
+              view.futureLanguageAfter[show[1]]=[Number(show[2]),Number(show[3])];
+              view.futureLanguages[show[1]]=code;
+            }
             done(!!(reply&&reply.ok));
           });
         }

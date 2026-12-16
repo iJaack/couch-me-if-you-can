@@ -23,6 +23,19 @@ extension Title {
   }
 }
 
+extension Shelves {
+  func playbackLanguage(for title: Title) -> String? {
+    let parts = title.id.split(separator: "-")
+    guard parts.count == 4, parts[0] == "e",
+      let season = Int(parts[2]), let episode = Int(parts[3]),
+      let after = futureLanguageAfter?[String(parts[1])], after.count == 2,
+      (season, episode) > (after[0], after[1]),
+      let code = futureLanguages?[String(parts[1])], code == "ita" || code == "eng"
+    else { return nil }
+    return code
+  }
+}
+
 extension Screening {
   func nextEpisode(after title: Title) -> Title? {
     func available(_ other: Title) -> Bool {
@@ -63,6 +76,7 @@ final class MediaTracks {
   private var groups: [TrackKind: AVMediaSelectionGroup] = [:]
   private weak var item: AVPlayerItem?
   var warning: String?
+  private var changedSubtitles = false
   private var cues = [String: [Caption]]()
 
   func caption(at seconds: Double) -> String? {
@@ -78,6 +92,7 @@ final class MediaTracks {
   }
 
   func reset() {
+    changedSubtitles = false
     cues = [:]
     groups = [:]
     options = [:]
@@ -88,6 +103,7 @@ final class MediaTracks {
 
   func load(_ item: AVPlayerItem, title: Title, model: Screening) async {
     self.item = item
+    let language = model.shelves.playbackLanguage(for: title)
     let preference = model.snapshot.tracks?[title.trackKey]
     let movie = model.playbackFile
     for kind in [TrackKind.audio, .subtitles] {
@@ -119,7 +135,19 @@ final class MediaTracks {
       }
       options[kind] = choices
       let saved = kind == .audio ? preference?.audio : preference?.subtitles
-      if let choice = choices.first(where: { $0.id == saved }) {
+      if let language {
+        let tags = language == "ita" ? ["it", "ita"] : ["en", "eng"]
+        let matching = choices.first { choice in
+          guard let option = choice.option else { return false }
+          let tag = option.extendedLanguageTag ?? option.locale?.identifier ?? ""
+          return tags.contains(String(tag.lowercased().prefix { $0 != "-" && $0 != "_" }))
+        }
+        if let matching {
+          item.select(matching.option, in: group)
+        } else if kind == .subtitles && group.allowsEmptySelection {
+          item.select(nil, in: group)
+        }
+      } else if let choice = choices.first(where: { $0.id == saved }) {
         item.select(choice.option, in: group)
       }
       update(kind)
@@ -140,8 +168,9 @@ final class MediaTracks {
       if options[.subtitles]?.contains(where: { $0.name == choice.name }) == true { continue }
       cues[choice.id] = parsed
       options[.subtitles]?.append(choice)
-      if model.snapshot.tracks?[title.trackKey]?.subtitles == choice.id {
-        select(choice, kind: .subtitles, title: title, model: model)
+      let wanted = language.map { "vtt-" + $0 } ?? preference?.subtitles
+      if !changedSubtitles && wanted == choice.id {
+        select(choice, kind: .subtitles, title: title, model: model, remember: false)
       }
     }
   }
@@ -156,7 +185,7 @@ final class MediaTracks {
     options[kind]?.first { $0.id == current[kind] }?.name ?? "Automatic"
   }
 
-  func select(_ choice: Choice, kind: TrackKind, title: Title, model: Screening) {
+  func select(_ choice: Choice, kind: TrackKind, title: Title, model: Screening, remember: Bool = true) {
     guard let item, options[kind]?.contains(where: { $0.id == choice.id }) == true else { return }
     if let group = groups[kind] {
       let previous = item.currentMediaSelection.selectedMediaOption(in: group)
@@ -171,6 +200,8 @@ final class MediaTracks {
     }
     if choice.sidecar != nil || groups[kind] == nil { current[kind] = choice.id }
     warning = nil
+    guard remember else { return }
+    if kind == .subtitles { changedSubtitles = true }
     var preferences = model.snapshot.tracks ?? [:]
     var saved = preferences[title.trackKey] ?? TrackPreferences()
     if kind == .audio { saved.audio = choice.id } else { saved.subtitles = choice.id }
