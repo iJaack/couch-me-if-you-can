@@ -166,16 +166,21 @@ class Service:
                 if (episode and now-30*60<=trakt_api.stamp(record.get('paused_at'))<=now
                         and 0 < float(record['progress']) < 100 and episode['season']>0):
                     viewing.append(policy.episode(record['show'],episode['season'],episode['number']))
-            hot = []
+            immediate, following = {}, {}
             successors = {}
             for current in viewing:
-                if current['trakt'] in excluded:
+                if current['trakt'] in excluded or current['id'] in successors:
                     continue
                 seasons = self.details_for(get,f"/shows/{current['trakt']}/seasons?extended=episodes,full")
                 item = policy.next_episode(current,seasons,now)
                 if item:
-                    hot.append(item)
+                    immediate[item['id']] = item
                     successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
+                    second = policy.next_episode(item,seasons,now)
+                    if second:
+                        following[second['id']] = second
+            # Give every viewer their next episode before any second episode.
+            hot = list((immediate | following).values())
             # Complete history reads are mandatory before any deletion.
             watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}
             all_items = {**before,**{x['id']:x for x in episodes+hot},**saved_shows}

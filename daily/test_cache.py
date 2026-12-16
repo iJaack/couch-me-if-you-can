@@ -322,6 +322,58 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.public()['next'][identity]['id'],target)
         self.assertEqual(self.cache.public()['next'][identity]['status'],'Ready')
 
+    def test_prefetch_two_per_show_with_immediate_successors_first(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state=self.cache
+        self.sync()
+        self.complete(CURRENT)
+        self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
+        other=dict(title='Other',ids=dict(trakt=13,imdb='tt7654321',slug='other'))
+        def ep(season,number):
+            return dict(season=season,number=number,first_aired='2026-12-01')
+        # A local session and its Trakt pause describe the same episode.
+        playback=[dict(show=show,episode=ep(2,11),progress=20,paused_at='2026-12-14T11:50:00Z')
+                  for show in (SHOW,other)]
+        seasons=[dict(number=3,episodes=[ep(3,1),ep(3,2)]),dict(number=2,episodes=[ep(2,12)])]
+        def get(path):
+            route=path.split('?')[0]
+            if route=='/sync/playback/episodes':return playback
+            if route.endswith('/seasons'):return seasons
+            if route.endswith('/progress/watched'):return {}
+            if route.startswith(('/users/hidden/','/sync/watchlist/','/sync/watched/')):return []
+            self.fail(path)
+
+        with patch.object(svc,'reader',return_value=get), patch('cache_server.time.time',return_value=NOW):
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            expected=['e-12-2-12','e-13-2-12','e-12-3-1','e-13-3-1']
+            self.assertEqual(self.cache.db['hot'],expected)
+            self.assertEqual(self.cache.take(),NEXT)
+            self.cache.finish(NEXT['id'],retry=3600)
+            self.assertEqual(self.cache.take()['id'],expected[1])
+            self.assertEqual(self.cache.take()['id'],expected[2])
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
+            self.cache.finish(expected[1])
+            self.cache.finish(expected[2])
+            self.complete(NEXT)
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
+            self.assertEqual(self.cache.task()['id'],expected[1])
+            # Do not jump over an unaired episode to get a second download.
+            seasons[0]['episodes'][0]['first_aired']='2027-01-01'
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            self.assertEqual(self.cache.db['hot'],expected[:2])
+            # Move forward one episode, with only the local session remaining.
+            playback.clear()
+            seasons[0]['episodes'][0]['first_aired']='2026-12-01'
+            self.assertTrue(self.cache.claim(CURRENT['id'],'tv','stop'))
+            self.assertTrue(self.cache.claim(NEXT['id'],'tv','start'))
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],['e-12-3-1','e-12-3-2'])
+            self.assertEqual(self.cache.public()['next'][NEXT['id']]['id'],'e-12-3-1')
+
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
