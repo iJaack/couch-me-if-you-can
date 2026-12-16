@@ -133,8 +133,11 @@ enum MacHost {
 struct MacHostSections: View {
   @State private var status: MacHost.Status?
   @State private var invite: MacHost.Invitation?
+  @State private var devicesExpanded = false
   @State private var busy = false
   @State private var message: String?
+
+  private var deviceCount: String { status?.devices.map(String.init) ?? "Unavailable" }
 
   var body: some View {
     Section {
@@ -152,7 +155,17 @@ struct MacHostSections: View {
         ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
       } ?? "Unavailable")
       LabeledContent("Trakt", value: status.map { $0.trakt ? "Configured" : "Not configured" } ?? "Checking…")
-      DisclosureGroup {
+      LabeledContent {
+        Text(deviceCount)
+      } label: {
+        Button {
+          devicesExpanded.toggle()
+        } label: {
+          Label("Devices", systemImage: devicesExpanded ? "chevron.down" : "chevron.right")
+        }
+        .accessibilityValue(devicesExpanded ? "\(deviceCount), expanded" : "\(deviceCount), collapsed")
+      }
+      if devicesExpanded {
         Button("Pair Device…") {
           busy = true
           message = nil
@@ -164,8 +177,6 @@ struct MacHostSections: View {
         }
         .disabled(busy || status?.running != true || status?.origin == nil)
         if let message { Text(message).foregroundStyle(.orange) }
-      } label: {
-        LabeledContent("Devices", value: status?.devices.map(String.init) ?? "Unavailable")
       }
     }
     .task { status = await MacHost.status() }

@@ -262,10 +262,16 @@ struct Hero: View {
     } else {
       Button(action: transfer) {
         Label(name, systemImage: symbol)
+          #if os(iOS)
           .foregroundStyle(local ? Color.mint : Color.white)
+          #endif
           .font(.headline).frame(minHeight: 28)
       }
+      #if os(macOS)
+      .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
+      #else
       .buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.large)
+      #endif
     }
   }
 

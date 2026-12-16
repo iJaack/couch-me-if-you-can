@@ -352,26 +352,7 @@ struct RouteSheet: View {
   #endif
   var body: some View {
     NavigationStack {
-      List {
-        #if os(macOS)
-        if MacHost.detected { MacHostSections() }
-        if model.client == nil {
-          if !MacHost.detected {
-            Section("Mac mini") {
-              Label("No Mini paired", systemImage: "macmini")
-              Button("Connect to a Mini") {
-                openWindow(id: "main")
-                if !settings { dismiss() }
-              }
-            }
-          }
-        } else {
-          clientSections
-        }
-        #else
-        clientSections
-        #endif
-      }
+      connectionContents
       .navigationTitle("Connection")
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
@@ -395,6 +376,28 @@ struct RouteSheet: View {
     .frame(minWidth: 410, minHeight: 420)
     #else
     .presentationDetents([.medium, .large])
+    #endif
+  }
+
+  @ViewBuilder private var connectionContents: some View {
+    #if os(macOS)
+    Form {
+      if MacHost.detected { MacHostSections() }
+      if model.client != nil {
+        clientSections
+      } else if !MacHost.detected {
+        Section("Mac mini") {
+          Label("No Mini paired", systemImage: "macmini")
+          Button("Connect to a Mini") {
+            openWindow(id: "main")
+            if !settings { dismiss() }
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    #else
+    List { clientSections }
     #endif
   }
 
@@ -453,6 +456,9 @@ struct RouteSheet: View {
       Text(
         "Disconnecting deletes downloads, saved titles and progress on \(device). Your Trakt watchlist stays on the Mini."
       )
+      #if os(macOS)
+      .fixedSize(horizontal: false, vertical: true)
+      #endif
     }
   }
 }
