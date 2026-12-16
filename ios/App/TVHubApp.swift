@@ -32,17 +32,22 @@ struct RootView: View {
           }
       } else {
         ZStack {
+          let showPlayer = model.playing != nil && !model.inPicture
           GlassDock(selection: $model.tab) { tab in
             Browser(tab: tab)
           }
-          .opacity(model.playing == nil ? 1 : 0)
-          .accessibilityHidden(model.playing != nil)
-          .allowsHitTesting(model.playing == nil)
+          .opacity(showPlayer ? 0 : 1)
+          .accessibilityHidden(showPlayer)
+          .allowsHitTesting(!showPlayer)
           if let playing = model.playing {
             Player(title: playing)
+              .id(playing.id)
               .background(Color.black.ignoresSafeArea())
+              .opacity(showPlayer ? 1 : 0)
+              .allowsHitTesting(showPlayer)
               .accessibilityElement(children: .contain)
-              .accessibilityAddTraits(.isModal)
+              .accessibilityAddTraits(showPlayer ? .isModal : [])
+              .accessibilityHidden(!showPlayer)
           }
         }
       }
@@ -132,7 +137,8 @@ private struct Browser: View {
       let current = selected
       let inline = panels.wide || panels.horizontal != nil
       let presentsDetail =
-        current != nil && model.playing == nil && !inline && model.showDetail && model.tab == tab
+        current != nil && (model.playing == nil || model.inPicture) && !inline && model.showDetail
+        && model.tab == tab
       ZStack {
         Color.black.ignoresSafeArea()
         if let current {
@@ -142,7 +148,22 @@ private struct Browser: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
         }
-        if tab == .home && current == nil {
+        if model.showGuide && model.tab == tab {
+          let guide = LiveGuide(space: DisplaySpace(geo)) { model.showGuide = false }
+          if let split = panels.vertical {
+            HStack(spacing: split.width) {
+              preview(current, height: panels.height).frame(width: split.minX)
+              guide
+            }
+          } else if let fold = panels.horizontal {
+            VStack(spacing: fold.height) {
+              preview(current, height: fold.minY).frame(height: fold.minY)
+              guide
+            }
+          } else {
+            guide
+          }
+        } else if tab == .home && current == nil {
           ContentUnavailableView {
             Label(model.busy ? "Loading library" : "No titles yet", systemImage: "play.tv")
           } description: {
@@ -165,11 +186,12 @@ private struct Browser: View {
         } else {
           shelves(
             compact: true, height: panels.height, bleed: geo.safeAreaInsets, width: panels.width,
-            compactActions: panels.compactActions
+            compactActions: panels.compactActions, space: DisplaySpace(geo)
           )
           .opacity(presentsDetail ? 0 : 1)
         }
       }
+      .onChange(of: model.tab) { model.showGuide = false }
       .onChange(of: inline, initial: true) { _, value in inlineDetails = value }
       .sheet(
         isPresented: Binding(
@@ -177,7 +199,9 @@ private struct Browser: View {
           set: {
             // SwiftUI can dismiss the old sheet after rotation. Consult the live
             // layout, not the portrait GeometryProxy captured by that sheet.
-            if !$0 && model.playing == nil && model.tab == tab && !inlineDetails {
+            if !$0 && (model.playing == nil || model.inPicture) && model.tab == tab
+              && !inlineDetails
+            {
               model.showDetail = false
             }
           })
@@ -186,7 +210,7 @@ private struct Browser: View {
           GeometryReader { sheet in
             feature(
               current, height: sheet.size.height, isSheet: true, bleed: sheet.safeAreaInsets,
-              compactActions: panels.compactActions
+              compactActions: panels.compactActions, space: DisplaySpace(geo)
             )
             .background(.black)
             .presentScreening(active: true)
@@ -250,13 +274,14 @@ private struct Browser: View {
 
   private func feature(
     _ title: Title, height: CGFloat, isSheet: Bool, bleed: EdgeInsets = EdgeInsets(),
-    compactActions: Bool = false
+    compactActions: Bool = false, space: DisplaySpace = DisplaySpace()
   ) -> some View {
     ScrollView {
       Hero(
         title: title, height: height, detailed: true, dismissible: isSheet, bleed: bleed,
-        compactActions: compactActions)
+        compactActions: compactActions, space: space)
     }
+    .scrollClipDisabled(space.sideRail)
     .scrollBounceBehavior(.basedOnSize)
     .scrollIndicators(.hidden)
     .id(title.id)
@@ -264,7 +289,7 @@ private struct Browser: View {
 
   private func shelves(
     compact: Bool, height: CGFloat, bleed: EdgeInsets = EdgeInsets(), width: CGFloat = 0,
-    compactActions: Bool = false
+    compactActions: Bool = false, space: DisplaySpace = DisplaySpace()
   )
     -> some View
   {
@@ -280,7 +305,7 @@ private struct Browser: View {
           Hero(
             title: hero, height: min(max(height * 0.525, 303), 450) + lift,
             detailed: false, dismissible: false, bleed: backdrop,
-            compactActions: compactActions
+            compactActions: compactActions, space: space
           )
           .id("feature")
         } else if tab != .home {
@@ -288,6 +313,18 @@ private struct Browser: View {
             .frame(minHeight: 50)
             .padding(.horizontal, 18)
             .padding(.trailing, aligned ? 126 : 0)
+        }
+        if (tab == .library || tab == .home)
+          && model.shelves.capabilities?.contains("guide") == true
+        {
+          Button {
+            model.showGuide = true
+          } label: {
+            HStack(spacing: 10) {
+              Label("TV & live guide", systemImage: "tv")
+              Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+            }.font(.headline).frame(minHeight: 44)
+          }.buttonStyle(.plain).padding(.horizontal, 18)
         }
         if tab == .library, model.linked {
           ScrollView(.horizontal) {
@@ -360,6 +397,9 @@ private struct Browser: View {
           }
           if !model.shelves.up.isEmpty {
             shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
+          }
+          if let releases = model.shelves.releases, !releases.isEmpty {
+            shelf("New episodes", titles: releases.unique, compact: compact)
           }
           if !model.watchlist.isEmpty {
             shelf("Watchlist", titles: model.watchlist.unique, compact: compact)
@@ -443,6 +483,8 @@ private struct Browser: View {
       if tab == .discover { await model.loadRecommendations(force: true) }
       if tab == .search { await model.search() }
     }
+    .scrollClipDisabled(space.sideRail)
+    .environment(\.displaySpace, space)
     .scrollPosition(id: $shelfID)
     .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.immediately)
@@ -483,16 +525,7 @@ private struct Browser: View {
       .contentMargins(.horizontal, 18, for: .scrollContent)
       .scrollTargetBehavior(.viewAligned)
       .scrollIndicators(.hidden)
-      .mask {
-        LinearGradient(
-          stops: [
-            .init(color: .black, location: tab == .discover ? 0.94 : 0.985),
-            .init(color: .clear, location: 1),
-          ],
-          startPoint: .leading, endPoint: .trailing
-        )
-        .padding(.trailing, tab == .discover ? 0 : 10)
-      }
+      .modifier(ShelfEdge(discover: tab == .discover))
     }
     .id(heading)
   }

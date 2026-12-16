@@ -238,6 +238,52 @@ struct Companion: Sendable {
     return value
   }
 
+  func captions(_ title: Title, language: String) async throws -> String {
+    struct Sidecar: Decodable { let text: String }
+    let file: Sidecar = try await request(
+      "captions",
+      query: [.init(name: "id", value: title.id), .init(name: "language", value: language)])
+    guard file.text.utf8.count <= 750_000 else { throw HubError.invalid }
+    return file.text
+  }
+
+  func keep(_ title: Title, pinned: Bool) async throws {
+    struct Confirmation: Decodable { let pinned: Bool }
+    let result: Confirmation = try await request("keep", body: ["id": title.id, "pinned": pinned])
+    guard result.pinned == pinned else { throw HubError.invalid }
+  }
+
+  func providers(_ title: Title) async throws -> [Provider] {
+    guard let trakt = title.trakt else { throw HubError.unavailable }
+    struct Availability: Decodable {
+      let offers: [String]
+      let region: String
+    }
+    let result: Availability = try await request(
+      "availability",
+      body: [
+        "name": String(title.name.prefix(80)), "type": title.category.rawValue, "trakt": trakt,
+      ])
+    guard result.region == "IT" else { throw HubError.invalid }
+    return Provider.options(result.offers, kind: title.category)
+  }
+
+  func rooms() async throws -> [Room] {
+    struct Reply: Decodable { let rooms: [Room] }
+    let result: Reply = try await request("rooms")
+    return result.rooms
+  }
+
+  func prepare(_ action: String, on room: Room) async throws -> TVConfirmation {
+    try await request("television", body: ["room": room.id, "action": action])
+  }
+
+  func launch(_ action: String, on room: Room, confirmation: String) async throws {
+    let result: Reply = try await request(
+      "television", body: ["room": room.id, "action": action, "confirm": confirmation])
+    guard result.ok else { throw HubError.invalid }
+  }
+
   func activity() async throws -> TraktActivity { try await request("trakt") }
 
   func submit(_ event: TraktEvent) async throws -> TraktReply {

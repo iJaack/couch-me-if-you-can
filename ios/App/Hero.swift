@@ -10,6 +10,13 @@ struct Hero: View {
   let dismissible: Bool
   var bleed = EdgeInsets()
   var compactActions = false
+  var space = DisplaySpace()
+  @State private var storage = false
+  @State private var listings = false
+  private var hasListings: Bool {
+    model.shelves.capabilities?.contains("providers") == true
+      && (title.trakt != nil || title.offers?.isEmpty == false)
+  }
   @State private var width: CGFloat = 380
 
   private var resuming: Bool { model.position(title) > 0 && model.position(title) < 1 }
@@ -51,13 +58,16 @@ struct Hero: View {
               .lineSpacing(3)
               .foregroundStyle(.white.opacity(0.86))
               .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .useClearWidth(space)
           }
           if resuming {
             ProgressView(value: model.position(title))
               .tint(.white).accessibilityLabel("Watched")
           }
         }
-        let minimumRowWidth: CGFloat = compactActions ? 360 : (resuming ? 452 : 395)
+        let minimumRowWidth: CGFloat =
+          compactActions ? (resuming ? 285 : 230) : (resuming ? 452 : 395)
         let stack = type >= .xxLarge || width < minimumRowWidth + (model.linked ? 54 : 0)
         let layout =
           stack
@@ -69,8 +79,8 @@ struct Hero: View {
         }
         if title.ready || downloads.files[title.id] != nil || missing {
           Button {
-            if local {
-              downloads.panel = .library
+            if !missing && job == nil && !damaged {
+              storage = true
             } else if missing {
               downloads.panel = .streamIssue(title, .unavailable)
             } else if job != nil || damaged {
@@ -91,6 +101,10 @@ struct Hero: View {
           }
           .buttonStyle(.plain)
         }
+        if detailed && (title.ready || local), hasListings {
+          Button("Where to watch in Italy", systemImage: "globe.europe.africa") { listings = true }
+            .font(.subheadline.weight(.medium)).buttonStyle(.plain).frame(minHeight: 44)
+        }
         if detailed, model.linked, let key = model.activityKey(title) {
           TraktDetails(title: title, key: key).padding(.top, 4)
         }
@@ -99,6 +113,10 @@ struct Hero: View {
     }
     .padding(.horizontal, detailed ? 25 : 18)
     .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+    .sheet(isPresented: $storage) {
+      StoragePanel(title: title, space: space, transfer: transfer)
+    }
+    .sheet(isPresented: $listings) { ProviderPanel(title: title, space: space) }
     .onGeometryChange(for: CGFloat.self) {
       $0.size.width
     } action: {
@@ -168,7 +186,17 @@ struct Hero: View {
   private var job: Transfer? { downloads.jobs[title.id] }
 
   @ViewBuilder private var primary: some View {
-    if local {
+    if !local && !title.ready && !missing && hasListings {
+      GlassIconButton("Where to watch", symbol: "tv", size: 50) { listings = true }
+    } else if compactActions && !missing && (local || title.ready) {
+      let label = resuming && model.linked ? "Resume" : (local ? "Play" : "Stream")
+      Button {
+        model.start(title, streamOnly: !local)
+      } label: {
+        Image(systemName: "play.fill").font(.title3.bold()).foregroundStyle(.black)
+          .frame(width: 50, height: 50).background(.white, in: .circle)
+      }.buttonStyle(.plain).accessibilityLabel(label)
+    } else if local {
       GlassPlayButton(resuming && model.linked ? "Resume" : "Play") { model.start(title) }
     } else if missing {
       GlassPlayButton("View Downloads", symbol: "arrow.down.circle") { downloads.panel = .library }
@@ -257,6 +285,9 @@ struct Hero: View {
         ) {
           model.toggle(title)
         }.accessibilityAddTraits(saved ? .isSelected : [])
+      }
+      if detailed && (local || title.ready) {
+        GlassIconButton("Storage", symbol: "ellipsis", size: 44) { storage = true }
       }
       if !detailed {
         GlassIconButton("Title info", symbol: "info", size: 44, action: details)

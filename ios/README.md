@@ -1,6 +1,36 @@
 # TV Hub for iPhone Duo
 
-TV Hub 0.1 (5) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+TV Hub 0.1 (6) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+
+## Player
+
+Tap the picture to show or hide controls. Double-tap the left or right side to move 10 seconds back or forward, even while paused. The center stays neutral. The same actions are available from the transport buttons and VoiceOver. On the Duo cover the lower controls use the full clear width. The top actions avoid the clock, and controls stay on one side of a fold.
+
+Choose Picture in Picture to keep a stream or download playing while browsing. Automatic background entry depends on the system setting, active video and output. Restore from the floating window to return to the same player. Closing it saves progress. If PiP is unavailable, the player remains usable inline.
+
+Open the ellipsis for audio, subtitles, AirPlay and the next playable episode. The app remembers available tracks per series. The native player handles embedded tracks. Separate Italian and English WebVTT subtitles from the Mini render in the foreground player and are copied with new downloads when available. They do not appear in the system PiP window.
+
+## Additional Mini features
+
+Build 6 works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
+
+TV controls are optional. No targets are configured by default. To enable them, an operator can put a private `mobile-rooms.json` beside `daily.json` on the Mini. Use an existing webOS CLI configuration for that user. The example uses a fictitious alias. Supply the absolute path to the installed `ares-launch`, registered aliases, installed apps, valid ports and actual tuner channel IDs. Omit unsupported actions.
+
+```json
+{
+  "launcher": "/absolute/path/to/ares-launch",
+  "rooms": {
+    "example": {
+      "name": "Example TV",
+      "apps": ["netflix", "apple"],
+      "hdmi": [1],
+      "channels": { "1": "TV_1" }
+    }
+  }
+}
+```
+
+The user selects a room and action. The companion checks reachability before the phone asks for confirmation. A confirmation lasts 30 seconds, belongs to one paired client and can be used once. A successful response means the launcher accepted the request. It cannot verify the picture on the TV. Remove the configuration to withdraw all room actions.
 
 ## Watch with Trakt
 
@@ -33,7 +63,7 @@ The credential stays in this device’s Keychain and expires after 180 days. The
 
 The companion runs as a per-user LaunchAgent named `me.jaack.tvhub.mobile`. It reads the existing Letto configuration on the Mini and forwards selected operations to the local TV service. Tailscale Serve proxies just the mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding and use Serve only. No public Funnel or changes to the household listener are required.
 
-For a **new** installation only, place [mobile.py](Companion/mobile.py), [catalogue.py](Companion/catalogue.py) and [install.sh](Companion/install.sh) in the Mini owner’s private `~/Library/Application Support/TV Hub Mobile` directory. Run `./install.sh` there once after the TV service and Tailscale are running. The installer refuses an occupied port or a previous setup. Check `tailscale serve status` and `launchctl print "gui/$(id -u)/me.jaack.tvhub.mobile"` on the Mini.
+For a **new** installation only, place [mobile.py](Companion/mobile.py), [catalogue.py](Companion/catalogue.py), [living_room.py](Companion/living_room.py) and [install.sh](Companion/install.sh) in the Mini owner’s private `~/Library/Application Support/TV Hub Mobile` directory. Run `./install.sh` there once after the TV service and Tailscale are running. The installer refuses an occupied port or a previous setup. Check `tailscale serve status` and `launchctl print "gui/$(id -u)/me.jaack.tvhub.mobile"` on the Mini.
 
 If a phone is lost or disconnected while offline, the operator can invalidate **all** mobile pairings and any outstanding code by running `/opt/homebrew/bin/python3 mobile.py revoke-all` in the companion directory. All phones must pair again. To retire mobile access, remove only the mobile listener with `tailscale serve --https=10443 off`, unload the mobile agent with `launchctl bootout "gui/$(id -u)/me.jaack.tvhub.mobile"`, and move its plist out of LaunchAgents. Verify the other listeners remain active. Preserve the shared TV configuration and cache.
 
@@ -67,7 +97,7 @@ On the authorized host, run the following in the private companion directory wit
 
 The importer replaces the previous database atomically after reading both gzip streams and checking the text index. Repeat to refresh. Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 
-For an authorized upgrade of an existing installation, retain the previous companion source, replace the two Python files together and restart only the mobile agent. Keep the existing pairing state, owner, listener and TV service. Check the original library and search, then a paged search with a known ID. To roll back, restore the previous companion source and app build and restart the mobile agent. The database is independent of pairing and playback state. No installer rerun or TV changes are needed.
+For an authorized upgrade of an existing installation, retain the previous companion source, replace all three Python modules together and restart only the mobile agent. Keep the existing pairing state, owner, listener and TV service. Check the original library and search, then a paged search with a known ID. To roll back, restore the previous companion source and app build and restart the mobile agent. The database is independent of pairing and playback state. No installer rerun or TV changes are needed.
 
 ## Build and test
 
@@ -82,6 +112,15 @@ python3 Fixtures/fixture.py "$work/test.mp4" --downloads
 ```
 
 Add `--trakt` to exercise a synthetic account with two plays of the same episode, separate ratings, shared progress and a Watchlist. Restart without that flag for the original unlinked download and pairing scenarios. The synthetic account is held in memory and never connects to Trakt.
+
+For build 6 playback tests, generate two audio tracks and start the extended fixture in place of the simple one above.
+
+```sh
+ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=24 -f lavfi -i sine=frequency=440 -f lavfi -i sine=frequency=330 -t 42 -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=ita -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "$work/tracks.mp4"
+python3 Fixtures/fixture.py "$work/tracks.mp4" --downloads --parity
+```
+
+The extended fixture adds local examples of guide, storage, captions and simulated TV controls. Only the Study target succeeds. Separately run the paired Trakt recovery and compatibility tests with `--downloads --trakt` and no `--parity`. Validate PiP start, background, restoration, interruption, close, external routing and downloaded playback on a physical iPhone before wider distribution.
 
 Leave the fixture running in that terminal while testing. Only a simulator Debug build accepts `http://127.0.0.1:19190` with the fixture code `012345ABCDEF`. Use a fresh, isolated Duo simulator. Never pair a UI test with a household library.
 

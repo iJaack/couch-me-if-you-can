@@ -1,0 +1,120 @@
+import AVKit
+import SwiftUI
+
+/// The layer stays mounted throughout PiP. No replacement item, second lease
+/// or speculative Trakt session is needed to return to the player.
+@MainActor @Observable
+final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControllerDelegate {
+  @ObservationIgnored private var controller: AVPictureInPictureController?
+  @ObservationIgnored private var observation: NSKeyValueObservation?
+  @ObservationIgnored weak var model: Screening?
+  @ObservationIgnored private var restoring = false
+  @ObservationIgnored private var backgroundCheck: Task<Void, Never>?
+  private(set) var possible = false
+  private(set) var presenting = false
+  var message: String?
+
+  func attach(_ layer: AVPlayerLayer) {
+    guard AVPictureInPictureController.isPictureInPictureSupported(),
+      let pip = AVPictureInPictureController(playerLayer: layer)
+    else { return }
+    pip.delegate = self
+    controller = pip
+    observation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) {
+      [weak self] _, _ in
+      Task { @MainActor in
+        self?.possible = self?.controller?.isPictureInPicturePossible == true
+      }
+    }
+  }
+
+  func allowAutomatic(_ allow: Bool) {
+    controller?.canStartPictureInPictureAutomaticallyFromInline = allow
+  }
+
+  func enter() {
+    guard let controller, controller.isPictureInPicturePossible else {
+      message =
+        "Picture in Picture is unavailable for this video or output. Try playing on this iPhone."
+      return
+    }
+    controller.startPictureInPicture()
+  }
+
+  func returnToPlayer() {
+    restoring = true
+    model?.inPicture = false
+    controller?.stopPictureInPicture()
+  }
+
+  func detach() {
+    backgroundCheck?.cancel()
+    controller?.delegate = nil
+    controller?.stopPictureInPicture()
+    observation = nil
+    controller = nil
+    model = nil
+  }
+
+  func scene(_ phase: ScenePhase, pause: @escaping @MainActor () -> Void) {
+    backgroundCheck?.cancel()
+    guard phase == .background, !presenting else { return }
+    // iOS may announce automatic PiP after the scene resigns active.
+    guard possible, controller?.canStartPictureInPictureAutomaticallyFromInline == true
+    else {
+      pause()
+      return
+    }
+    backgroundCheck = Task {
+      do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+      if !presenting { pause() }
+    }
+  }
+
+  func pictureInPictureControllerWillStartPictureInPicture(
+    _ controller: AVPictureInPictureController
+  ) {
+    presenting = true
+    restoring = false
+  }
+
+  func pictureInPictureControllerDidStartPictureInPicture(
+    _ controller: AVPictureInPictureController
+  ) {
+    model?.inPicture = true
+  }
+
+  func pictureInPictureController(
+    _ controller: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: any Error
+  ) {
+    presenting = false
+    model?.inPicture = false
+    message = "Picture in Picture couldn’t start. You can continue watching here."
+  }
+
+  func pictureInPictureController(
+    _ controller: AVPictureInPictureController,
+    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion:
+      @escaping (Bool) -> Void
+  ) {
+    guard let model, model.playing != nil else {
+      completion(false)
+      return
+    }
+    restoring = true
+    model.showConnection = false
+    model.downloads.panel = nil
+    model.showSync = false
+    model.showImports = false
+    model.inPicture = false
+    completion(true)
+  }
+
+  func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController)
+  {
+    presenting = false
+    model?.inPicture = false
+    if !restoring { model?.playing = nil }
+  }
+}

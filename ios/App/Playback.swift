@@ -3,6 +3,7 @@ import SwiftUI
 
 struct VideoSurface: UIViewRepresentable {
   let player: AVPlayer
+  let picture: PictureSession
 
   final class Surface: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
@@ -10,7 +11,10 @@ struct VideoSurface: UIViewRepresentable {
 
   func makeUIView(context: Context) -> Surface {
     let view = Surface()
-    (view.layer as? AVPlayerLayer)?.player = player
+    if let layer = view.layer as? AVPlayerLayer {
+      layer.player = player
+      picture.attach(layer)
+    }
     return view
   }
 
@@ -42,6 +46,7 @@ private actor MovieAudio {
 @MainActor @Observable
 final class Playback {
   let player = AVPlayer()
+  let tracks = MediaTracks()
   var duration = 0.0
   var seconds = 0.0
   var playing = true
@@ -71,6 +76,18 @@ final class Playback {
   func setPlaying(_ play: Bool) {
     playing = play
     if play && !scrubbing && !loading && error == nil { player.play() } else { player.pause() }
+  }
+
+  static func jump(at x: CGFloat) -> Double {
+    x < 0.45 ? -10 : (x > 0.55 ? 10 : 0)
+  }
+
+  @discardableResult
+  func jump(at x: CGFloat) -> Double {
+    let delta = Self.jump(at: x)
+    guard delta != 0, duration > 0, !loading, !scrubbing, failure == nil else { return 0 }
+    seek((seconds + delta) / duration)
+    return delta
   }
 
   func seek(_ value: Double) {
@@ -124,6 +141,8 @@ final class Playback {
     let session = id.uuidString.lowercased()
     let local = model.playbackFile
     let loader = local == nil ? MediaLoader(client: client, title: title, session: session) : nil
+    duration = 0
+    seconds = 0
     loading = true
     reporting = false
     advanced = false
@@ -178,6 +197,11 @@ final class Playback {
       }
       defer { ending.cancel() }
       player.replaceCurrentItem(with: item)
+      let trackLoad = Task { await tracks.load(item, title: title, model: model) }
+      defer {
+        trackLoad.cancel()
+        tracks.reset()
+      }
       var heartbeat = Date()
       var savedAt = Date()
       var lastMovement = Date()
@@ -202,6 +226,10 @@ final class Playback {
           lastMovement = Date()
         }
         if !loading && !scrubbing && !seeking {
+          // System transport (including PiP) operates on the same player.
+          // A buffering player still intends to play.
+          let wantsPlayback = player.timeControlStatus != .paused
+          if wantsPlayback != playing { playing = wantsPlayback }
           let actual = player.currentTime().seconds
           if actual.isFinite {
             let delta = actual - seconds

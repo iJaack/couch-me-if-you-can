@@ -18,6 +18,7 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import catalogue
+import living_room
 
 MEDIA = re.compile(r"(?:m-[1-9]\d{0,11}|e-[1-9]\d{0,11}-[1-9]\d{0,2}-[1-9]\d{0,3})",re.ASCII)
 LOCK = threading.RLock()
@@ -114,12 +115,22 @@ def card(data,identity,status="Unavailable"):
     jpeg=data.get("jpeg")
     if isinstance(jpeg,str) and len(jpeg)<180000 and jpeg.startswith("/9j/"):
         row["jpeg"]=jpeg
+    if isinstance(data.get("episodeTitle"),str):
+        row["episodeTitle"]=data["episodeTitle"][:120]
+    if type(data.get("aired")) is bool:
+        row["aired"]=data["aired"]
+    service=data.get("service")
+    if service in living_room.APPS:
+        target=data.get("providerId") or data.get(service)
+        row["offers"]=[service+(":"+target if isinstance(target,str) and len(target)<=80 else "")]
     return row
 
 
 class Companion:
     def __init__(self,base,index=None,trakt=None):
         self.base=base
+        self.rooms=living_room.Rooms(base/"mobile-rooms.json")
+        self.storage_lock=threading.Lock()
         self.index=index
         self.trakt=trakt
         self.media=base/"media-cache"/"media"
@@ -141,13 +152,45 @@ class Companion:
     def items(self):
         return read(self.base/"media-cache"/"state.json")["items"]
 
+    def availability(self,data):
+        kind,identity,name=data.get("type"),data.get("trakt"),data.get("name")
+        if kind not in ("movie","show") or type(identity) is not int or identity<=0:
+            raise ValueError()
+        if not isinstance(name,str) or not 2<=len(name)<=80:
+            raise ValueError()
+        titles=self.call("search?"+urlencode({"q":name,"availability":1}))["titles"]
+        for title in titles:
+            if title.get("trakt")==identity and title.get("type")==kind and isinstance(title.get("offers"),list):
+                return dict(offers=[s for s in title["offers"] if isinstance(s,str) and len(s)<=90
+                                    and s.partition(":")[0] in living_room.APPS],region="IT")
+        raise OSError("Listing unavailable")
+
+    def keep(self,identity,desired):
+        # The existing cache API toggles. Serialize mobile retries and never
+        # report success without a fresh authoritative read of the desired state.
+        with self.storage_lock:
+            state=self.call("state")["items"].get(identity,{})
+            if type(state.get("pinned")) is not bool:
+                return False
+            if state["pinned"]!=desired:
+                if not self.event(identity,secrets.token_hex(16),"pin"):
+                    return False
+                state=self.call("state")["items"].get(identity,{})
+            return state.get("pinned") is desired
+
     def library(self):
         public=self.call("state")
         feed=read(self.base/"daily.json")
         items=self.items()
         def row(data,identity):
             info={**data,**items.get(identity,{})}
-            return card(info,identity,public["items"].get(identity,{}).get("status","Unavailable"))
+            state=public["items"].get(identity,{})
+            result=card(info,identity,state.get("status","Unavailable"))
+            if type(state.get("pinned")) is bool:
+                result["pinned"]=state["pinned"]
+            if state.get("subtitles"):
+                result["captions"]=[k for k in ("ita","eng") if k in state["subtitles"]]
+            return result
         up=[]
         for item in feed.get("up",[])[:40]:
             key="|".join(str(item.get(k) or "") for k in ("slug","season","episode","name"))
@@ -159,10 +202,14 @@ class Companion:
                and v.get("status")=="Ready"][:80]
         rec={}
         groups=[]
+        releases=[]
         for group in feed.get("collections",[]):
             seed=(group.get("seed") or "").strip()
             # An empty seed is the release calendar, not a recommendation.
             if "seed" in group and not seed:
+                for item in group["cards"][:20]:
+                    ident="premiere-"+digest(str([item.get(k) for k in ("name","year","season","episode")]))[:20]
+                    releases.append(card({"type":"show",**item},ident))
                 continue
             ids=[]
             for item in group["cards"][:20]:
@@ -175,7 +222,13 @@ class Companion:
                 groups.append(dict(heading="Because you watched "+seed[:120],ids=ids))
             if len(groups)>=10:
                 break
-        return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups)
+        following={}
+        for key,value in public.get("next",{}).items():
+            if value.get("status")=="Ready" and value["id"] in items:
+                following[key]=row(value,value["id"])
+        return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
+                    releases=releases,following=following,guide=living_room.guide(feed,time.time()),
+                    capabilities=["guide","providers","retention","captions"])
 
     def catalogue_cards(self,results):
         # Match only trusted IDs. A film and a remake can have the same title.
@@ -386,6 +439,18 @@ class Handler(BaseHTTPRequestHandler):
         if not key:
             return self.reply(401)
         if self.command=="POST":
+            if u.path=="/v1/availability":
+                return self.reply(200,self.server.backend.availability(data))
+            if u.path=="/v1/keep":
+                identity=data.get("id")
+                if not isinstance(identity,str) or not MEDIA.fullmatch(identity) or type(data.get("pinned")) is not bool:
+                    return self.reply(400)
+                if self.server.backend.keep(identity,data["pinned"]):
+                    return self.reply(200,dict(pinned=data["pinned"]))
+                return self.reply(409)
+            if u.path=="/v1/television":
+                result=self.server.backend.rooms.command(key,data)
+                return self.reply(200,result) if result else self.reply(409)
             if u.path=="/v1/trakt":
                 data["source"]="iPhone"
                 return self.reply(200,self.server.backend.call("trakt",data))
@@ -414,6 +479,24 @@ class Handler(BaseHTTPRequestHandler):
                     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size<=0:
                         return self.reply(404)
                 return self.reply(409)
+        elif u.path=="/v1/rooms":
+            return self.reply(200,dict(rooms=self.server.backend.rooms.list()))
+        elif u.path=="/v1/captions":
+            args=parse_qs(u.query)
+            identity=args.get("id",[""])[0]
+            code=args.get("language",[""])[0]
+            if not MEDIA.fullmatch(identity) or code not in ("ita","eng"):
+                return self.reply(400)
+            media=self.server.backend.media
+            video=media/(identity+".mp4")
+            path=media/(identity+"."+code+".vtt")
+            if not stat.S_ISREG(video.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+                return self.reply(404)
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),"rb") as f:
+                raw=f.read(750001)
+            if len(raw)>750000 or not raw.startswith(b"WEBVTT"):
+                return self.reply(404)
+            return self.reply(200,dict(text=raw.decode()))
         elif u.path.startswith("/v1/media/"):
             return self.stream(key,u.path[len("/v1/media/"):])
         elif u.path=="/v1/trakt":

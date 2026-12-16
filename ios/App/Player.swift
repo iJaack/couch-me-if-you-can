@@ -1,4 +1,4 @@
-import AVFoundation
+import AVKit
 import SwiftUI
 import TVHubGlass
 
@@ -9,7 +9,11 @@ struct Player: View {
   @State private var stream = Playback()
   @State private var attempt = UUID()
   @State private var visible = true
-  @State private var connection = false
+  @State private var picture = PictureSession()
+  @State private var showOptions = false
+  @State private var feedback = 0.0
+  @State private var feedbackID = 0
+  @Environment(\.dynamicTypeSize) private var type
   let title: Title
 
   private var controls: GlassPlaybackControls {
@@ -19,120 +23,247 @@ struct Player: View {
       duration: stream.duration, onScrubbing: { stream.scrub($0) })
   }
 
+  private var next: Title? { model.nextEpisode(after: title) }
+
+  private func advance(_ other: Title) {
+    stream.setPlaying(false)
+    stream.save(title, model: model)
+    showOptions = false
+    model.start(other)
+  }
+
+  private func toggle() {
+    guard stream.error == nil else { return }
+    feedback = 0
+    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { visible.toggle() }
+  }
+
+  private func jump(_ fraction: CGFloat) {
+    let amount = stream.jump(at: fraction)
+    guard amount != 0 else { return }
+    feedback = amount
+    feedbackID += 1
+  }
+
+  private func video(_ geo: GeometryProxy, fold: CGRect?) -> some View {
+    VideoSurface(player: stream.player, picture: picture)
+      .frame(height: fold.map { max(1, $0.minY) })
+      .overlay {
+        if visible {
+          LinearGradient(
+            colors: [.black.opacity(0.55), .clear, .black.opacity(0.12), .black.opacity(0.82)],
+            startPoint: .top, endPoint: .bottom)
+        }
+      }
+      .overlay(alignment: .bottom) {
+        if let text = stream.tracks.caption(at: stream.seconds) {
+          Text(text).font(.headline.weight(.semibold))
+            .multilineTextAlignment(.center).foregroundStyle(.white)
+            .padding(6).background(.black.opacity(0.75), in: .rect(cornerRadius: 5))
+            .padding(.horizontal, 22).padding(.bottom, visible && fold == nil ? 176 : 34)
+            .allowsHitTesting(false)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+      .contentShape(.rect)
+      .gesture(
+        SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { hit in
+          switch hit {
+          case .first(let point):
+            if let fold, point.location.y >= fold.minY { return }
+            let width =
+              geo.size.width
+              + (fold == nil ? geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing : 0)
+            jump(point.location.x / max(1, width))
+          case .second: toggle()
+          }
+        }
+      )
+      .ignoresSafeArea(edges: fold == nil ? .all : [])
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(visible ? "Hide controls" : "Show controls")
+      .accessibilityAddTraits(.isButton)
+      .accessibilityAction { toggle() }
+      .accessibilityAction(named: "Back 10 seconds") { jump(0.25) }
+      .accessibilityAction(named: "Forward 10 seconds") { jump(0.75) }
+  }
+
   var body: some View {
     GeometryReader { geo in
       let panels = Panels(geo)
+      let extend = canExtendPlayer(geo, divided: panels.vertical != nil || panels.horizontal != nil)
       ZStack {
-        Color.black.ignoresSafeArea()
-        VideoSurface(player: stream.player)
-          // In tabletop posture keep the whole picture above the physical fold.
-          // Resize the same AVPlayerLayer so rotating preserves the lease and time.
-          .ignoresSafeArea(edges: panels.horizontal == nil ? .all : [])
-          .frame(height: panels.horizontal.map { max(1, $0.minY) })
-          .overlay {
-            if visible {
-              LinearGradient(
-                colors: [.black.opacity(0.58), .clear, .black.opacity(0.62)],
-                startPoint: .top, endPoint: .bottom
-              ).ignoresSafeArea()
-            }
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-          .contentShape(.rect)
-          .onTapGesture {
-            guard stream.error == nil else { return }
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { visible.toggle() }
-          }
-          .accessibilityHidden(true)
+        video(geo, fold: panels.horizontal)
         if visible {
           if let split = panels.vertical {
             HStack(spacing: split.width) {
               VStack(alignment: .leading) {
-                header
+                exitButton
                 Spacer()
                 playOrReconnect.frame(maxWidth: .infinity)
                 Spacer()
-              }
-              .padding(22).frame(width: split.minX)
+              }.padding(20).frame(width: split.minX)
               VStack(alignment: .trailing) {
-                connectionButton
+                actions
                 Spacer()
-                controls.timeline.disabled(stream.loading || stream.error != nil)
-              }
-              .padding(22)
+                scrubber(short: false)
+              }.padding(20)
             }
           } else {
+            let short =
+              (panels.height - (panels.horizontal?.maxY ?? 0)) < 420 || type.isAccessibilitySize
             VStack(spacing: 0) {
               HStack {
-                header
+                exitButton
                 Spacer()
-                connectionButton
+                actions
               }
-              if let fold = panels.horizontal {
-                Spacer().frame(height: max(0, fold.maxY - 38))
+              if let gap = panels.horizontal { Spacer().frame(height: max(0, gap.maxY - 49)) }
+              Spacer(minLength: 4)
+              VStack(spacing: 0) {
+                playOrReconnect
+                if stream.error == nil {
+                  Spacer().frame(height: short ? 10 : min(74, panels.height * 0.09))
+                  scrubber(short: short)
+                }
               }
-              Spacer(minLength: 8)
-              playOrReconnect
-                .offset(x: (geo.safeAreaInsets.trailing - geo.safeAreaInsets.leading) / 2)
-              Spacer().frame(height: min(60, panels.height * 0.075))
-              controls.timeline
-                .disabled(stream.loading || stream.error != nil)
-                .frame(maxWidth: 640)
-                .offset(x: (geo.safeAreaInsets.trailing - geo.safeAreaInsets.leading) / 2)
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 17)
+              .frame(maxWidth: .infinity)
+              .padding(.leading, extend ? -geo.safeAreaInsets.leading : 0)
+              .padding(.trailing, extend ? -geo.safeAreaInsets.trailing : 0)
+            }.padding(.horizontal, 20).padding(.vertical, 18)
           }
-        } else {
-          Button("Show controls") { visible = true }
-            .buttonStyle(.plain).opacity(0.01)
+        }
+        if feedback != 0 {
+          let width = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
+          Image(systemName: feedback < 0 ? "gobackward.10" : "goforward.10")
+            .font(.system(size: 36, weight: .semibold)).frame(width: 82, height: 82)
+            .glassEffect(.regular, in: .circle)
+            .position(
+              x: width * (feedback < 0 ? 0.22 : 0.78) - geo.safeAreaInsets.leading,
+              y: (panels.horizontal?.minY ?? geo.size.height) * 0.48
+            )
+            .allowsHitTesting(false).accessibilityHidden(true)
+            .task(id: feedbackID) {
+              do { try await Task.sleep(for: .milliseconds(850)) } catch { return }
+              withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { feedback = 0 }
+            }
         }
       }
+      .frame(width: geo.size.width, height: geo.size.height)
+      .sheet(isPresented: $showOptions) {
+        PlaybackSheet(
+          space: DisplaySpace(geo), title: title, tracks: stream.tracks, next: next,
+          advance: advance)
+      }
     }
-    .sheet(isPresented: $connection) {
-      RouteSheet()
-    }
+    .onAppear { picture.model = model }
     .task(id: attempt) { await stream.run(title, model: model) }
-    .onChange(of: stream.error) { if stream.error != nil { visible = true } }
+    .onChange(of: model.restartOnReturn) {
+      guard let restart = model.restartOnReturn else { return }
+      model.restartOnReturn = nil
+      picture.returnToPlayer()
+      if restart { stream.seek(0) }
+      stream.setPlaying(true)
+    }
+    .onChange(of: stream.error) {
+      if stream.error != nil {
+        visible = true
+        picture.allowAutomatic(false)
+        picture.returnToPlayer()
+      }
+    }
     .onChange(of: stream.playing) {
       if !stream.playing {
         visible = true
         stream.save(title, model: model)
       }
     }
-    .onChange(of: phase) {
-      if phase != .active {
+    .onChange(of: stream.playing && !showOptions && !stream.loading, initial: true) { _, allow in
+      picture.allowAutomatic(allow)
+    }
+    .onChange(of: phase) { _, value in
+      picture.scene(value) {
         stream.setPlaying(false)
         stream.save(title, model: model)
       }
     }
-    .onChange(of: connection) {
-      if connection { stream.setPlaying(false) }
+    .onChange(of: picture.presenting) {
+      if !picture.presenting && phase == .background { stream.setPlaying(false) }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) {
+      event in
+      if event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        == AVAudioSession.InterruptionType.began.rawValue
+      {
+        stream.setPlaying(false)
+      }
+    }
+    .alert(
+      "Picture in Picture",
+      isPresented: Binding(
+        get: { picture.message != nil },
+        set: { if !$0 { picture.message = nil } })
+    ) {
+      Button("OK") {}
+    } message: {
+      Text(picture.message ?? "")
     }
     .onDisappear {
+      picture.detach()
       stream.setPlaying(false)
       stream.save(title, model: model)
     }
   }
 
-  private var header: some View {
-    HStack(spacing: 13) {
-      GlassIconButton("Close player", symbol: "xmark", size: 44) { model.playing = nil }
-      VStack(alignment: .leading, spacing: 1) {
-        Text(title.name).font(.headline).lineLimit(2)
-        Text(model.playbackFile == nil ? title.episode ?? title.year : "On this iPhone").font(
-          .caption.weight(.medium)
-        ).foregroundStyle(.secondary)
-      }
+  private var exitButton: some View {
+    GlassIconButton("Close player", symbol: "xmark", size: 46) { model.playing = nil }
+  }
+
+  private var actions: some View {
+    HStack(spacing: 12) {
+      GlassIconButton("Picture in Picture", symbol: "pip.enter", size: 46) { picture.enter() }
+        .opacity(picture.possible ? 1 : 0.6)
+        .accessibilityHint(
+          picture.possible ? "Continue watching in a floating window" : "Check availability")
+      GlassIconButton("Playback options", symbol: "ellipsis", size: 46) { showOptions = true }
     }
   }
 
-  @ViewBuilder private var connectionButton: some View {
-    if model.playbackFile == nil {
-      GlassIconButton(
-        "Player connection", symbol: model.route == .disconnected ? "wifi.slash" : "network",
-        size: 44
-      ) { connection = true }
+  private func scrubber(short: Bool) -> some View {
+    VStack(alignment: .leading, spacing: short ? 6 : 15) {
+      if stream.fraction >= 0.96, let next {
+        GlassIconButton("Next episode", symbol: "forward.end.fill", size: 46) { advance(next) }
+          .frame(maxWidth: .infinity, alignment: .trailing)
+      } else {
+        VStack(alignment: .leading, spacing: 5) {
+          Text(title.name).font(short ? .headline : .title.bold()).lineLimit(short ? 1 : 2)
+          if !short {
+            HStack(spacing: 7) {
+              if model.playbackFile != nil {
+                Image(systemName: "arrow.down.circle.fill").accessibilityLabel("On this iPhone")
+              }
+              Text(
+                [title.episode ?? title.year, title.episodeTitle ?? title.runtime].filter {
+                  !$0.isEmpty
+                }.joined(separator: "  ·  ")
+              )
+              .font(.subheadline.weight(.medium)).lineLimit(1)
+            }.foregroundStyle(.white.opacity(0.86))
+          }
+        }.shadow(color: .black.opacity(0.75), radius: 5).padding(.horizontal, 6)
+          .allowsHitTesting(false)
+      }
+      controls.timeline.disabled(stream.loading || stream.error != nil)
+    }.frame(maxWidth: .infinity)
+  }
+
+  func canExtendPlayer(_ g: GeometryProxy, divided: Bool) -> Bool {
+    guard #available(iOS 27.1, *), !divided,
+      g.size.height >= 480
+    else { return false }
+    // Keep the platform insets when a cutout runs into the lower controls.
+    return g.reservedRegions(kind: .occlusion).allSatisfy {
+      $0.frame.maxY + $0.margins.bottom < g.size.height * 0.4
     }
   }
 

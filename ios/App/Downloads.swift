@@ -301,6 +301,15 @@ final class Downloads {
         }
         try Task.checkCancellation()
         guard jobs[id]?.attempt == attempt else { return }
+        // Caption availability never changes the validity of the movie itself.
+        for code in Set(title.captions ?? []).intersection(["ita", "eng"]) {
+          if let file = try? await client.captions(title, language: code) {
+            try? Data(file.utf8).write(
+              to: stage.appending(path: "video." + code + ".vtt"), options: .atomic)
+          }
+          try Task.checkCancellation()
+          guard jobs[id]?.attempt == attempt else { return }
+        }
         let record = OfflineFile(title: title, size: current.total, hash: hash, saved: Date())
         try store.publish(record, from: stage)
         damaged.remove(id)

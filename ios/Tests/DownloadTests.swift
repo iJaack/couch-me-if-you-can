@@ -141,12 +141,18 @@ import XCTest
       XCTAssertEqual(dl.available, [title])
       cold.snapshot.progress[title.id] = ProgressMark(seconds: 9, duration: 45, date: Date())
       dl.unavailable(title)
+      if title.captions?.contains("ita") == true {
+        cold.snapshot.tracks = [title.trackKey: TrackPreferences(subtitles: "vtt-ita")]
+      }
       cold.start(title)
       XCTAssertEqual(cold.playbackFile, url)
       let playback = Playback()
       let run = Task { await playback.run(title, model: cold) }
       defer { run.cancel() }
       try await waitFor { playback.seconds > 9.2 }
+      if title.captions?.contains("ita") == true {
+        try await waitFor { playback.tracks.caption(at: 10) == "Il viaggio continua" }
+      }
       XCTAssertNil(playback.error)
       dl.update(.wifi)
       dl.update(.offline)

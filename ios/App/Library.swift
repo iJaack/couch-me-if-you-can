@@ -40,10 +40,15 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var rating: Int?
   var historyId: String?
   var watchedAt: Double?
+  var episodeTitle: String?
+  var aired: Bool?
+  var pinned: Bool?
+  var captions: [String]?
+  var offers: [String]?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
-    case trakt, score, rating, historyId, watchedAt
+    case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, captions, offers
     case episodeNumber = "episode"
     case yearNumber = "year"
     case minutes = "runtime"
@@ -114,6 +119,10 @@ struct Shelves: Codable, Sendable {
   var ready: [Title] = []
   var discover: [Title] = []
   var recommendations: [RecommendationGroup]?
+  var releases: [Title]?
+  var following: [String: Title]?
+  var capabilities: [String]?
+  var guide: [Channel]?
   var personalized: [String: [Title]]?
   var recommendedRows: [RecommendationRow] {
     let cards = Dictionary(uniqueKeysWithValues: discover.unique.map { ($0.id, $0) })
@@ -133,7 +142,10 @@ struct Shelves: Codable, Sendable {
     }
     return rows
   }
-  var all: [Title] { (up + library + ready + discover).unique }
+  var all: [Title] {
+    (up + library + ready + discover + (releases ?? [])
+      + (following?.sorted { $0.key < $1.key }.map(\.value) ?? [])).unique
+  }
   var featured: Title? { all.first(where: \.ready) ?? all.first }
 }
 
@@ -154,6 +166,7 @@ struct Snapshot: Codable {
   var importedAccount: String?
   var imports: [TraktEvent]?
   var conflicts: [TraktEvent]?
+  var tracks: [String: TrackPreferences]?
 }
 
 @Model
@@ -180,7 +193,20 @@ final class Screening {
     get { detailTab == tab }
     set { detailTab = newValue ? tab : nil }
   }
-  var playing: Title?
+  var inPicture = false
+  var restartOnReturn: Bool?
+  var showGuide = false
+  var pinChanges = Set<String>()
+  var pinErrors = [String: String]()
+  var confirmedPins = [String: Bool]()
+  var playing: Title? {
+    didSet {
+      if oldValue != playing {
+        inPicture = false
+        restartOnReturn = nil
+      }
+    }
+  }
   private(set) var playbackFile: URL?
   let downloads: Downloads
   var repairing = false
@@ -323,6 +349,7 @@ final class Screening {
       connectionError = nil
       downloads.reconcile(fresh.all, previous: shelves.all)
       snapshot.shelves = fresh
+      if pinChanges.isEmpty { confirmedPins.removeAll() }
       snapshot.updated = Date()
       let cards = fresh.all
       snapshot.saved = saved.map { old in
@@ -433,6 +460,11 @@ final class Screening {
 
   func start(_ title: Title, restart: Bool = false, streamOnly: Bool = false) {
     guard client != nil else { return }
+    if inPicture && playing == title {
+      // Return the active layer and player without opening a second session.
+      restartOnReturn = restart
+      return
+    }
     if !streamOnly && downloads.files[title.id] != nil {
       guard let url = downloads.localURL(title) else {
         downloads.panel = .manage(title)
@@ -462,6 +494,10 @@ final class Screening {
     defer { busy = false }
     requestID = UUID()
     playing = nil
+    confirmedPins.removeAll()
+    pinErrors.removeAll()
+    pinChanges.removeAll()
+    showGuide = false
     var localOnly = false
     do { try await client.disconnect() } catch HubError.expired {} catch { localOnly = true }
     do {
