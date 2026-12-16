@@ -9,6 +9,7 @@ struct Hero: View {
   let detailed: Bool
   let dismissible: Bool
   var bleed = EdgeInsets()
+  var headerLift: CGFloat = 0
   var compactActions = false
   var space = DisplaySpace()
   @State private var storage = false
@@ -41,6 +42,7 @@ struct Hero: View {
         GlassConnectionButton(status: model.route) { model.showConnection = true }
       }
       .padding(.top, dismissible ? 12 : 4)
+      .padding(.bottom, headerLift)
       Spacer(minLength: shortPanel ? 22 : (detailed && height > 460 ? 148 : 71))
       VStack(alignment: .leading, spacing: detailed && !shortPanel ? 17 : 12) {
         if detailed {
@@ -112,7 +114,7 @@ struct Hero: View {
       .padding(.bottom, shortPanel ? 12 : (detailed ? 29 : 5))
     }
     .padding(.horizontal, detailed ? 25 : 18)
-    .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+    .frame(maxWidth: .infinity, minHeight: height + headerLift, alignment: .leading)
     .sheet(isPresented: $storage) {
       StoragePanel(title: title, space: space, transfer: transfer)
     }
@@ -156,7 +158,7 @@ struct Hero: View {
       }
       .padding(.trailing, -bleed.trailing)
       .padding(.leading, -bleed.leading)
-      .padding(.top, -bleed.top)
+      .padding(.top, headerLift - bleed.top)
     }
     .id(title.id)
   }

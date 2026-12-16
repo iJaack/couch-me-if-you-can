@@ -17,8 +17,8 @@ final class DuoTests: XCTestCase {
     element.tap()
   }
 
-  func testCatalogue() throws {
-    #if targetEnvironment(simulator)
+  #if targetEnvironment(simulator)
+    private func launchFixture() throws {
       guard #available(iOS 27.1, *), XCUIDevice.shared.hinge != nil else {
         throw XCTSkip("Use an isolated iPhone Duo simulator.")
       }
@@ -34,6 +34,35 @@ final class DuoTests: XCTestCase {
         tap(code)
         code.typeText("012345ABCDEF\n")
       }
+    }
+
+    func testTabletopHomeConnection() throws {
+      try launchFixture()
+      let connection = app.buttons["Connection"].firstMatch
+      XCTAssertTrue(connection.waitForExistence(timeout: 10))
+      // Check the actual upper pane. The simulator may not expose a hinge angle.
+      let pane = app.scrollViews.containing(.button, identifier: "Connection").firstMatch
+      try XCTSkipUnless(
+        app.frame.height > app.frame.width && pane.exists && pane.frame.maxY < app.frame.midY,
+        "Half-open the Duo in portrait.")
+      XCTAssertTrue(connection.isHittable)
+      XCTAssertGreaterThanOrEqual(connection.frame.height, 44)
+      XCTAssertEqual(connection.frame.midY, 50, accuracy: 1)
+      let upNext = app.staticTexts["Up Next"].firstMatch
+      XCTAssertTrue(upNext.waitForExistence(timeout: 5))
+      XCTAssertGreaterThan(upNext.frame.minY, app.frame.midY)
+      let shelf = upNext.frame
+      tap(connection)
+      let done = app.buttons["Done"].firstMatch
+      tap(done)
+      XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+      XCTAssertEqual(upNext.frame, shelf)
+    }
+  #endif
+
+  func testCatalogue() throws {
+    #if targetEnvironment(simulator)
+      try launchFixture()
       tap(app.buttons["Discover"].firstMatch)
       XCTAssertTrue(app.staticTexts["Because you watched Severance"].waitForExistence(timeout: 6))
       tap(app.buttons["Silo"].firstMatch)

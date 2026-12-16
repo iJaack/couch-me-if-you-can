@@ -1,6 +1,8 @@
 # TV Hub for iPhone Duo
 
-TV Hub 0.1 (6) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+TV Hub 0.2 (7) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+
+On the Duo in tabletop mode, Home keeps the Tailscale button at the upper left beside the system status indicators. Tap it to check the connection. The title and playback controls stay above the hinge and the shelves or live guide stay below.
 
 ## Player
 
@@ -12,7 +14,7 @@ Open the ellipsis for audio, subtitles, AirPlay and the next playable episode. T
 
 ## Additional Mini features
 
-Build 6 works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
+The app works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
 
 With `extras.enabled` present, the guide reads the same `extras.json` schedule that the TV feed uses. The companion displays current programmes and leaves refreshes to the existing TV job. The guide works without a configured TV.
 
@@ -115,7 +117,7 @@ python3 Fixtures/fixture.py "$work/test.mp4" --downloads
 
 Add `--trakt` to exercise a synthetic account with two plays of the same episode, separate ratings, shared progress and a Watchlist. Restart without that flag for the original unlinked download and pairing scenarios. The synthetic account is held in memory and never connects to Trakt.
 
-For build 6 playback tests, generate two audio tracks and start the extended fixture in place of the simple one above.
+For playback tests, generate two audio tracks and start the extended fixture in place of the simple one above.
 
 ```sh
 ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=24 -f lavfi -i sine=frequency=440 -f lavfi -i sine=frequency=330 -t 42 -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=ita -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "$work/tracks.mp4"
@@ -130,6 +132,7 @@ Leave the fixture running in that terminal while testing. Only a simulator Debug
 - Run the TVHub test scheme for URL checks, shelf ordering, persistence, search cancellation, media playback, seeking, resume and revocation.
 - Use the fixture’s `--downloads` mode for the DownloadTests in both schemes. It paces full transfers and simulates missing media for Klaus, a denied request for Silo and an expired session for Blade Runner 2049. Range requests to the ordinary sample stay fast. Follow each `DOWNLOAD_POSE` line within five seconds on the isolated Duo. At `DOWNLOAD_FRAME` capture the indicated display at native resolution. Simulator Debug builds accept `TVHUB_TEST_PATH` values `wifi`, `cellular`, `both` and `off`. These simulate route decisions. They cannot verify carrier behavior.
 - Run TVHubDuo’s PairFlowTests on an isolated simulator to cover mock scanner input, approval, manual pairing and recovery with the loopback fixture. Run testConfirmationLayout again on the open display and in both half-open orientations. On a real phone also check the camera permission prompt, QR focus, cancellation and successful scan.
+- Run `DuoTests/testTabletopHomeConnection` in the TVHubDuo scheme with the isolated Duo half-open in portrait. Check that the connection sheet opens and closes without moving Up Next across the hinge.
 - Run `DuoTests/testCatalogue` in the TVHubDuo scheme on the open portrait display to check the status row, search, typed filters, paging, source actions, availability and recovery. The synthetic Dune search uses small pages so the test exercises continuation. The fixture accepts `--catalogue /path/to/catalogue.db` for additional local queries.
 - Run `DuoTests/testDuo` in the TVHubDuo scheme with the simulator initially closed in portrait. Follow the `DUO_POSE` lines in the test log, moving the hinge within six seconds. Apply the requested orientation within five seconds at each `DUO_ORIENTATION` line. At `DUO_FRAME`, capture the active display at native resolution. The cover and inner screens have different display IDs. Use the book frame for half-open landscape and the laptop frame for half-open portrait in Frames CLI.
 - Stop the fixture with Control-C and remove its temporary video after testing. Test data and the loopback address are excluded from the Release app.

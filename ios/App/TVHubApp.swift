@@ -159,7 +159,8 @@ private struct Browser: View {
             }
           } else if let fold = panels.horizontal {
             VStack(spacing: fold.height) {
-              preview(current, height: fold.minY).frame(height: fold.minY)
+              preview(current, height: fold.minY, bleed: geo.safeAreaInsets).frame(
+                height: fold.minY)
               guide
             }
           } else {
@@ -237,7 +238,7 @@ private struct Browser: View {
       feature(title, height: height, isSheet: false, bleed: bleed)
     } else {
       GlassConnectionButton(status: model.route) { model.showConnection = true }
-        .padding(.horizontal, 25).padding(.top, 4)
+        .padding(.horizontal, 25).padding(.top, 4 - Self.headerLift(bleed))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
   }
@@ -278,14 +279,18 @@ private struct Browser: View {
     _ title: Title, height: CGFloat, isSheet: Bool, bleed: EdgeInsets = EdgeInsets(),
     compactActions: Bool = false, space: DisplaySpace = DisplaySpace()
   ) -> some View {
-    ScrollView {
+    // Let the tabletop header use the free space beside the status cluster.
+    // Expand the scroll view too so the whole button still accepts taps.
+    let lift = isSheet ? 0 : Self.headerLift(bleed)
+    return ScrollView {
       Hero(
         title: title, height: height, detailed: true, dismissible: isSheet, bleed: bleed,
-        compactActions: compactActions, space: space)
+        headerLift: lift, compactActions: compactActions, space: space)
     }
     .scrollClipDisabled(space.sideRail)
     .scrollBounceBehavior(.basedOnSize)
     .scrollIndicators(.hidden)
+    .padding(.top, -lift)
     .id(title.id)
   }
 
