@@ -196,7 +196,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   font-size: 30px;
   letter-spacing: -.5px;
 }
-#viewer .wordmark img { width: 52px; height: 52px; margin-right: 13px; border-radius: 12px; }
+#viewer .wordmark::before { width: 52px; height: 52px; flex-basis: 52px; margin-right: 13px; border-radius: 12px; }
 #viewer .vtop time { margin-left: 24px; color: #eedfd4; font-size: 25px; }
 #viewer .dock {
   position: absolute;

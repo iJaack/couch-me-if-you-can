@@ -89,7 +89,7 @@ window.createViewer = function (api) {
   }
   function railHeight(){return section==='library'?614:384;}
   function brand(){
-    return '<strong class="wordmark"><img src="couch-icon.png" alt="">'+safeText(document.title)+'</strong>';
+    return '<strong class="wordmark">'+safeText(document.title)+'</strong>';
   }
   function top(extra) {
     return '<div class="vtop">'+brand()+extra+'<time></time></div>';
