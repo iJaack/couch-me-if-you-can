@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -199,6 +200,7 @@ def mux_audio(tracks):
 
 def select(item, streams):
     choices = []
+    preferred = item.get('preferred_language')
     for stream in streams:
         if not isinstance(stream, dict):
             continue
@@ -224,9 +226,12 @@ def select(item, streams):
         if length > SOURCE_LIMIT:
             continue
         avc = bool(re.search(r'(?i)(?:x264|h[. ]?264|avc)', name))
-        languages = len(audio_hints(label+' '+name))
+        hints = audio_hints(label+' '+name)
         multilingual = bool(re.search(r'(?i)\b(?:multi(?:lingual|audio)?|dual[ ._-]*audio)\b',name))
-        language_rank = 3 if languages==2 else 2 if multilingual else languages
+        language_rank = 3 if len(hints)==2 else 2 if multilingual else len(hints)
+        if preferred:
+            language_rank = (4 if hints=={preferred} and not multilingual else
+                             3 if preferred in hints else 2 if multilingual else int(not hints))
         if item['kind']=='movie':
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
             rank = (language_rank,digital,avc,int(peers[1]),int(quality[1]),-length)
@@ -308,9 +313,48 @@ def engine_ready(process, port, interrupted):
     raise Unavailable('streaming engine exited before accepting connections')
 
 
+def reuse_language(video, code, work, commit, interrupted, budget):
+    caption = cache_subtitles.sidecar(video,code)
+    if caption.is_symlink() or not caption.is_file():
+        return False
+    try:
+        _, audio, _, duration = probe(video)
+        tracks = [(track,lang) for track,lang in audio_plan(audio) if lang==code]
+        if not tracks or not cache_subtitles.valid(caption,duration):
+            return False
+        execute = lambda args:run(args,interrupted,30)
+        verify = cache_subtitles.sync_verifier(FFMPEG,video,[track for track,_ in tracks],duration,execute)
+        if verify is not None and not verify(caption,code):
+            return False
+        if not budget(video.stat().st_size + 1_000_000):
+            return False
+        with tempfile.TemporaryDirectory(prefix='language-',dir=work) as directory:
+            staged = Path(directory)/'ready.mp4'
+            sidecar = Path(directory)/(code+'.vtt')
+            shutil.copyfile(caption,sidecar)
+            args = [FFMPEG,'-nostdin','-v','error','-i',str(video),'-map','0:v:0','-c:v','copy',
+                    *mux_audio(tracks),'-movflags','+faststart',str(staged)]
+            if not run(args,interrupted,300):
+                return False
+            v, a, _, end = probe(staged)
+            if (not v or v['codec_name']!='h264' or abs(end-duration)>2
+                    or [audio_language(track) for track in a]!=[code]
+                    or not 0<staged.stat().st_size<=SOURCE_LIMIT
+                    or not all(decode_sample(staged,p,interrupted) for p in (5,int(end)-8))):
+                return False
+            if commit(staged,{code:sidecar},end):
+                return True
+            raise Interrupted()
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        pass
+    return False
+
+
 def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
+    preferred = item.get('preferred_language')
+    codes = (preferred,) if preferred else cache_subtitles.CODES
     if film and not movie_runtime(runtime):
         raise Unavailable('Missing feature runtime')
     media_id = item['imdb']
@@ -332,7 +376,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
         alternative_tried = False
         for position, choice in enumerate([*choices, None]):
             fallback = choice is None
-            if saved and (fallback or choice[0][0]<2 or alternative_tried):
+            if saved and (fallback or (not preferred and choice[0][0]<2) or alternative_tried):
                 break
             if fallback:
                 if fastest_partial is None:
@@ -423,6 +467,8 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
             try:
                 video, audio, subtitles, duration = probe(raw)
                 tracks=audio_plan(audio)
+                if preferred:
+                    tracks=[(track,code) for track,code in tracks if code==preferred]
                 if not video or not tracks or not 240 < duration < 18000:
                     continue
                 if film and not matches_movie_runtime(runtime,duration):
@@ -455,14 +501,18 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                         break
                 else:
                     bilingual = set(labels)==set(cache_subtitles.CODES)
-                    if saved and not bilingual:
+                    if saved and not preferred and not bilingual:
                         break
                     execute = lambda args:run(args,interrupted,30)
                     verify = cache_subtitles.sync_verifier(FFMPEG,staged,a,end,execute)
-                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute,verify)
+                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute,verify,codes=codes)
                     captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute,verify))
                     remaining = choices[position+1:]
-                    if not bilingual and any(candidate[0][0]>=2 for candidate in remaining):
+                    if preferred and saved and preferred not in captions:
+                        break
+                    try_alternative = (preferred not in captions and bool(remaining) if preferred else
+                                       not bilingual and any(candidate[0][0]>=2 for candidate in remaining))
+                    if try_alternative:
                         held = trial/'playable.mp4'
                         staged.replace(held)
                         held_captions = {}

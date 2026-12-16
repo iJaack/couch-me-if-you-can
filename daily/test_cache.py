@@ -160,6 +160,46 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
         commit.assert_called_once()
 
+    def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
+        engine = MagicMock()
+        engine.__enter__.return_value.poll.return_value = 0
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        english = dict(index=1,codec_name='aac',tags={'language':'eng'})
+        italian = dict(index=2,codec_name='aac',tags={'language':'ita'})
+        track = dict(index=3,codec_name='subrip',tags={'language':'ita'})
+        commit = Mock(return_value=True)
+        ffmpeg = []
+        def run(args, interrupted, timeout):
+            if args[0] == media.FFMPEG:
+                ffmpeg.append(args)
+                Path(args[-1]).write_bytes(b'validated fixture')
+            else:
+                with Path(args[-2]).open('wb') as output:
+                    output.truncate(30_000_000)
+            return True
+
+        item = dict(CURRENT,preferred_language='ita')
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'select',return_value=[
+                ((4,),'a'*40,0,50_000_000),((3,),'b'*40,0,50_000_000)]))
+            stack.enter_context(patch.object(media.socket,'socket'))
+            stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
+            stack.enter_context(patch.object(media,'engine_ready'))
+            stack.enter_context(patch.object(media,'run',side_effect=run))
+            stack.enter_context(patch.object(media,'probe',side_effect=[
+                (video,[english],[],1200),(video,[english,italian],[track],1200),(video,[italian],[],1200)]))
+            stack.enter_context(patch.object(media,'decode_sample',return_value=True))
+            extract = stack.enter_context(patch.object(subtitles,'extract',return_value={'ita':self.root/'ita.vtt'}))
+            media.acquire(item,'fixture',self.root,commit,lambda:False,
+                          lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
+        self.assertEqual(len(ffmpeg),1)
+        self.assertIn('0:2',ffmpeg[0])
+        self.assertNotIn('0:1',ffmpeg[0])
+        self.assertEqual(extract.call_args.kwargs['codes'],('ita',))
+        commit.assert_called_once()
+        self.assertEqual(set(commit.call_args.args[1]),{'ita'})
+
     def test_audio_alternative_keeps_playable_copy_when_it_fails(self):
         first, alternative = 'a'*40, 'b'*40
         engine = MagicMock()
@@ -203,6 +243,48 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.task(),CURRENT)
         self.complete(CURRENT)
         self.assertEqual(self.cache.task(),FILM_ITEM)
+
+    def test_future_language_persists_and_only_replaces_idle_upcoming_episodes(self):
+        second = dict(policy.episode(SHOW,2,13),aired=True)
+        self.sync()
+        self.complete(CURRENT)
+        self.sync(hot=[NEXT,second])
+        self.complete(NEXT)
+        identity, session = NEXT['id'], 'letto-play-1'
+        old = subtitles.sidecar(self.cache.file(identity),'eng')
+        old.write_text('old cut')
+        self.assertTrue(self.cache.set_future_language(CURRENT['id'],'ita'))
+        self.assertFalse(self.cache.set_future_language(FILM_ITEM['id'],'ita'))
+        self.assertFalse(self.cache.set_future_language(CURRENT['id'],'fra'))
+
+        self.cache = policy.State(self.cache.path,self.cache.media,lambda:self.now)
+        self.assertEqual(self.cache.public()['futureLanguages'],{'12':'ita'})
+        self.assertIsNone(self.cache.future_language(CURRENT['id']))
+        self.assertTrue(self.cache.claim(identity,session,'start'))
+        self.assertEqual(self.cache.task()['id'],second['id'])
+        self.assertEqual(self.cache.task()['preferred_language'],'ita')
+        self.assertTrue(self.cache.claim(identity,session,'stop'))
+
+        task = self.cache.take()
+        self.assertEqual(task['id'],identity)
+        self.assertEqual(task['preferred_language'],'ita')
+        self.assertTrue(self.cache.set_future_language(CURRENT['id'],'eng'))
+        staged = self.root/'preferred.mp4'
+        staged.write_bytes(b'validated preferred file')
+        self.assertFalse(self.cache.commit(identity,staged,language='ita',signature=task['cache_signature']))
+        self.assertTrue(old.exists())
+        self.cache.finish(identity,3600,language='ita')
+        task = self.cache.take()
+        self.assertEqual(task['preferred_language'],'eng')
+        self.assertTrue(self.cache.claim(identity,session,'start'))
+        self.assertFalse(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
+        self.assertTrue(old.exists())
+        self.assertTrue(self.cache.claim(identity,session,'stop'))
+        self.assertTrue(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
+        self.assertFalse(old.exists())
+        self.assertEqual(self.cache.file(identity).read_bytes(),b'validated preferred file')
+        self.cache.finish(identity,language='eng')
+        self.assertEqual(self.cache.task()['id'],second['id'])
 
     def test_existing_off_queue_video_gets_full_grace_and_expires_after_restart(self):
         self.sync()
@@ -708,6 +790,14 @@ class MediaCache(unittest.TestCase):
         entries=[dict(name='Torrentio 720p',title='👤 20 💾 412 MB',infoHash=str(i)*40,
                       fileIdx=0,behaviorHints=dict(filename=label)) for i,label in enumerate(labels,1)]
         self.assertEqual([x[1] for x in media.select(CURRENT,entries)],['3'*40,'2'*40,'1'*40])
+
+    def test_preferred_audio_routes_ahead_of_bilingual_sources(self):
+        labels = ['ENG','MULTI','ITA.ENG','ITA']
+        entries = [dict(name='Torrentio 720p',title='👤 20 💾 412 MB',infoHash=str(i)*40,
+                        fileIdx=0,behaviorHints=dict(filename=f'Example.S02E11.720p.{tag}.mkv'))
+                   for i,tag in enumerate(labels,1)]
+        choices = media.select(dict(CURRENT,preferred_language='ita'),entries)
+        self.assertEqual([x[1] for x in choices],['4'*40,'3'*40,'2'*40,'1'*40])
 
     def test_missing_caption_checks_episode_frame_rate_and_host(self):
         source = self.root/'raw.mkv'

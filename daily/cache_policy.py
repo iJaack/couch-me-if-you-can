@@ -213,6 +213,7 @@ class State:
         for code in cache_subtitles.CODES:
             cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
         self.movie_checks.pop(identity,None)
+        self.db.get('language_versions',{}).pop(identity,None)
 
     def expire_off_queue(self, keep, now):
         previous=self.db.get('off_queue_since',{})
@@ -260,14 +261,67 @@ class State:
                 and self.db['items'][i].get('imdb')
                 and (not i.startswith('m-') or movie_runtime(self.db['items'][i].get('runtime')))]
 
+    def future_language(self, identity):
+        if not identity.startswith('e-'):
+            return None
+        show, season, episode = map(int,identity.split('-')[1:])
+        saved = self.db.get('future_languages',{}).get(str(show))
+        if saved and (season,episode)>tuple(saved['after']):
+            return saved['language']
+        return None
+
+    def set_future_language(self, identity, code):
+        if code not in cache_subtitles.CODES:
+            return False
+        with self.wake:
+            item = self.db['items'].get(identity,{})
+            if item.get('kind')!='series':
+                return False
+            show = str(item['trakt'])
+            preferences = self.db.setdefault('future_languages',{})
+            saved = preferences.get(show)
+            if saved and saved['language']==code:
+                return True
+            retries = self.db['retry']
+            self.db['retry']={key:value for key,value in retries.items() if not key.startswith('e-'+show+'-')}
+            preferences[show]={'language':code,'after':[item['season'],item['episode']]}
+            try:
+                self.persist()
+            except OSError:
+                self.db['retry']=retries
+                if saved is None:
+                    preferences.pop(show)
+                else:
+                    preferences[show]=saved
+                raise
+            self.wake.notify_all()
+            return True
+
+    def replacement(self, identity, signature, code):
+        # Only upcoming episodes are eligible for replacement. Keep their old
+        # files playable until the new source is complete and no lease is live.
+        if not code or (identity not in self.db['hot'] and identity not in self.db['up']):
+            return False
+        return (identity not in self.live() and
+                self.db.get('language_versions',{}).get(identity)!=[list(signature),code])
+
+    def record_language(self, identity, signature, code):
+        self.db.setdefault('language_versions',{})[identity]=[list(signature),code]
+
     def task(self, prefer_movies=False):
         with self.lock:
             ordered = self.ordered()
             if prefer_movies:
                 ordered.sort(key=lambda i: self.db['items'][i]['kind'] != 'movie')
             for i in ordered:
-                if i not in self.downloads and not self.file_signature(i) and abs(self.db['retry'].get(i,0))<=self.now():
-                    return self.db['items'][i].copy()
+                if i in self.downloads or abs(self.db['retry'].get(i,0))>self.now():
+                    continue
+                signature, code = self.file_signature(i), self.future_language(i)
+                if not signature or self.replacement(i,signature,code):
+                    item = self.db['items'][i].copy()
+                    if code:
+                        item.update(preferred_language=code,cache_signature=signature)
+                    return item
 
     def take(self, prefer_movies=False):
         with self.lock:
@@ -276,25 +330,35 @@ class State:
                 self.downloads[item['id']] = 0
             return item
 
-    def should_stop(self, identity, prioritize_next=True):
+    def should_stop(self, identity, prioritize_next=True, *, language=None, signature=None):
         with self.lock:
-            if identity not in self.ordered():
+            if (identity not in self.ordered() or self.future_language(identity)!=language
+                    or self.file_signature(identity)!=signature
+                    or (signature and not self.replacement(identity,signature,language))):
                 return True
             if not prioritize_next or identity in self.db['hot']:
                 return False
             todo = self.task()
             return bool(todo and todo['id']!=identity and todo['id'] in self.db['hot'])
 
-    def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None):
+    def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None, *,
+               language=None, signature=None):
         with self.lock, cache_subtitles.media_lock(self.media):
             film = identity.startswith('m-')
             runtime = self.db['items'].get(identity,{}).get('runtime')
-            if self.should_stop(identity, prioritize_next) or self.file_signature(identity):
+            if self.should_stop(identity,prioritize_next,language=language,signature=signature):
                 return False
             if film and (duration is None or not matches_movie_runtime(runtime,duration)):
                 return False
             video = self.file(identity)
+            if signature:
+                # The old captions describe the old cut. Remove them before
+                # publishing the new video so readers cannot mix editions.
+                for code in cache_subtitles.CODES:
+                    cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
             os.replace(staged,video)
+            if language:
+                self.record_language(identity,self.file_signature(identity),language)
             if film:
                 self.movie_checks[identity] = self.file_signature(identity),runtime
                 self.movie_repairs.discard(identity)
@@ -439,10 +503,10 @@ class State:
                                   if not receipt.get('confirmed') or self.now()-receipt['at']<7*86400}
             self.persist()
 
-    def finish(self, identity, retry=0):
+    def finish(self, identity, retry=0, *, language=None):
         with self.lock:
             self.downloads.pop(identity,None)
-            if retry and identity in self.db['items']:
+            if retry and identity in self.db['items'] and self.future_language(identity)==language:
                 self.db['retry'][identity]=(self.now()+abs(retry))*(1 if retry>0 else -1)
             else:
                 self.db['retry'].pop(identity,None)
@@ -492,11 +556,13 @@ class State:
             resume={identity:entry['point'] for identity,entry in self.db.get('resume',{}).items()
                     if 'point' in entry and statuses.get(identity,{}).get('status')=='Ready'}
             return dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
-                        items=statuses,next=successors,resume=resume)
+                        items=statuses,next=successors,resume=resume,
+                        futureLanguages={show:saved['language'] for show,saved
+                                         in self.db.get('future_languages',{}).items()})
 
-    def budget(self, temporary_bytes, outputs, work):
+    def budget(self, temporary_bytes, outputs, work, extra=0):
         cached=sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())
-        return cached+outputs*SOURCE_LIMIT<=CAP and shutil.disk_usage(work).free-temporary_bytes>=FREE
+        return cached+outputs*SOURCE_LIMIT+extra<=CAP and shutil.disk_usage(work).free-temporary_bytes>=FREE
 
     def download_budget(self, identity, incoming, work):
         with self.lock:
@@ -504,8 +570,14 @@ class State:
             if incoming:
                 reservations[identity]=incoming
             # A committed video already counts toward cached bytes until its worker finishes.
-            outputs=sum(not self.file_signature(key) for key in reservations)
-            if not self.budget(sum(reservations.values()),outputs,work):
+            outputs, growth = 0, 0
+            for key in reservations:
+                signature = self.file_signature(key)
+                if not signature:
+                    outputs += 1
+                elif self.replacement(key,signature,self.future_language(key)):
+                    growth += max(0,SOURCE_LIMIT-signature[1])
+            if not self.budget(sum(reservations.values()),outputs,work,extra=growth):
                 return False
             if incoming:
                 self.downloads[identity] = incoming

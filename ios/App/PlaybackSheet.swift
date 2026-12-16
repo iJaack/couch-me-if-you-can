@@ -66,24 +66,55 @@ struct PlaybackSheet: View {
   let next: Title?
   let advance: (Title) -> Void
   @State private var menu: TrackKind?
+  @State private var futureEpisodes = false
+  @State private var savingLanguage = false
+  @State private var languageError = false
   @State private var connection = false
   @State private var output =
     AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "iPhone"
 
+  private var showID: String? {
+    guard title.id.hasPrefix("e-"), title.episode != nil, model.client != nil,
+      model.shelves.futureLanguages != nil
+    else { return nil }
+    return title.id.split(separator: "-").dropFirst().first.map(String.init)
+  }
+
+  private var futureLanguage: String? {
+    guard let showID else { return nil }
+    return model.shelves.futureLanguages?[showID]
+  }
+
+  private var panelTitle: String {
+    if futureEpisodes { return "Future episodes" }
+    if let menu { return menu == .audio ? "Audio" : "Subtitles" }
+    return "Playback"
+  }
+
   var body: some View {
+    let showingChoices = futureEpisodes || menu != nil
     MediaPanel(
-      space: space, title: menu == nil ? "Playback" : menu == .audio ? "Audio" : "Subtitles",
-      height: menu == nil ? (next == nil ? 245 : 342) : 371,
-      back: menu == nil ? nil : { menu = nil }
+      space: space, title: panelTitle,
+      height: showingChoices ? 371 : (next == nil ? 245 : 342) + (showID == nil ? 0 : 66),
+      back: showingChoices ? {
+        menu = nil
+        futureEpisodes = false
+      } : nil
     ) {
-      if menu == nil && model.playbackFile == nil {
+      if !showingChoices && model.playbackFile == nil {
         GlassIconButton(
           "Player connection", symbol: model.route == .disconnected ? "wifi.slash" : "network",
           size: 44
         ) { connection = true }
       }
     } content: {
-      if let menu { choices(menu) } else { overview }
+      if futureEpisodes {
+        futureChoices
+      } else if let menu {
+        choices(menu)
+      } else {
+        overview
+      }
     }
     .sheet(isPresented: $connection) { RouteSheet() }
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
@@ -104,6 +135,20 @@ struct PlaybackSheet: View {
           RoutePicker().frame(width: 46, height: 40)
           Text(output).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, minHeight: 88).panelSurface()
+      }
+      if showID != nil {
+        Button {
+          futureEpisodes = true
+        } label: {
+          HStack(spacing: 13) {
+            Text("Future episodes").font(.subheadline.weight(.semibold))
+            Spacer()
+            if let futureLanguage {
+              Text(futureLanguage == "ita" ? "Italian" : "English").foregroundStyle(.secondary)
+            }
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+          }.padding(.horizontal, 17).frame(minHeight: 54).contentShape(.rect).panelSurface()
+        }.buttonStyle(.plain)
       }
       if let next {
         Text("Next episode").font(.headline)
@@ -133,6 +178,45 @@ struct PlaybackSheet: View {
         Text("This copy has no selectable subtitles.").font(.footnote).foregroundStyle(.secondary)
       }
     }
+  }
+
+  @ViewBuilder private var futureChoices: some View {
+    VStack(spacing: 0) {
+      futureChoice("Italian", code: "ita")
+      Divider().padding(.leading, 17)
+      futureChoice("English", code: "eng")
+    }.panelSurface()
+    .disabled(savingLanguage)
+    if languageError {
+      Text("Couldn’t save on the Mini. Try again.")
+        .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 9)
+    }
+  }
+
+  private func futureChoice(_ label: String, code: String) -> some View {
+    let selected = futureLanguage == code
+    return Button {
+      guard !savingLanguage, let client = model.client, let showID else { return }
+      savingLanguage = true
+      languageError = false
+      Task {
+        defer { savingLanguage = false }
+        do {
+          try await client.setFutureLanguage(code, for: title)
+          guard client.pairing == model.client?.pairing else { return }
+          model.snapshot.shelves.futureLanguages?[showID] = code
+          model.persist()
+        } catch {
+          if client.pairing == model.client?.pairing { languageError = true }
+        }
+      }
+    } label: {
+      HStack {
+        Text(label)
+        Spacer()
+        if selected { Image(systemName: "checkmark").fontWeight(.semibold) }
+      }.padding(.horizontal, 17).frame(minHeight: 54).contentShape(.rect)
+    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
   }
 
   private func option(_ kind: TrackKind, _ label: String, _ symbol: String) -> some View {

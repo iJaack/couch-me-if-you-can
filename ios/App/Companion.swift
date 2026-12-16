@@ -253,6 +253,13 @@ struct Companion: Sendable {
     guard result.pinned == pinned else { throw HubError.invalid }
   }
 
+  func setFutureLanguage(_ language: String, for title: Title) async throws {
+    struct Confirmation: Decodable { let language: String }
+    let result: Confirmation = try await request(
+      "future-language", body: ["id": title.id, "language": language])
+    guard result.language == language else { throw HubError.invalid }
+  }
+
   func providers(_ title: Title) async throws -> [Provider] {
     guard let trakt = title.trakt else { throw HubError.unavailable }
     struct Availability: Decodable {

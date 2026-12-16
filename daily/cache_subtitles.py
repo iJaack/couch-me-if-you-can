@@ -162,14 +162,14 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
     return verify
 
 
-def extract(ffmpeg, source, work, tracks, duration, execute, verify=None):
+def extract(ffmpeg, source, work, tracks, duration, execute, verify=None, *, codes=CODES):
     results = {}
     def rank(track):
         flags = track.get('disposition') or {}
         return bool(flags.get('forced')),not flags.get('default')
     for track in sorted(tracks,key=rank):
         code = language((track.get('tags') or {}).get('language'))
-        if not code or code in results or track['codec_name'] not in TEXT_CODECS:
+        if code not in codes or code in results or track['codec_name'] not in TEXT_CODECS:
             continue
         out = work/(code+'.vtt')
         try:
@@ -215,7 +215,8 @@ def fetch(host, path):
 
 
 def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None):
-    missing = set(CODES) - set(existing)
+    code = item.get('preferred_language')
+    missing = set((code,) if code else CODES) - set(existing)
     if not missing:
         return {}
     imdb, kind = item.get('imdb'), item.get('kind')

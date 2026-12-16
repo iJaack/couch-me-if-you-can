@@ -230,8 +230,11 @@ class Service:
         if not isinstance(data,dict):
             return False
         identity,session,action = (data.get(k) for k in ('id','session','action'))
-        if (not isinstance(identity,str) or not policy.ID.fullmatch(identity) or
-                not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
+        if not isinstance(identity,str) or not policy.ID.fullmatch(identity):
+            return False
+        if action=='future-language':
+            return self.state.set_future_language(identity,data.get('language'))
+        if (not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
                 action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
             return False
         if action=='checkpoint':
@@ -337,15 +340,26 @@ class Service:
                     self.state.wake.wait(30)
                     continue
             identity=item['id']
+            language, signature = item.get('preferred_language'),item.get('cache_signature')
+
             def interrupted():
-                return (self.stop.is_set() or not self.trakt_ok.is_set()
-                        or self.state.should_stop(identity,prioritize_next))
+                return (self.stop.is_set() or not self.trakt_ok.is_set() or
+                        self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
+
+            def commit(path,captions,duration):
+                return self.state.commit(identity,path,prioritize_next,captions,duration,
+                                         language=language,signature=signature)
+
+            def budget(size):
+                return self.state.download_budget(identity,size,self.work)
+
             retry = 0
             try:
                 print('Cache download',identity,'port',ports[0],flush=True)
-                cache_media.acquire(item,self.addon,self.work,
-                    lambda path,captions,duration:self.state.commit(identity,path,prioritize_next,captions,duration),interrupted,
-                    lambda size:self.state.download_budget(identity,size,self.work),ports,self.download_rates)
+                reused = signature and cache_media.reuse_language(
+                    self.state.file(identity),language,self.work,commit,interrupted,budget)
+                if not reused:
+                    cache_media.acquire(item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
@@ -359,7 +373,7 @@ class Service:
             else:
                 print('Cache ready',identity,flush=True)
             finally:
-                self.state.finish(identity,retry)
+                self.state.finish(identity,retry,language=language)
 
     def handler(self):
         service=self
