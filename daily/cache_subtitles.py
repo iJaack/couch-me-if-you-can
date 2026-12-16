@@ -2,15 +2,20 @@
 
 import argparse
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 import fcntl
 from fractions import Fraction
+from html import unescape
 from http.client import HTTPSConnection, HTTPException
 import json
+import os
 from pathlib import Path
 import re
+from statistics import median
 import struct
 import subprocess
 import tempfile
+import unicodedata
 from urllib.parse import urlencode, urlsplit
 
 
@@ -61,7 +66,103 @@ def conversion(ffmpeg, source, output, stream, source_format=None):
             '-map',stream,'-c:s','webvtt','-fs',str(MAX_BYTES),'-f','webvtt',str(output)]
 
 
-def extract(ffmpeg, source, work, tracks, duration, execute):
+def words(text):
+    plain = re.sub(r'<[^>]+>|\[[^]]+\]|\([^)]*\)', ' ', text)
+    normalized = unicodedata.normalize('NFKC', unescape(plain)).casefold().replace('’', "'")
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", normalized)
+
+
+def cue_words(path):
+    content = path.read_text(encoding='utf-8-sig')
+    cues = []
+    for block in re.split(r'\n[ \t]*\n',content):
+        cue = CUE.search(block)
+        if cue:
+            cues.append((seconds(cue[1]),words(block[cue.end():])))
+    return cues
+
+
+def sample_offset(cues, heard, start, duration):
+    # Match sustained dialogue, then compare the start of each anchored cue.
+    # A wider cue window lets us identify timing errors instead of losing matches.
+    expected = [(word, position, index) for position, tokens in cues
+                if start-30 <= position <= start+duration+30 and tokens
+                for index, word in enumerate(tokens)]
+    matcher = SequenceMatcher(
+        None, [word for word, _ in heard], [word for word, _, _ in expected], autojunk=False)
+    offsets = []
+    for a,b,n in matcher.get_matching_blocks():
+        if n < 5:
+            continue
+        offsets.extend(heard[a+i][1] - position for i,(_,position,index) in enumerate(expected[b:b+n])
+                       if index == 0 and start+.5 < heard[a+i][1] < start+duration-.5)
+    if len(offsets) < 3:
+        return None
+    return median(offsets)
+
+
+def synchronized(path, samples):
+    if not samples:
+        return False
+    cues = cue_words(path)
+    matched = [(start, offset) for start, duration, heard in samples
+               if (offset := sample_offset(cues, heard, start, duration)) is not None]
+    return (len(matched) >= 3 and matched[-1][0] - matched[0][0] >= samples[-1][0]*.45
+            and all(abs(offset) <= 1.0 for _,offset in matched))
+
+
+def sync_verifier(ffmpeg, video, audio, duration, execute):
+    """Return a per-video validator using a locally provisioned Whisper model."""
+    model = os.environ.get('LETTO_CAPTION_MODEL')
+    if not model:
+        return None
+    whisper = '/opt/homebrew/bin/mlx_whisper'
+    if not Path(whisper).is_file() or not Path(model).is_dir():
+        return lambda _path, _code: False
+    track_indices = {language((track.get('tags') or {}).get('language')): track['index']
+                     for track in audio}
+    language_options = {'eng':'en','ita':'it'}
+    transcribed = {}
+
+    def sample_audio(code):
+        samples = []
+        if code not in track_indices:
+            return samples
+        with tempfile.TemporaryDirectory(prefix='.caption-samples-',dir=video.parent) as temp:
+            folder = Path(temp)
+            wave = folder/'dialogue.wav'
+            transcript = wave.with_suffix('.json')
+            length = 32
+            for fraction in (.12,.28,.46,.64,.82,.92):
+                start = round(min(duration-length,duration*fraction))
+                heard = []
+                samples.append((start,length,heard))
+                if not execute([ffmpeg,'-nostdin','-v','error','-y','-ss',str(start),'-i',str(video),
+                                '-map',f'0:{track_indices[code]}','-t',str(length),
+                                '-ac','1','-ar','16000',str(wave)]):
+                    continue
+                transcript.unlink(missing_ok=True)
+                if not execute([whisper,str(wave),'--model',model,'--language',language_options[code],
+                                '--word-timestamps','True','--output-dir',str(folder),
+                                '--output-format','json','--verbose','False']):
+                    continue
+                try:
+                    segments = json.loads(transcript.read_text())['segments']
+                    heard.extend([(word, start+float(entry['start'])) for segment in segments
+                                  for entry in segment.get('words',[]) for word in words(entry['word'])])
+                except (OSError,ValueError,TypeError,KeyError):
+                    continue
+        return samples
+
+    def verify(path, code):
+        if code not in transcribed:
+            transcribed[code] = sample_audio(code)
+        return synchronized(path,transcribed[code])
+
+    return verify
+
+
+def extract(ffmpeg, source, work, tracks, duration, execute, verify=None):
     results = {}
     def rank(track):
         flags = track.get('disposition') or {}
@@ -72,7 +173,8 @@ def extract(ffmpeg, source, work, tracks, duration, execute):
             continue
         out = work/(code+'.vtt')
         try:
-            if execute(conversion(ffmpeg,source,out,f"0:{track['index']}")) and valid(out,duration):
+            if (execute(conversion(ffmpeg,source,out,f"0:{track['index']}")) and valid(out,duration)
+                    and (verify is None or verify(out,code))):
                 results[code] = out
         except (OSError,ValueError):
             continue
@@ -112,7 +214,7 @@ def fetch(host, path):
     return b''
 
 
-def find_missing(ffmpeg, source, work, item, video, duration, existing, execute):
+def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None):
     missing = set(CODES) - set(existing)
     if not missing:
         return {}
@@ -167,7 +269,8 @@ def find_missing(ffmpeg, source, work, item, video, duration, existing, execute)
             original.write_bytes(body)
             if execute(conversion(ffmpeg,original,output,'0:s:0','srt')) and valid(output,duration):
                 cues = CUE.findall(output.read_text(encoding='utf-8-sig'))
-                if seconds(cues[0][0])<duration*.25 and seconds(cues[-1][1])>duration*.65:
+                if (seconds(cues[0][0])<duration*.25 and seconds(cues[-1][1])>duration*.65
+                        and (verify is None or verify(output,code))):
                     found[code] = output
         except (OSError,ValueError):
             continue

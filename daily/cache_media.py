@@ -458,8 +458,9 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                     if saved and not bilingual:
                         break
                     execute = lambda args:run(args,interrupted,30)
-                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute)
-                    captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute))
+                    verify = cache_subtitles.sync_verifier(FFMPEG,staged,a,end,execute)
+                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute,verify)
+                    captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute,verify))
                     remaining = choices[position+1:]
                     if not bilingual and any(candidate[0][0]>=2 for candidate in remaining):
                         held = trial/'playable.mp4'

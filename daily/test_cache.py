@@ -729,6 +729,39 @@ class MediaCache(unittest.TestCase):
         self.assertIn(f'/subtitles/series/{CURRENT["imdb"]}:2:11/videoHash=0000000000020000',fetch.call_args_list[0].args[1])
         self.assertEqual(fetch.call_args_list[1].args,(subtitles.CAPTION_HOST,'/verified.srt'))
 
+    def test_caption_sync_needs_dialogue_across_the_video_and_rejects_cut_drift(self):
+        caption = self.root/'checked.vtt'
+        dialogue = [
+            'Did you remember to pack the sleeping bag?',
+            'I left it beside the old wooden cabinet.',
+            'We can pick it up after breakfast.',
+            'Are we still meeting at the train station?',
+            'The west entrance should be open at noon.',
+            'Please tell the others to wait there.',
+            'What are we going to cook tonight?',
+            'There are some fresh carrots in the pantry.',
+            'I will bring the bread from the bakery.',
+        ]
+        starts = (100,360,760)
+        samples = []
+        for i,start in enumerate(starts):
+            heard = [(word,start+3+j*5) for j,line in enumerate(dialogue[i*3:i*3+3])
+                     for word in subtitles.words(line)]
+            samples.append((start,32,heard))
+        def write_captions(shifts):
+            lines = ['WEBVTT','']
+            for i,(start,shift) in enumerate(zip(starts,shifts)):
+                for j,line in enumerate(dialogue[i*3:i*3+3]):
+                    at = start+3+j*5+shift
+                    stamp = lambda s: f'{s//3600:02d}:{s//60%60:02d}:{s%60:02d}.000'
+                    lines.extend([f'{stamp(at)} --> {stamp(at+3)}',line,''])
+            caption.write_text('\n'.join(lines))
+        write_captions((0,0,0))
+        self.assertTrue(subtitles.synchronized(caption,samples))
+        self.assertFalse(subtitles.synchronized(caption,[samples[0],(360,32,[]),(760,32,[])]))
+        write_captions((0,4,8))
+        self.assertFalse(subtitles.synchronized(caption,samples))
+
     def test_audio_keeps_both_requested_main_tracks(self):
         english=dict(index=1,codec_name='ac3',tags={'language':'en-US'},disposition={'default':1})
         italian=dict(index=2,codec_name='aac',tags={'language':'ita'})

@@ -93,6 +93,8 @@ The first preview includes the standalone Home app, the optional Corner IPK, and
 
 A general-purpose companion setup guide for Trakt authorization, the cache directory, and optional source adapters is still in development.
 
+On Apple silicon, the cache worker can verify subtitle timing against dialogue in the final MP4. Install MLX Whisper at `/opt/homebrew/bin/mlx_whisper` and set `LETTO_CAPTION_MODEL` in the worker's environment to the absolute path of a local Whisper model directory. With verification enabled, captions need enough matching dialogue at multiple points in the episode. The worker tries alternate captions when a candidate fails and keeps the video playable without captions if it cannot verify a match. Audio samples and transcripts are temporary and stay on the Mini.
+
 ## Publishing a release
 
 GitHub Actions runs the backend checks and builds the public IPKs on pull requests and pushes to `main`. To publish a ready build, set the version in `daily/app/appinfo.json`, push the tested commit, and push a matching tag such as `v1.2.21`. The tag workflow verifies the version, rebuilds both public IPKs and publishes them with `SHA256SUMS.txt` as the latest GitHub release.
