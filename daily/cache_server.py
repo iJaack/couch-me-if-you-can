@@ -166,16 +166,21 @@ class Service:
                 if (episode and now-30*60<=trakt_api.stamp(record.get('paused_at'))<=now
                         and 0 < float(record['progress']) < 100 and episode['season']>0):
                     viewing.append(policy.episode(record['show'],episode['season'],episode['number']))
-            hot = []
+            immediate, following = {}, {}
             successors = {}
             for current in viewing:
-                if current['trakt'] in excluded:
+                if current['trakt'] in excluded or current['id'] in successors:
                     continue
                 seasons = self.details_for(get,f"/shows/{current['trakt']}/seasons?extended=episodes,full")
                 item = policy.next_episode(current,seasons,now)
                 if item:
-                    hot.append(item)
+                    immediate[item['id']] = item
                     successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
+                    second = policy.next_episode(item,seasons,now)
+                    if second:
+                        following[second['id']] = second
+            # Give every viewer their next episode before any second episode.
+            hot = list((immediate | following).values())
             # Complete history reads are mandatory before any deletion.
             watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}
             all_items = {**before,**{x['id']:x for x in episodes+hot},**saved_shows}
@@ -225,8 +230,11 @@ class Service:
         if not isinstance(data,dict):
             return False
         identity,session,action = (data.get(k) for k in ('id','session','action'))
-        if (not isinstance(identity,str) or not policy.ID.fullmatch(identity) or
-                not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
+        if not isinstance(identity,str) or not policy.ID.fullmatch(identity):
+            return False
+        if action=='future-language':
+            return self.state.set_future_language(identity,data.get('language'))
+        if (not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
                 action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
             return False
         if action=='checkpoint':
@@ -332,15 +340,26 @@ class Service:
                     self.state.wake.wait(30)
                     continue
             identity=item['id']
+            language, signature = item.get('preferred_language'),item.get('cache_signature')
+
             def interrupted():
-                return (self.stop.is_set() or not self.trakt_ok.is_set()
-                        or self.state.should_stop(identity,prioritize_next))
+                return (self.stop.is_set() or not self.trakt_ok.is_set() or
+                        self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
+
+            def commit(path,captions,duration):
+                return self.state.commit(identity,path,prioritize_next,captions,duration,
+                                         language=language,signature=signature)
+
+            def budget(size):
+                return self.state.download_budget(identity,size,self.work)
+
             retry = 0
             try:
                 print('Cache download',identity,'port',ports[0],flush=True)
-                cache_media.acquire(item,self.addon,self.work,
-                    lambda path,captions,duration:self.state.commit(identity,path,prioritize_next,captions,duration),interrupted,
-                    lambda size:self.state.download_budget(identity,size,self.work),ports,self.download_rates)
+                reused = signature and cache_media.reuse_language(
+                    self.state.file(identity),language,self.work,commit,interrupted,budget)
+                if not reused:
+                    cache_media.acquire(item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
@@ -354,7 +373,7 @@ class Service:
             else:
                 print('Cache ready',identity,flush=True)
             finally:
-                self.state.finish(identity,retry)
+                self.state.finish(identity,retry,language=language)
 
     def handler(self):
         service=self

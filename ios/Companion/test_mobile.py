@@ -172,6 +172,16 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(self.send("disconnect",{"confirm":True})[0],200)
         self.assertEqual(self.backend.events[-1][2],"stop")
 
+    def test_future_language_requires_a_pairing_and_a_valid_episode_choice(self):
+        payload = dict(id="e-2-2-1",language="ita")
+        self.assertEqual(self.send("future-language",payload)[0],401)
+        self.pair()
+        self.assertEqual(self.send("future-language",dict(payload,id="m-2"))[0],400)
+        self.assertEqual(self.send("future-language",dict(payload,language="fra"))[0],400)
+        status, reply, _ = self.send("future-language",payload)
+        self.assertEqual((status,reply),(200,{"language":"ita"}))
+        self.assertEqual(self.backend.events[-1],("event",dict(payload,action="future-language")))
+
     def test_no_other_controls(self):
         self.pair()
         self.assertEqual(self.send("home")[0],404)
@@ -194,10 +204,12 @@ class TestMobile(unittest.TestCase):
         store(f/"media-cache/state.json",dict(items={"e-2-2-3":dict(name="Two",season=2,episode=3,secret="private")}))
         b=Companion(f)
         b.call=lambda x: dict(up={"two|2|3|Two":"e-2-2-3"},films=[dict(id="m-1",name="Film")],
-                              items={"e-2-2-3":dict(status="Ready"),"m-1":dict(status="Queued")})
+                              items={"e-2-2-3":dict(status="Ready"),"m-1":dict(status="Queued")},
+                              futureLanguages={"2":"eng"})
         data=b.library()
         self.assertEqual([x["name"] for x in data["up"]],["Two","First"])
         self.assertEqual(data["up"][0]["status"],"Ready")
+        self.assertEqual(data["futureLanguages"],{"2":"eng"})
         self.assertEqual(data["library"][0]["status"],"Queued")
         self.assertEqual(data["discover"][0]["synopsis"],"hi")
         self.assertNotIn("private",json.dumps(data))

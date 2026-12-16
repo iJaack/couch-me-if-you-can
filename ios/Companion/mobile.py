@@ -238,7 +238,8 @@ class Companion:
                 following[key]=row(value,value["id"])
         return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
-                    capabilities=["guide","providers","retention","captions"])
+                    capabilities=["guide","providers","retention","captions"],
+                    futureLanguages=public.get("futureLanguages"))
 
     def catalogue_cards(self,results):
         # Match only trusted IDs. A film and a remake can have the same title.
@@ -458,6 +459,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.backend.keep(identity,data["pinned"]):
                     return self.reply(200,dict(pinned=data["pinned"]))
                 return self.reply(409)
+            if u.path=="/v1/future-language":
+                identity, language = data.get("id"),data.get("language")
+                if (not isinstance(identity,str) or not identity.startswith("e-")
+                        or not MEDIA.fullmatch(identity) or language not in ("ita","eng")):
+                    return self.reply(400)
+                saved=self.server.backend.call("event",dict(id=identity,language=language,action="future-language"))
+                return self.reply(200,dict(language=language)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/television":
                 result=self.server.backend.rooms.command(key,data)
                 return self.reply(200,result) if result else self.reply(409)

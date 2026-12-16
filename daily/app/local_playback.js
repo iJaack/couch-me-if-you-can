@@ -44,7 +44,16 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<button type="button" class="playerNext" hidden>' + window.lettoIcon('next') + '</button>' +
     '<span class="playerNextLabel" hidden></span>' +
     '</div></div><section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
-  panel.querySelector('h2').textContent = title;
+  var episodeIdentity = /^(e-[1-9]\d*)-([1-9]\d*)-([1-9]\d*)$/.exec(cacheId||'');
+  var heading = panel.querySelector('h2');
+  heading.textContent = title;
+  if (episodeIdentity) {
+    var episodeLabel = document.createElement('span');
+    episodeLabel.className = 'playerEpisode';
+    episodeLabel.textContent = 'S' + episodeIdentity[2] + ' E' + episodeIdentity[3];
+    heading.appendChild(document.createTextNode(' '));
+    heading.appendChild(episodeLabel);
+  }
   panel.querySelector('.playerBrand').textContent = document.title;
   document.body.appendChild(panel);
   var video = panel.querySelector('video');
@@ -74,8 +83,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
   var resume = window.lettoResume;
   var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
-  var titleKey = /^(e-[1-9]\d*)-[1-9]\d*-[1-9]\d*$/.exec(cacheId||'');
-  var tracksKey = titleKey ? titleKey[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
+  var tracksKey = episodeIdentity ? episodeIdentity[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
   var preferences = {}, restoredAudio = false;
   if(tracksKey){
     tracksKey='letto.tracks.v1.'+tracksKey;
@@ -250,16 +258,22 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     button.setAttribute('aria-pressed',String(selected));
     button.textContent = label;
     button.dataset.trackGroup=group;
-    button.onclick = function () {
-      action();
+    function confirm() {
+      if(!button.isConnected)return;
       Array.prototype.forEach.call(menu.querySelectorAll('[data-track-group="'+group+'"]'),function(track){
         track.setAttribute('aria-pressed',String(track===button));
       });
+    }
+    button.onclick = function () {
+      if (action(confirm)!==false) confirm();
       button.focus();
     };
     menu.appendChild(button);
     return button;
   }
+
+  var future=episodeActions&&episodeActions.future;
+  var savingFuture=false;
 
   function openMenu() {
     menu.textContent = '';
@@ -290,6 +304,33 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       var note = document.createElement('p');
       note.textContent = 'No subtitles available';
       menu.appendChild(note);
+    }
+    if (future) {
+      section('Future episodes');
+      var status = document.createElement('p');
+      status.setAttribute('role','status');
+      [{code:'ita',label:'Italian'},{code:'eng',label:'English'}].forEach(function(entry){
+        option(entry.label,future.current()===entry.code,'future',function(confirm){
+          if (savingFuture) return false;
+          savingFuture=true;
+          status.textContent='Saving…';
+          future.save(entry.code,function(ok){
+            savingFuture=false;
+            if(ok)confirm();
+            status.textContent=ok?'':'Couldn’t save. Try again.';
+            // The menu might have been reopened while the request was in flight.
+            var rows=menu.querySelectorAll('[data-track-group="future"]');
+            if(!status.isConnected && rows.length===2){
+              rows[0].setAttribute('aria-pressed',String(future.current()==='ita'));
+              rows[1].setAttribute('aria-pressed',String(future.current()==='eng'));
+              menu.querySelector('[data-future-status]').textContent=status.textContent;
+            }
+          });
+          return false;
+        });
+      });
+      status.dataset.futureStatus='';
+      menu.appendChild(status);
     }
     menu.hidden = false;
     languages.setAttribute('aria-expanded','true');

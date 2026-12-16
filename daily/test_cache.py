@@ -160,6 +160,46 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
         commit.assert_called_once()
 
+    def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
+        engine = MagicMock()
+        engine.__enter__.return_value.poll.return_value = 0
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        english = dict(index=1,codec_name='aac',tags={'language':'eng'})
+        italian = dict(index=2,codec_name='aac',tags={'language':'ita'})
+        track = dict(index=3,codec_name='subrip',tags={'language':'ita'})
+        commit = Mock(return_value=True)
+        ffmpeg = []
+        def run(args, interrupted, timeout):
+            if args[0] == media.FFMPEG:
+                ffmpeg.append(args)
+                Path(args[-1]).write_bytes(b'validated fixture')
+            else:
+                with Path(args[-2]).open('wb') as output:
+                    output.truncate(30_000_000)
+            return True
+
+        item = dict(CURRENT,preferred_language='ita')
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'select',return_value=[
+                ((4,),'a'*40,0,50_000_000),((3,),'b'*40,0,50_000_000)]))
+            stack.enter_context(patch.object(media.socket,'socket'))
+            stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
+            stack.enter_context(patch.object(media,'engine_ready'))
+            stack.enter_context(patch.object(media,'run',side_effect=run))
+            stack.enter_context(patch.object(media,'probe',side_effect=[
+                (video,[english],[],1200),(video,[english,italian],[track],1200),(video,[italian],[],1200)]))
+            stack.enter_context(patch.object(media,'decode_sample',return_value=True))
+            extract = stack.enter_context(patch.object(subtitles,'extract',return_value={'ita':self.root/'ita.vtt'}))
+            media.acquire(item,'fixture',self.root,commit,lambda:False,
+                          lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
+        self.assertEqual(len(ffmpeg),1)
+        self.assertIn('0:2',ffmpeg[0])
+        self.assertNotIn('0:1',ffmpeg[0])
+        self.assertEqual(extract.call_args.kwargs['codes'],('ita',))
+        commit.assert_called_once()
+        self.assertEqual(set(commit.call_args.args[1]),{'ita'})
+
     def test_audio_alternative_keeps_playable_copy_when_it_fails(self):
         first, alternative = 'a'*40, 'b'*40
         engine = MagicMock()
@@ -203,6 +243,48 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.task(),CURRENT)
         self.complete(CURRENT)
         self.assertEqual(self.cache.task(),FILM_ITEM)
+
+    def test_future_language_persists_and_only_replaces_idle_upcoming_episodes(self):
+        second = dict(policy.episode(SHOW,2,13),aired=True)
+        self.sync()
+        self.complete(CURRENT)
+        self.sync(hot=[NEXT,second])
+        self.complete(NEXT)
+        identity, session = NEXT['id'], 'letto-play-1'
+        old = subtitles.sidecar(self.cache.file(identity),'eng')
+        old.write_text('old cut')
+        self.assertTrue(self.cache.set_future_language(CURRENT['id'],'ita'))
+        self.assertFalse(self.cache.set_future_language(FILM_ITEM['id'],'ita'))
+        self.assertFalse(self.cache.set_future_language(CURRENT['id'],'fra'))
+
+        self.cache = policy.State(self.cache.path,self.cache.media,lambda:self.now)
+        self.assertEqual(self.cache.public()['futureLanguages'],{'12':'ita'})
+        self.assertIsNone(self.cache.future_language(CURRENT['id']))
+        self.assertTrue(self.cache.claim(identity,session,'start'))
+        self.assertEqual(self.cache.task()['id'],second['id'])
+        self.assertEqual(self.cache.task()['preferred_language'],'ita')
+        self.assertTrue(self.cache.claim(identity,session,'stop'))
+
+        task = self.cache.take()
+        self.assertEqual(task['id'],identity)
+        self.assertEqual(task['preferred_language'],'ita')
+        self.assertTrue(self.cache.set_future_language(CURRENT['id'],'eng'))
+        staged = self.root/'preferred.mp4'
+        staged.write_bytes(b'validated preferred file')
+        self.assertFalse(self.cache.commit(identity,staged,language='ita',signature=task['cache_signature']))
+        self.assertTrue(old.exists())
+        self.cache.finish(identity,3600,language='ita')
+        task = self.cache.take()
+        self.assertEqual(task['preferred_language'],'eng')
+        self.assertTrue(self.cache.claim(identity,session,'start'))
+        self.assertFalse(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
+        self.assertTrue(old.exists())
+        self.assertTrue(self.cache.claim(identity,session,'stop'))
+        self.assertTrue(self.cache.commit(identity,staged,language='eng',signature=task['cache_signature']))
+        self.assertFalse(old.exists())
+        self.assertEqual(self.cache.file(identity).read_bytes(),b'validated preferred file')
+        self.cache.finish(identity,language='eng')
+        self.assertEqual(self.cache.task()['id'],second['id'])
 
     def test_existing_off_queue_video_gets_full_grace_and_expires_after_restart(self):
         self.sync()
@@ -321,6 +403,58 @@ class MediaCache(unittest.TestCase):
         self.complete(NEXT)
         self.assertEqual(self.cache.public()['next'][identity]['id'],target)
         self.assertEqual(self.cache.public()['next'][identity]['status'],'Ready')
+
+    def test_prefetch_two_per_show_with_immediate_successors_first(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state=self.cache
+        self.sync()
+        self.complete(CURRENT)
+        self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
+        other=dict(title='Other',ids=dict(trakt=13,imdb='tt7654321',slug='other'))
+        def ep(season,number):
+            return dict(season=season,number=number,first_aired='2026-12-01')
+        # A local session and its Trakt pause describe the same episode.
+        playback=[dict(show=show,episode=ep(2,11),progress=20,paused_at='2026-12-14T11:50:00Z')
+                  for show in (SHOW,other)]
+        seasons=[dict(number=3,episodes=[ep(3,1),ep(3,2)]),dict(number=2,episodes=[ep(2,12)])]
+        def get(path):
+            route=path.split('?')[0]
+            if route=='/sync/playback/episodes':return playback
+            if route.endswith('/seasons'):return seasons
+            if route.endswith('/progress/watched'):return {}
+            if route.startswith(('/users/hidden/','/sync/watchlist/','/sync/watched/')):return []
+            self.fail(path)
+
+        with patch.object(svc,'reader',return_value=get), patch('cache_server.time.time',return_value=NOW):
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            expected=['e-12-2-12','e-13-2-12','e-12-3-1','e-13-3-1']
+            self.assertEqual(self.cache.db['hot'],expected)
+            self.assertEqual(self.cache.take(),NEXT)
+            self.cache.finish(NEXT['id'],retry=3600)
+            self.assertEqual(self.cache.take()['id'],expected[1])
+            self.assertEqual(self.cache.take()['id'],expected[2])
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
+            self.cache.finish(expected[1])
+            self.cache.finish(expected[2])
+            self.complete(NEXT)
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
+            self.assertEqual(self.cache.task()['id'],expected[1])
+            # Do not jump over an unaired episode to get a second download.
+            seasons[0]['episodes'][0]['first_aired']='2027-01-01'
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            self.assertEqual(self.cache.db['hot'],expected[:2])
+            # Move forward one episode, with only the local session remaining.
+            playback.clear()
+            seasons[0]['episodes'][0]['first_aired']='2026-12-01'
+            self.assertTrue(self.cache.claim(CURRENT['id'],'tv','stop'))
+            self.assertTrue(self.cache.claim(NEXT['id'],'tv','start'))
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],['e-12-3-1','e-12-3-2'])
+            self.assertEqual(self.cache.public()['next'][NEXT['id']]['id'],'e-12-3-1')
 
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
@@ -657,6 +791,14 @@ class MediaCache(unittest.TestCase):
                       fileIdx=0,behaviorHints=dict(filename=label)) for i,label in enumerate(labels,1)]
         self.assertEqual([x[1] for x in media.select(CURRENT,entries)],['3'*40,'2'*40,'1'*40])
 
+    def test_preferred_audio_routes_ahead_of_bilingual_sources(self):
+        labels = ['ENG','MULTI','ITA.ENG','ITA']
+        entries = [dict(name='Torrentio 720p',title='👤 20 💾 412 MB',infoHash=str(i)*40,
+                        fileIdx=0,behaviorHints=dict(filename=f'Example.S02E11.720p.{tag}.mkv'))
+                   for i,tag in enumerate(labels,1)]
+        choices = media.select(dict(CURRENT,preferred_language='ita'),entries)
+        self.assertEqual([x[1] for x in choices],['4'*40,'3'*40,'2'*40,'1'*40])
+
     def test_missing_caption_checks_episode_frame_rate_and_host(self):
         source = self.root/'raw.mkv'
         source.write_bytes(bytes(131072))
@@ -676,6 +818,39 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(fetch.call_count,2)
         self.assertIn(f'/subtitles/series/{CURRENT["imdb"]}:2:11/videoHash=0000000000020000',fetch.call_args_list[0].args[1])
         self.assertEqual(fetch.call_args_list[1].args,(subtitles.CAPTION_HOST,'/verified.srt'))
+
+    def test_caption_sync_needs_dialogue_across_the_video_and_rejects_cut_drift(self):
+        caption = self.root/'checked.vtt'
+        dialogue = [
+            'Did you remember to pack the sleeping bag?',
+            'I left it beside the old wooden cabinet.',
+            'We can pick it up after breakfast.',
+            'Are we still meeting at the train station?',
+            'The west entrance should be open at noon.',
+            'Please tell the others to wait there.',
+            'What are we going to cook tonight?',
+            'There are some fresh carrots in the pantry.',
+            'I will bring the bread from the bakery.',
+        ]
+        starts = (100,360,760)
+        samples = []
+        for i,start in enumerate(starts):
+            heard = [(word,start+3+j*5) for j,line in enumerate(dialogue[i*3:i*3+3])
+                     for word in subtitles.words(line)]
+            samples.append((start,32,heard))
+        def write_captions(shifts):
+            lines = ['WEBVTT','']
+            for i,(start,shift) in enumerate(zip(starts,shifts)):
+                for j,line in enumerate(dialogue[i*3:i*3+3]):
+                    at = start+3+j*5+shift
+                    stamp = lambda s: f'{s//3600:02d}:{s//60%60:02d}:{s%60:02d}.000'
+                    lines.extend([f'{stamp(at)} --> {stamp(at+3)}',line,''])
+            caption.write_text('\n'.join(lines))
+        write_captions((0,0,0))
+        self.assertTrue(subtitles.synchronized(caption,samples))
+        self.assertFalse(subtitles.synchronized(caption,[samples[0],(360,32,[]),(760,32,[])]))
+        write_captions((0,4,8))
+        self.assertFalse(subtitles.synchronized(caption,samples))
 
     def test_audio_keeps_both_requested_main_tracks(self):
         english=dict(index=1,codec_name='ac3',tags={'language':'en-US'},disposition={'default':1})

@@ -153,6 +153,16 @@ window.lettoCache = (function () {
       if(!reply||!reply.ok){fallback();return;}
       if(replace&&!replace()) {event(data.id,'stop',null,session);return;}
       var heartbeat=setInterval(function(){event(data.id,'heartbeat',null,session);},25000);
+      var show=/^e-([1-9][0-9]*)-/.exec(data.id);
+      var future=show&&view.futureLanguages ? {
+        current:function(){return view&&view.futureLanguages&&view.futureLanguages[show[1]];},
+        save:function(code,done){
+          request('POST','event',{id:data.id,action:'future-language',language:code},function(reply){
+            if(reply&&reply.ok&&view&&view.futureLanguages)view.futureLanguages[show[1]]=code;
+            done(!!(reply&&reply.ok));
+          });
+        }
+      } : null;
       window.openLettoLocalPlayer(item.name,media,function(replaced){
         clearInterval(heartbeat);
         if(pending[session])release[session]=true;
@@ -161,7 +171,7 @@ window.lettoCache = (function () {
       },fallback,data.subtitles.map(function(code){
         return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
       }),data.id,{
-        resume:reply.resume,
+        resume:reply.resume, future:future,
         activity:function(op,position,duration){
           if(!shared||!window.lettoTrakt||!window.lettoTrakt.enabled())return;
           if(op!=='finish'&&!(position>=0&&position<duration&&duration<=86400))return;
