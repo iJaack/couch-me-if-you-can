@@ -22,8 +22,14 @@ STATIONS = {1: "Rai 1", 2: "Rai 2", 3: "Rai 3", 4: "Rete 4", 5: "Canale 5", 6: "
 
 def guide(feed, now):
     rows = []
+    listings = feed.get("guide")
+    if not isinstance(listings, dict):
+        return rows
     for number, name in STATIONS.items():
-        for entry in feed.get("guide", {}).get(str(number), [])[:80]:
+        entries = listings.get(str(number))
+        if not isinstance(entries, list):
+            continue
+        for entry in entries[:80]:
             if (isinstance(entry, list) and len(entry) == 3 and type(entry[0]) is int
                     and type(entry[1]) is int and entry[0] <= now < entry[1]
                     and isinstance(entry[2], str)):

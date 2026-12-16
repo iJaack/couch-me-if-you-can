@@ -181,6 +181,16 @@ class Companion:
     def library(self):
         public=self.call("state")
         feed=read(self.base/"daily.json")
+        # TV delivery adds the guide in memory. The persisted daily feed on
+        # the Mini only contains the shelves, even after a successful refresh.
+        guide_feed=feed
+        if (self.base/"extras.enabled").is_file():
+            try:
+                extras=read(self.base/"extras.json")
+                if isinstance(extras,dict) and isinstance(extras.get("guide"),dict):
+                    guide_feed=extras
+            except (OSError,ValueError):
+                pass  # An optional cache must never block the library.
         items=self.items()
         def row(data,identity):
             info={**data,**items.get(identity,{})}
@@ -227,7 +237,7 @@ class Companion:
             if value.get("status")=="Ready" and value["id"] in items:
                 following[key]=row(value,value["id"])
         return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
-                    releases=releases,following=following,guide=living_room.guide(feed,time.time()),
+                    releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
                     capabilities=["guide","providers","retention","captions"])
 
     def catalogue_cards(self,results):

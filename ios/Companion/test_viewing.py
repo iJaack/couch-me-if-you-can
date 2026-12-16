@@ -22,6 +22,26 @@ class ViewingTests(unittest.TestCase):
         self.assertEqual([row["program"] for row in living_room.guide(feed, 4)], ["Now"])
         self.assertEqual(living_room.guide(feed, 15), [])
 
+    def test_library_uses_the_same_guide_as_tv_without_mutating_the_feed(self):
+        self.backend.call = Mock(return_value={"items": {}, "up": {}})
+        self.backend.items = Mock(return_value={})
+        daily = self.base / "daily.json"
+        extras = self.base / "extras.json"
+        daily.write_text("{}")
+        extras.write_text(json.dumps({"guide": {"1": [[1, 100, "On TV"]]}}))
+        with patch("mobile.time.time", return_value=42):
+            self.assertEqual(self.backend.library()["guide"], [])
+            (self.base / "extras.enabled").touch()
+            self.assertEqual([r["program"] for r in self.backend.library()["guide"]], ["On TV"])
+            self.assertEqual(daily.read_text(), "{}")
+            for bad in ("{", "[]", '{"guide": {"1": null}}', '{"guide": 1}'):
+                extras.write_text(bad)
+                self.assertEqual(self.backend.library()["guide"], [])
+            extras.unlink()
+            self.assertEqual(self.backend.library()["guide"], [])
+            daily.write_text(json.dumps({"guide": {"1": [[1, 100, "Inline"]]}}))
+            self.assertEqual(self.backend.library()["guide"][0]["program"], "Inline")
+
     def test_availability_uses_id_and_category(self):
         self.backend.call = Mock(return_value={"titles": [
             {"trakt": 12, "type": "movie", "offers": ["prime"]},

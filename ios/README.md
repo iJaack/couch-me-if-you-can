@@ -14,6 +14,8 @@ Open the ellipsis for audio, subtitles, AirPlay and the next playable episode. T
 
 Build 6 works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
 
+With `extras.enabled` present, the guide reads the same `extras.json` schedule that the TV feed uses. The companion displays current programmes and leaves refreshes to the existing TV job. The guide works without a configured TV.
+
 TV controls are optional. No targets are configured by default. To enable them, an operator can put a private `mobile-rooms.json` beside `daily.json` on the Mini. Use an existing webOS CLI configuration for that user. The example uses a fictitious alias. Supply the absolute path to the installed `ares-launch`, registered aliases, installed apps, valid ports and actual tuner channel IDs. Omit unsupported actions.
 
 ```json
