@@ -121,10 +121,18 @@ struct Pairing: Codable, Equatable, Sendable {
     return url
   }
 
+  private static var keyAccount: String {
+    #if os(macOS)
+    "mac"
+    #else
+    "mobile"
+    #endif
+  }
+
   private static let key: [String: String] = [
     kSecClass as String: kSecClassGenericPassword as String,
     kSecAttrService as String: "me.jaack.tvhub.companion",
-    kSecAttrAccount as String: "mobile",
+    kSecAttrAccount as String: keyAccount,
   ]
 
   static func current() throws -> Pairing? {
@@ -142,7 +150,9 @@ struct Pairing: Codable, Equatable, Sendable {
 
   func store(replacing: Bool = false) throws {
     var record: [String: Any] = Self.key
+    #if os(iOS)
     record[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    #endif
     record[kSecValueData as String] = try JSONEncoder().encode(self)
     if replacing {
       guard

@@ -149,7 +149,10 @@ private struct RatingEditor: View {
           }
         }.padding(20)
       }
-      .navigationTitle("Your rating").navigationBarTitleDisplayMode(.inline)
+      .navigationTitle("Your rating")
+    #if os(iOS)
+      .navigationBarTitleDisplayMode(.inline)
+    #endif
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
@@ -270,7 +273,10 @@ struct ImportSaves: View {
         }
         Button("Keep on iPhone") { finish() }
       }
-      .navigationTitle("Review saves").navigationBarTitleDisplayMode(.inline)
+      .navigationTitle("Review saves")
+    #if os(iOS)
+      .navigationBarTitleDisplayMode(.inline)
+    #endif
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
@@ -351,7 +357,10 @@ struct SyncReview: View {
             }
           }
         }
-      }.navigationTitle("Trakt").navigationBarTitleDisplayMode(.inline)
+      }.navigationTitle("Trakt")
+    #if os(iOS)
+      .navigationBarTitleDisplayMode(.inline)
+    #endif
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
     }
   }

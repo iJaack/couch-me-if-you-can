@@ -60,7 +60,9 @@ struct DownloadSheet: View {
       }
       .scrollBounceBehavior(.basedOnSize)
       .navigationTitle(library ? "Downloads" : "TV Hub")
+    #if os(iOS)
       .navigationBarTitleDisplayMode(library ? .large : .inline)
+    #endif
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Close downloads", systemImage: "xmark") { downloads.panel = nil }
@@ -68,7 +70,9 @@ struct DownloadSheet: View {
       }
     }
     .presentationDetents(library || type.isAccessibilitySize ? [.large] : [.medium, .large])
+    #if os(iOS)
     .presentationDragIndicator(.visible)
+    #endif
   }
 
   @ViewBuilder private var list: some View {

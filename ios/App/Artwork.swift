@@ -2,6 +2,12 @@ import NukeUI
 import SwiftUI
 import Vision
 
+#if os(macOS)
+private typealias PlatformImage = NSImage
+#else
+private typealias PlatformImage = UIImage
+#endif
+
 /// Serialize Vision work off the main actor and remember only the decision.
 private actor PosterReader {
   static let shared = PosterReader()
@@ -72,7 +78,7 @@ struct Artwork: View {
       LazyImage(url: source) { state in
         if let image = state.imageContainer?.image {
           if kind == .logo {
-            Image(uiImage: image).renderingMode(.template).resizable().scaledToFit()
+            displayImage(image).renderingMode(.template).resizable().scaledToFit()
               .foregroundStyle(.white).shadow(color: .black.opacity(0.35), radius: 5, y: 1)
           } else if kind == .poster, let source, image.size.width < image.size.height {
             portrait(image, source: source, size: size)
@@ -80,7 +86,7 @@ struct Artwork: View {
             photo(image, size: size, needsTitle: kind == .poster)
           }
         } else if kind != .logo, let jpeg = title.jpeg, let data = Data(base64Encoded: jpeg),
-          let image = UIImage(data: data)
+          let image = PlatformImage(data: data)
         {
           // The companion's inline JPEGs are landscape stills.
           photo(image, size: size, needsTitle: kind == .poster)
@@ -108,7 +114,7 @@ struct Artwork: View {
     .accessibilityHidden(kind != .logo)
   }
 
-  private func portrait(_ image: UIImage, source: URL, size: CGSize) -> some View {
+  private func portrait(_ image: PlatformImage, source: URL, size: CGSize) -> some View {
     Group {
       if unlettered == source, let alternate = metaHub(.background) {
         // Prefer a clean still if the poster lettering was inconclusive.
@@ -120,7 +126,12 @@ struct Artwork: View {
       }
     }
     .task(id: source, priority: .utility) {
-      guard let cg = image.cgImage,
+      #if os(macOS)
+      let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+      #else
+      let pixels = image.cgImage
+      #endif
+      guard let cg = pixels,
         let printed = try? await PosterReader.shared.hasTitle(cg, at: source, name: title.name),
         !Task.isCancelled
       else { return }
@@ -128,8 +139,16 @@ struct Artwork: View {
     }
   }
 
-  private func photo(_ image: UIImage, size: CGSize, needsTitle: Bool) -> some View {
-    Image(uiImage: image).resizable().scaledToFill()
+  private func displayImage(_ image: PlatformImage) -> Image {
+    #if os(macOS)
+    Image(nsImage: image)
+    #else
+    Image(uiImage: image)
+    #endif
+  }
+
+  private func photo(_ image: PlatformImage, size: CGSize, needsTitle: Bool) -> some View {
+    displayImage(image).resizable().scaledToFill()
       .frame(width: size.width, height: size.height).clipped()
       .overlay(alignment: .bottom) {
         if needsTitle {

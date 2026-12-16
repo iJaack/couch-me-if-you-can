@@ -53,7 +53,9 @@ struct MediaPanel<Actions: View, Content: View>: View {
     }
     .ignoresSafeArea(.container, edges: space.sideRail ? .horizontal : [])
     .presentationDetents([.height(height), .large], selection: detent)
+    #if os(iOS)
     .presentationDragIndicator(.visible)
+    #endif
   }
 }
 
@@ -70,8 +72,12 @@ struct PlaybackSheet: View {
   @State private var savingLanguage = false
   @State private var languageError = false
   @State private var connection = false
+  #if os(macOS)
+  private let output = "AirPlay"
+  #else
   @State private var output =
     AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "iPhone"
+  #endif
 
   private var showID: String? {
     guard title.id.hasPrefix("e-"), title.episode != nil, model.client != nil,
@@ -117,10 +123,12 @@ struct PlaybackSheet: View {
       }
     }
     .sheet(isPresented: $connection) { RouteSheet() }
+    #if os(iOS)
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
       _ in
       output = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "iPhone"
     }
+    #endif
   }
 
   private var overview: some View {
@@ -266,6 +274,12 @@ extension View {
   func panelSurface() -> some View { background(.white.opacity(0.09), in: .rect(cornerRadius: 22)) }
 }
 
+#if os(macOS)
+private struct RoutePicker: NSViewRepresentable {
+  func makeNSView(context: Context) -> AVRoutePickerView { AVRoutePickerView() }
+  func updateNSView(_ view: AVRoutePickerView, context: Context) {}
+}
+#else
 private struct RoutePicker: UIViewRepresentable {
   func makeUIView(context: Context) -> AVRoutePickerView {
     let view = AVRoutePickerView()
@@ -276,3 +290,5 @@ private struct RoutePicker: UIViewRepresentable {
   }
   func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
+
+#endif

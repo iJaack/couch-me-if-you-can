@@ -29,7 +29,9 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
   }
 
   func allowAutomatic(_ allow: Bool) {
+    #if os(iOS)
     controller?.canStartPictureInPictureAutomaticallyFromInline = allow
+    #endif
   }
 
   func enter() {
@@ -61,6 +63,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
   func scene(_ phase: ScenePhase, pause: @escaping @MainActor () -> Void) {
     backgroundCheck?.cancel()
     guard phase == .background, !presenting else { return }
+    #if os(iOS)
     // iOS may announce automatic PiP after the scene resigns active.
     guard possible, controller?.canStartPictureInPictureAutomaticallyFromInline == true
     else {
@@ -71,6 +74,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
       do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
       if !presenting { pause() }
     }
+    #endif
   }
 
   func pictureInPictureControllerWillStartPictureInPicture(
