@@ -2,11 +2,15 @@ window.lettoSearch = function (cache, makeCard) {
   'use strict';
   var query='', results=[], selected='', status='', timer, generation=0, panel, loading=false;
 
-  function mount(host, back, launch) {
+  function mount(host, actions, back, launch) {
     var field=host.querySelector('.searchField');
     var grid=host.querySelector('.searchPosters');
     var feedback=host.querySelector('.searchStatus');
-    var backButton=host.querySelector('.searchBack');
+    var clear=host.querySelector('.searchClear');
+    var tabs=Array.prototype.slice.call(host.querySelectorAll('.dock button'));
+    tabs.forEach(function(tab,i){
+      tab.onclick=function(){clearTimeout(timer);generation++;panel=null;loading=false;actions[i]();};
+    });
     panel=grid;
     field.value=query;
     function current(){return panel===grid&&document.body.contains(grid);}
@@ -87,11 +91,16 @@ window.lettoSearch = function (cache, makeCard) {
       clearTimeout(timer);generation++;panel=null;loading=false;back();
     }
     field.oninput=function(){clearTimeout(timer);timer=setTimeout(lookup,260);};
-    backButton.onclick=leave;
+    clear.onclick=function(){
+      clearTimeout(timer);
+      field.value='';
+      lookup();
+      field.focus();
+    };
     host.onkeydown=function(e){
       if(!current()||document.getElementById('lettoLocalPlayer'))return;
       var key=e.keyCode, active=document.activeElement, buttons=Array.prototype.slice.call(grid.children);
-      var i=buttons.indexOf(active), target=null;
+      var i=buttons.indexOf(active), tab=tabs.indexOf(active), target=null;
       if(key===27||key===461){
         if(active===field&&buttons.length)focus(buttons[0]);
         else leave();
@@ -103,16 +112,25 @@ window.lettoSearch = function (cache, makeCard) {
           if(grid.firstElementChild)focus(grid.firstElementChild);
           else field.blur();
         } else if(key===40)target=buttons[0];
+        else if(key===38)target=tabs[2];
+        else if(key===39&&!field.value)target=clear;
         else return;
-      }else if(active===backButton){
-        if(key===40||key===37)target=field;
-        else if(key===13 && !e.repeat)leave();
+      }else if(tab>=0){
+        if(key===40)target=field;
+        else if(key===37)target=tabs[tab-1];
+        else if(key===39)target=tabs[tab+1];
+        else if(key===13&&!e.repeat)active.click();
+        else return;
+      }else if(active===clear){
+        if(key===37)target=field;
+        else if(key===38)target=tabs[2];
+        else if(key===40)target=buttons[0];
+        else if(key===13&&!e.repeat)clear.click();
         else return;
       }else if(i>=0){
-        if(key===38)target=i<5?field:buttons[i-5];
-        else if(key===40)target=buttons[i+5];
-        else if(key===37&&i%5)target=buttons[i-1];
-        else if(key===39&&i%5!==4)target=buttons[i+1];
+        if(key===38)target=i===0?field:buttons[i-1];
+        else if(key===40)target=buttons[i+1];
+        else if(key===39)target=clear;
         else if(key===13&&!e.repeat)active.click();
         else return;
       }else if(key===40||key===13){target=buttons[0]||field;}

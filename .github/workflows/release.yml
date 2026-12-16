@@ -1,4 +1,4 @@
-name: Build and release TV Hub
+name: Build and release Couch Me If You Can
 
 on:
   pull_request:
@@ -76,4 +76,4 @@ jobs:
           cd dist
           sha256sum --check SHA256SUMS.txt
           gh release create "$RELEASE_TAG" io.github.ijaack.tvhub*.ipk SHA256SUMS.txt \
-            --verify-tag --title "TV Hub ${RELEASE_TAG#v}" --generate-notes --latest
+            --verify-tag --title "Couch Me If You Can ${RELEASE_TAG#v}" --generate-notes --latest

@@ -6,8 +6,7 @@ window.createViewer = function (api) {
   var lastWake, viewer, storageKey = 'letto.viewer', guideTimer, request = 0;
   var tv = 'com.webos.app.livetv';
   var config = window.CONFIG || {};
-  var labels = config.profileLabels || [];
-  var libraryLabel = labels[0] || 'Library', homeLabel = labels[1] || 'Apps';
+  var section = 'home', heroRow = -1, dialog;
   host.id = 'viewer';
   document.body.appendChild(host);
   function save(value) {
@@ -17,7 +16,7 @@ window.createViewer = function (api) {
       else localStorage.removeItem(storageKey);
     } catch (ignore) {}
   }
-  var page=0, size=5, selected=0, library=[], shelves=[], first=0;
+  var page=0, size=5, cardPitch=354, selected=0, library=[], shelves=[], first=0;
   var ranked=window.lettoCatalog.ranked.slice(), live=window.lettoCatalog.live.slice();
   var films=window.lettoCatalog.films||[
     {name:'Klaus', source:'Netflix', app:'netflix', art:'k.jpg', meta:'2019  ·  1h 36m  ·  Animation',
@@ -45,6 +44,7 @@ window.createViewer = function (api) {
     if(el.textContent!==text)el.textContent=text;
   }
   function screen(next, content) {
+    dialog=null;heroRow=-1;
     clearTimeout(artTimer);wallItem=null;stackIndex=-1;active=ring=hero=wall=stack=null;
     clearInterval(guideTimer);
     request++;
@@ -67,36 +67,51 @@ window.createViewer = function (api) {
     y=Math.min(rows.length-1,Math.max(0,r));
     x=Math.min(rows[y].length-1,Math.max(0,i));
     var next=rows[y][x];
-    if(next===active && (mode!=='cinema'||!y||shelves[y-1].offset===shelves[y-1].left))return;
+    var onShelf=mode==='cinema'&&y>0&&y<=shelves.length;
+    if(next===active && (!onShelf||shelves[y-1].offset===shelves[y-1].left))return;
     if(active)active.classList.remove('active');
     active=next;
     active.classList.add('active');
-    if(ring&&ring.hidden!==(y===0))ring.hidden=y===0;
-    if(mode==='cinema' && y>0){
+    if(mode==='apps'&&y>0)active.scrollIntoView({block:'nearest'});
+    active.focus({preventScroll:true});
+    if(ring)ring.hidden=!onShelf;
+    if(onShelf){
       page=y-1;selected=x;
       var shelf=shelves[page];
       shelf.cursor=x;
       if(x<shelf.left)shelf.left=x;
       if(x>=shelf.left+size)shelf.left=x-size+1;
       if(page<first)first=page;
-      if(page>first+1)first=page-1;
-      ring.style.transform='translate3d('+((x-shelf.left)*354)+'px,'+((page-first)*300)+'px,0)';
+      if(section==='library'||page>first)first=page;
+      ring.style.transform='translate3d('+((x-shelf.left)*cardPitch)+'px,'+((page-first)*railHeight())+'px,0)';
       paint();feature();
     }
   }
-  function top(extra) {
-    return '<div class="vtop"><strong class="wordmark">'+safeText(document.title)+'</strong>'+extra+'<time></time></div>';
+  function railHeight(){return section==='library'?614:384;}
+  function brand(){
+    return '<strong class="wordmark"><img src="couch-icon.png" alt="">'+safeText(document.title)+'</strong>';
   }
+  function top(extra) {
+    return '<div class="vtop">'+brand()+extra+'<time></time></div>';
+  }
+  function dock(selected) {
+    return '<nav class="dock" aria-label="Main navigation">'+['Home','Library','Search','Apps'].map(function(label){
+      return '<button type="button"'+(label===selected?' aria-current="page"':'')+'>'+label+'</button>';
+    }).join('')+'</nav>';
+  }
+  function dockActions(){return [home,openLibrary,search,apps];}
+  function showSection(next){
+    if(section!==next)first=page;
+    section=next;
+    cinema();
+    cacheUpdate();
+  }
+  function home(){showSection('home');}
+  function openLibrary(){showSection('library');}
   function choose() {
     feed.load();
-    var previous=viewer;
-    save(null);
-    page=0;selected=0;
-    screen('pick',top('')+'<h1>Choose where to start</h1><div class="pair">'+
-      '<button>'+window.lettoIcon('play')+safeText(libraryLabel)+'<small>Movies, series and live TV</small></button>'+
-      '<button>'+window.lettoIcon('apps')+safeText(homeLabel)+'<small>Streaming apps and TV inputs</small></button></div>');
-    row('.pair button',[function(){enter('cinema');},function(){enter('grid');}]);
-    focus(0,previous==='grid'?1:0);
+    section='home';
+    enter('cinema');
   }
   function enter(route) {
     save(route);
@@ -121,12 +136,13 @@ window.createViewer = function (api) {
     return item.art?'url('+item.art+')':'radial-gradient(ellipse at 70% 40%,'+item.color+',#081122)';
   }
   function feature() {
+    if(!shelves[page])return;
     var item=shelves[page].items[selected], event=item.event;
     clearTimeout(artTimer);
     function artwork(){
       if(wallItem===item)return;
       wallItem=item;
-      wall.style.backgroundImage='linear-gradient(0deg,#080e13 4%,rgba(8,14,19,.93) 22%,transparent 61%,rgba(0,0,0,.62)),linear-gradient(90deg,#080e13 32%,transparent 72%),'+background(item);
+      wall.style.backgroundImage='linear-gradient(0deg,#171311 5%,rgba(23,19,17,.92) 36%,transparent 70%,rgba(0,0,0,.46)),linear-gradient(90deg,#171311 19%,rgba(23,19,17,.6) 40%,transparent 75%),'+background(item);
     }
     if(!wallItem)artwork();
     else if(wallItem!==item)artTimer=setTimeout(artwork,185);
@@ -137,18 +153,20 @@ window.createViewer = function (api) {
     setText(name,heading);
     name.style.fontSize=(heading.length>35?47:heading.length>25?58:heading.length>18?71:88)+'px';
     var cached=window.lettoCache.info(item);
-    hero.resume.hidden=!item.progress;
+    hero.resume.setAttribute('aria-label',(item.progress?'Resume ':'Play ')+item.name);
     hero.action.hidden=!!item.progress;
+    setText(hero.remaining,item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
     if(item.progress){
       var minutes=Math.ceil((item.progress.duration-item.progress.position)/60);
-      setText(hero.remaining,minutes+' min left');
+      setText(hero.remaining,'Resume · '+minutes+' min left');
       hero.resume.setAttribute('aria-label','Resume '+item.name+', '+minutes+(minutes===1?' minute left':' minutes left'));
     }
-    setText(hero.action,cached&&cached.status==='Ready'?'Play cached video':event?item.name+'  ·  '+time(event.start)+' – '+time(event.end):item.action||(item.number?'Digital terrestrial TV':!item.app?'Choose a streaming app':item.params?'Open title on '+item.source:'Open '+item.source+' and search'));
+    setText(hero.action,event?item.name+'  ·  '+time(event.start)+' – '+time(event.end):item.meta||'');
+    hero.action.hidden=!hero.action.textContent||!!item.progress;
     setText(hero.summary,item.progress?'':item.next?'Next · '+time(item.next.start)+'  '+item.next.name:event?'Press OK to tune in.':item.description||'Press OK to tune in.');
     var pin=host.querySelector('.cachePin');
     if(pin){
-      pin.disabled=!cached||cached.status==='Mini offline';
+      pin.setAttribute('aria-disabled',String(!cached||cached.status==='Mini offline'));
       var pinned=!!(cached&&cached.pinned);
       pin.setAttribute('aria-label',pinned?'Remove offline pin':'Keep offline');
       pin.setAttribute('aria-pressed',String(pinned));
@@ -176,7 +194,7 @@ window.createViewer = function (api) {
         var label=t.event?t.event.name:'Channel '+t.number;
         if(t.label&&t.label.textContent!==label)t.label.textContent=label;
       });
-      if(shelves[page].items[selected].number)feature();
+      if(shelves[page]&&shelves[page].items[selected].number)feature();
     }
     update();
     if(!stations.length)return;
@@ -214,7 +232,7 @@ window.createViewer = function (api) {
   }
   function paint(){
     if(stackIndex!==first){
-      stack.style.transform='translate3d(0,'+(-first*300)+'px,0)';
+      stack.style.transform='translate3d(0,'+(-first*railHeight())+'px,0)';
       stackIndex=first;
     }
     for(var i=first;i<Math.min(shelves.length,first+3);i++){
@@ -229,7 +247,7 @@ window.createViewer = function (api) {
       }
       if(s.offset===s.left)continue;
       s.offset=s.left;
-      if(s.items.length>size)s.track.style.transform='translate3d('+(-s.left*354)+'px,0,0)';
+      if(s.items.length>size)s.track.style.transform='translate3d('+(-s.left*cardPitch)+'px,0,0)';
       s.prev.disabled=s.left===0;
       s.next.disabled=s.left+size>=s.items.length;
       for(var j=Math.max(0,s.left-2);j<Math.min(s.items.length,s.left+size+2);j++){
@@ -246,6 +264,80 @@ window.createViewer = function (api) {
     if(delta)s.left=Math.max(0,Math.min(s.items.length-size,s.left+size*delta));
     focus(i+1,delta?s.left:s.cursor);
   }
+  function currentItem(){return shelves[page]&&shelves[page].items[selected];}
+  function updateConnection(){
+    var pill=host.querySelector('.connection');
+    if(!pill)return;
+    var state=window.lettoCache.connection();
+    pill.hidden=!state;
+    pill.classList.toggle('connected',state==='Mini connected');
+    setText(pill,state);
+  }
+  function closeDialog(){
+    if(!dialog)return;
+    host.removeChild(dialog);
+    dialog=null;
+  }
+  function showDialog(title, message, actions){
+    closeDialog();
+    dialog=document.createElement('section');
+    dialog.className='viewerDialog';
+    dialog.setAttribute('role','dialog');
+    dialog.setAttribute('aria-label',title);
+    var body=document.createElement('div');
+    var heading=document.createElement('h2');
+    var copy=document.createElement('p');
+    heading.textContent=title;
+    copy.textContent=message;
+    body.appendChild(heading);
+    body.appendChild(copy);
+    actions.concat([['Back',closeDialog]]).forEach(function(action,i){
+      var button=document.createElement('button');
+      button.type='button';
+      button.textContent=action[0];
+      button.onclick=action[1];
+      body.appendChild(button);
+      if(!i)button.classList.add('active');
+    });
+    dialog.appendChild(body);
+    host.appendChild(dialog);
+  }
+  function provider(item){
+    if(item.app)api.launch(item.app,item.name,item.params,item.series,item.up);
+    else apps();
+  }
+  function play(item){
+    if(!item)return;
+    var cache=window.lettoCache;
+    var status=cache.info(item);
+    cache.play(item,function(){
+      if(!status||(status.status!=='Ready'&&status.status!=='Mini offline')){provider(item);return;}
+      var actions=[['Retry Mini',function(){
+        var retry=dialog.querySelector('button');
+        retry.textContent='Checking Mini…';
+        var timeout=setTimeout(done,6000);
+        window.addEventListener('letto-cache-state',done);
+        cache.refresh();
+        function done(){
+          clearTimeout(timeout);
+          window.removeEventListener('letto-cache-state',done);
+          if(!dialog||!dialog.contains(retry))return;
+          retry.textContent=cache.connection()==='Mini connected'?'Mini connected':'Retry Mini';
+          if(cache.connection()==='Mini connected'){
+            closeDialog();
+            showDialog(item.name,'Mini is connected. Select Play to try again.',[['Play',function(){closeDialog();play(item);}]]);
+          }
+        }
+      }]];
+      if(item.app)actions.push(['Open '+item.source,function(){closeDialog();provider(item);}]);
+      showDialog('Cached video unavailable','Check the Mini connection and try again.',actions);
+    },function(){cacheUpdate(true);refreshLibrary(false);cache.refresh();});
+  }
+  function details(){
+    var item=currentItem();
+    if(item)showDialog(item.name,item.description||[item.source,item.episode,item.meta].filter(Boolean).join(' · '),
+      [[item.progress?'Resume':'Play',function(){closeDialog();play(item);}]]);
+  }
   function cinema(){
     function action(icon,label,kind){
       return '<button type="button" class="libraryIcon '+(kind||'')+'" aria-label="'+label+'">'+window.lettoIcon(icon)+'</button>';
@@ -256,12 +348,16 @@ window.createViewer = function (api) {
         '<div class="clip"><div class="row">'+s.items.map(card).join('')+'</div></div></section>';
     }).join('');
     var pinEnabled=window.lettoCache.enabled();
-    screen('cinema','<div class="wall"></div>'+top(action('apps','Apps')+action('airplay','AirPlay')+
-      '<button class="switcher">'+safeText(libraryLabel)+'</button>'+action('search','Search')+
-      (pinEnabled?action('offline','Keep offline','cachePin')+action('corner','Canale 5 in corner','cornerAction'):''))+
-      '<div class="hero"><small></small><h1></h1><p class="heroAction"></p>'+
-      '<button class="resumeAction" type="button" tabindex="-1" hidden><span class="resumePlay" aria-hidden="true"></span>'+
-      '<span class="resumeRemaining"></span></button><p class="blurb"></p></div><div class="shelf"><div class="stack">'+html+'</div></div>');
+    var utility=action('airplay','AirPlay')+
+      (pinEnabled?action('offline','Keep offline','cachePin')+action('corner','Canale 5 in corner','cornerAction'):'');
+    screen('cinema','<div class="wall"></div>'+top(dock(section==='home'?'Home':'Library')+'<span class="connection" role="status" hidden></span>')+
+      '<div class="utility">'+utility+'</div><h1 class="libraryTitle">Library</h1>'+
+      '<div class="hero"><small></small><h1></h1><p class="heroAction"></p><p class="blurb"></p><div class="heroButtons">'+
+      '<button class="resumeAction" type="button"><span class="resumePlay" aria-hidden="true"></span>'+
+      '<span class="resumeRemaining"></span></button><button type="button" class="detailsAction" aria-label="Details">ⓘ</button></div></div>'+
+      '<div class="shelf"><div class="stack">'+html+'</div></div>');
+    host.dataset.section=section;
+    updateConnection();
     stack=host.querySelector('.stack');
     ring=document.createElement('div');
     ring.className='focusRing';
@@ -270,14 +366,16 @@ window.createViewer = function (api) {
     var h=host.querySelector('.hero');
     hero={source:h.querySelector('small'),title:h.querySelector('h1'),action:h.querySelector('.heroAction'),
       resume:h.querySelector('.resumeAction'),remaining:h.querySelector('.resumeRemaining'),summary:h.querySelector('.blurb')};
-    hero.resume.onclick=function(){rows[page+1][selected].click();};
-    var actions=[apps,airplay,choose,search];
-    if(pinEnabled)actions.push(function(){window.lettoCache.pin(shelves[page].items[selected]);},function(){
+    var actions=dockActions().concat([airplay]);
+    if(pinEnabled)actions.push(function(){
+      var item=currentItem();
+      if(item)window.lettoCache.pin(item);
+    },function(){
       var base=window.lettoCache.corner();
       if(base)api.launch(config.cornerApp||'com.gathin.letto.corner','Canale 5',{base:base});
       else api.toast('Canale 5 corner is unavailable');
     });
-    row('.vtop button',actions);
+    row('.dock button,.utility button',actions);
     shelves.forEach(function(s,i){
       var rail=host.querySelector('#rail'+i);
       s.current=s.shown=s.offset=null;
@@ -289,10 +387,7 @@ window.createViewer = function (api) {
       s.prev.onclick=function(){jump(i,-1);};
       s.next.onclick=function(){jump(i,1);};
       row('#rail'+i+' .showCard',s.items.map(function(t){
-        return function(){window.lettoCache.play(t,function(){
-          if(!t.app)return apps();
-          api.launch(t.app,t.name,t.params,t.series,t.up);
-        },function(){cacheUpdate(true);refreshLibrary(false);window.lettoCache.refresh();});};
+        return function(){play(t);};
       }));
       s.items.forEach(function(t,j){
         if(t.number)t.label=rows[i+1][j].querySelector('.label');
@@ -303,17 +398,25 @@ window.createViewer = function (api) {
         }
       });
     });
-    focus(page+1,selected);guide();
+    if(section==='home'&&shelves.length){
+      heroRow=rows.length;
+      row('.heroButtons button',[function(){play(currentItem());},details]);
+    }
+    if(!shelves.length){host.querySelector('.hero').hidden=true;focus(0,0);}
+    else if(section==='home'){paint();feature();focus(heroRow,0);}
+    else focus(page+1,selected);
+    guide();
     guideTimer=setInterval(guide,60000);
   }
   function cacheUpdate(fromFeed){
-    if(mode!=='cinema'||!shelves.length||document.querySelector('#lettoLocalPlayer'))return;
+    updateConnection();
+    if(mode!=='cinema'||!shelves.length||dialog||document.querySelector('#lettoLocalPlayer'))return;
     var revision=window.lettoCache.feed();
     if(!fromFeed&&revision&&revision!==deliveredFeed&&revision!==loadingFeed){
       loadingFeed=revision;
       feed.load(function(){deliveredFeed=revision;loadingFeed=null;cacheUpdate(true);},function(){loadingFeed=null;});
     }
-    var current=shelves[page].items[selected], fresh=feed.library(), wasTop=y===0, topIndex=x;
+    var current=shelves[page].items[selected], fresh=feed.library(), previousRow=y, previousIndex=x, wasHero=y===heroRow;
     var same=fresh.length===library.length&&fresh.every(function(t,i){
       var previous=library[i];
       return t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
@@ -332,7 +435,9 @@ window.createViewer = function (api) {
         });
       });
       cinema();
-      if(wasTop)focus(0,topIndex);
+      if(previousRow===0)focus(0,previousIndex);
+      else if(wasHero&&heroRow>0)focus(heroRow,previousIndex);
+      else if(shelves.length)focus(page+1,selected);
       return;
     }
     library.forEach(function(t){
@@ -350,30 +455,32 @@ window.createViewer = function (api) {
   window.lettoCache.observe(cacheUpdate);
   var finder=window.lettoSearch(window.lettoCache,feed.searchCard);
   function search(){
-    screen('search',top('<button class="searchBack">Back</button>')+
-      '<input class="searchField" type="search" aria-label="Search movies and series" placeholder="Search movies and series" maxlength="80">'+
+    screen('search',top(dock('Search'))+'<h1 class="pageTitle">Search</h1>'+
+      '<div class="searchBar"><input class="searchField" type="search" aria-label="Search movies and series" placeholder="Search movies and series" maxlength="80">'+
+      '<button class="searchClear" type="button" aria-label="Clear search">×</button></div>'+
       '<p class="searchStatus" role="status"></p><div class="searchPosters"></div>'+
       '<p class="searchCredit">Italian availability by JustWatch</p>');
-    finder.mount(host,function(){cinema();focus(0,3);cacheUpdate();},function(t){api.launch(t.app,t.name,t.params,null,true);});
+    finder.mount(host,dockActions(),function(){cinema();focus(0,2);cacheUpdate();},function(t){api.launch(t.app,t.name,t.params,null,true);});
   }
   var lastWheel=0;
   host.addEventListener('wheel',function(e){
-    if(mode!=='cinema'||!e.deltaY)return;
+    if(mode!=='cinema'||!shelves.length||dialog||!e.deltaY)return;
     e.preventDefault();
     if(Date.now()-lastWheel<65)return;
     lastWheel=Date.now();
     jump(Math.min(shelves.length-1,Math.max(0,page+(e.deltaY>0?1:-1))),0);
   });
   function apps(){
-    var list=api.apps(), html=top('<button>Back</button>');
+    var list=api.apps(), html=top(dock('Apps'))+'<div class="appsTitle"><h1 class="pageTitle">Apps</h1>'+
+      '<button class="manageApps">Manage shortcuts</button></div><div class="appShelf">';
     for(var i=0;i<list.length;i+=5)html+='<div class="appRow">'+list.slice(i,i+5).map(function(a){
-      return '<button style="background:'+a.iconColor+'"><img src="'+a.icon+'" alt="'+a.title+'"></button>';
+      return '<button aria-label="'+safeText(a.title).replace(/"/g,'&quot;')+'"><img src="'+a.icon+'" alt=""><span>'+safeText(a.title)+'</span></button>';
     }).join('')+'</div>';
-    screen('apps',html);
-    row('.vtop button',[cinema]);
-    for(var j=0;j<list.length;j+=5)row('.appRow:nth-child('+(2+j/5)+') button',
+    screen('apps',html+'</div>');
+    row('.dock button,.manageApps',dockActions().concat([function(){enter('grid');}]));
+    for(var j=0;j<list.length;j+=5)row('.appRow:nth-child('+(1+j/5)+') button',
       list.slice(j,j+5).map(function(a){return function(){api.launch(a.id,a.title);};}));
-    focus(1,0);
+    focus(0,3);
   }
   function airplay(){
     var target=safeText(config.airPlayTarget||'Letto');
@@ -382,10 +489,27 @@ window.createViewer = function (api) {
   }
   document.addEventListener('keydown',function(e){
     var k=e.keyCode;
-    if(mode==='grid'||mode==='search'||[13,37,38,39,40,461,27].indexOf(k)<0)return;
+    if(mode==='grid'||mode==='search'||document.getElementById('lettoLocalPlayer')||
+       [13,37,38,39,40,461,27].indexOf(k)<0)return;
     e.preventDefault();e.stopImmediatePropagation();
-    if(mode==='cinema' && (k===38||k===40)){
-      if(k===38&&y===1)return focus(0,0);
+    if(dialog){
+      var buttons=Array.prototype.slice.call(dialog.querySelectorAll('button'));
+      var current=dialog.querySelector('.active');
+      var index=buttons.indexOf(current);
+      if(k===27||k===461)closeDialog();
+      else if(k===13&&!e.repeat)current.click();
+      else if(k!==13){
+        current.classList.remove('active');
+        buttons[Math.max(0,Math.min(buttons.length-1,index+(k===37||k===38?-1:1)))].classList.add('active');
+      }
+      return;
+    }
+    if(mode==='cinema'&&(k===38||k===40)){
+      if(!shelves.length)return;
+      if(y===heroRow)return k===38?focus(0,0):focus(page+1,selected);
+      if(y===0)return k===40&&focus(heroRow>0?heroRow:page+1,heroRow>0?0:selected);
+      if(k===38&&section==='home'&&y===1)return focus(heroRow,0);
+      if(k===38&&y===1)return focus(0,1);
       var dest=y+(k===38?-1:1);
       if(dest>=1&&dest<=shelves.length)focus(dest,shelves[dest-1].cursor);
       return;
@@ -393,7 +517,7 @@ window.createViewer = function (api) {
     if(k===13){if(!e.repeat)rows[y][x].click();}
     else if(k===461||k===27){
       if(mode==='apps'||mode==='airplay')cinema();
-      else if(mode==='cinema')choose();
+      else if(mode==='cinema'&&(section==='library'||y!==heroRow))home();
     } else focus(y+(k===38?-1:k===40?1:0),x+(k===37?-1:k===39?1:0));
   },true);
   function route(e){

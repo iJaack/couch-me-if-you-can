@@ -217,5 +217,6 @@ window.lettoCache = (function () {
     cardId:cardId,progress:progress,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
     corner:function(){return reachable&&view&&view.corner===true?endpoint:'';},
+    connection:function(){return endpoint?(reachable?'Mini connected':view?'Mini offline':'Connecting to Mini'):'';},
     enabled:function(){return !!endpoint;},observe:function(cb){listener=cb;}};
 })();

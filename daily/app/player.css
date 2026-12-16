@@ -79,3 +79,35 @@
 #lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #92f2d3; color: #92f2d3; }
 .playerMenu p { color: #c6d3db; font-size: 28px; }
 #lettoLocalPlayer [hidden] { display: none; }
+
+.playerBrand {
+  padding: 12px 20px;
+  border: 1px solid #ffffff39;
+  border-radius: 32px;
+  background: #292421;
+  font-size: 27px;
+  letter-spacing: -.025em;
+}
+.playerControls {
+  padding: 28px 34px;
+  border: 1px solid #ffffff35;
+  border-radius: 32px;
+  background: #231c18ee;
+}
+.playerTimeline input { background: linear-gradient(90deg,#fff3e7 var(--played,0%),#ffffff55 var(--played,0%)); }
+.playerTimeline input::-webkit-slider-thumb { background: #fff3e7; }
+#lettoLocalPlayer .playerActions button { position: relative; border-radius: 50%; background: #40342d; }
+#lettoLocalPlayer .playerActions .playerPlay { background: #fff3e7; color: #271d16; }
+#lettoLocalPlayer .playerBackTen, #lettoLocalPlayer .playerForwardTen { font-size: 49px; line-height: 1; }
+#lettoLocalPlayer .playerActions small { position: absolute; bottom: 12px; font-size: 16px; }
+#lettoLocalPlayer button:focus, #lettoLocalPlayer button:hover, #lettoLocalPlayer input:focus { outline-color: #fff3e7; }
+.playerMenu { bottom: 36%; border-radius: 30px; background: #2b221dee; }
+#lettoLocalPlayer .playerMenu button { border-radius: 30px; background: #40342d; }
+#lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #f1cbb0; color: #ffe8d6; }
+@supports ((backdrop-filter: blur(14px)) or (-webkit-backdrop-filter: blur(14px))) {
+  .playerControls, .playerMenu {
+    background: #2b221dc4;
+    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
+  }
+}

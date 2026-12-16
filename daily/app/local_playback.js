@@ -29,13 +29,15 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   panel.setAttribute('aria-label', 'Local playback');
   panel.innerHTML =
     '<video playsinline></video><div class="playerShade"></div>' +
-    '<div class="playerBrand" aria-label="Letto">letto<b>.</b></div>' +
+    '<div class="playerBrand"></div>' +
     '<div class="playerCaption" hidden></div>' +
     '<div class="playerControls"><h2></h2><div class="playerTimeline">' +
     '<span class="playerPosition">0:00</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Playback position">' +
     '<span class="playerDuration">0:00</span></div><div class="playerActions">' +
+    '<button type="button" class="playerBackTen" aria-label="Back 10 seconds">↶<small>10</small></button>' +
     '<button type="button" class="playerPlay" aria-label="Pause"><span class="pauseIcon">' + window.lettoIcon('pause') +
     '</span><span class="playIcon">' + window.lettoIcon('play') + '</span></button>' +
+    '<button type="button" class="playerForwardTen" aria-label="Forward 10 seconds">↷<small>10</small></button>' +
     '<span class="playerStatus" role="status"></span>' +
     '<button type="button" class="playerLanguages" aria-label="Audio &amp; Subtitles" aria-expanded="false">' +
     window.lettoIcon('captions') + '</button>' +
@@ -43,11 +45,14 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<span class="playerNextLabel" hidden></span>' +
     '</div></div><section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
   panel.querySelector('h2').textContent = title;
+  panel.querySelector('.playerBrand').textContent = document.title;
   document.body.appendChild(panel);
   var video = panel.querySelector('video');
   var caption = panel.querySelector('.playerCaption');
   var menu = panel.querySelector('.playerMenu');
   var toggle = panel.querySelector('.playerPlay');
+  var backTen = panel.querySelector('.playerBackTen');
+  var forwardTen = panel.querySelector('.playerForwardTen');
   var languages = panel.querySelector('.playerLanguages');
   var next = panel.querySelector('.playerNext');
   var nextLabel = panel.querySelector('.playerNextLabel');
@@ -365,13 +370,14 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     } else if (key===38 && !e.repeat) {
       openMenu();
     } else if (key===40 && !e.repeat) {
-      (next.disabled?languages:next).focus();
+      toggle.focus();
     } else if (key===13 && !e.repeat) {
       var selected=document.activeElement;
-      if(selected===next || selected===languages)selected.click();
+      if(selected===next||selected===languages||selected===backTen||selected===forwardTen)selected.click();
       else togglePlay();
     } else if (key===37 || key===39) {
-      var controls=next.disabled?[toggle,languages]:[toggle,languages,next];
+      var controls=[backTen,toggle,forwardTen,languages];
+      if(!next.disabled&&!next.hidden)controls.push(next);
       var index=controls.indexOf(document.activeElement);
       if(index<0)seek(video.currentTime+(key===37?-10:10));
       else controls[Math.max(0,Math.min(controls.length-1,index+(key===37?-1:1)))].focus();
@@ -401,6 +407,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('error',failed);
   scrubber.oninput = function () { seek(Number(scrubber.value)); };
   toggle.onclick = togglePlay;
+  backTen.onclick = function () { seek(video.currentTime-10); };
+  forwardTen.onclick = function () { seek(video.currentTime+10); };
   languages.onclick = function () { if (menu.hidden) openMenu(); else closeMenu(); };
   next.onclick = function () {
     if(next.disabled)return;
