@@ -120,7 +120,7 @@ enum MacHost {
         let executable = (plist["ProgramArguments"] as? [String])?.first,
         executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
       else { throw HubError.service }
-      let data = try run(URL(filePath: executable), [worker.path, "issue", "--root", state.path])
+      let data = try run(URL(filePath: executable), ["-B", worker.path, "issue", "--root", state.path])
       let code = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       guard code.range(of: "^[A-F0-9]{12}$", options: .regularExpression) != nil else {
         throw HubError.invalid

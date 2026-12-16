@@ -16,6 +16,16 @@ LABEL = "me.jaack.tvhub.mobile"
 MODULES = ("mobile.py", "catalogue.py", "living_room.py")
 
 
+def bundled_arguments(executable, state, resources):
+    # Keep Python's import cache out of the signed app bundle.
+    return [executable, "-B", str(resources / "mobile.py"), "serve", "--root", str(state)]
+
+
+def worker_path(plist):
+    arguments = plistlib.loads(plist)["ProgramArguments"]
+    return arguments[2] if arguments[1] == "-B" else arguments[1]
+
+
 def migrated(original, state, resources):
     settings = plistlib.loads(original)
     current = settings.get("ProgramArguments", [])
@@ -29,9 +39,7 @@ def migrated(original, state, resources):
     for name in MODULES:
         if (state / name).read_bytes() != (resources / name).read_bytes():
             raise ValueError(f"{name} differs from the installed worker. Review the worker version.")
-    settings["ProgramArguments"] = [
-        current[0], str(resources / "mobile.py"), "serve", "--root", str(state)
-    ]
+    settings["ProgramArguments"] = bundled_arguments(current[0], state, resources)
     return plistlib.dumps(settings)
 
 
@@ -89,13 +97,13 @@ class Agent:
         try:
             atomic_write(self.path, updated)
             self.launchctl("bootstrap", self.domain, str(self.path))
-            self.healthy(plistlib.loads(updated)["ProgramArguments"][1])
+            self.healthy(worker_path(updated))
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             self.launchctl("bootout", self.target, check=False)
             try:
                 atomic_write(self.path, expected)
                 self.launchctl("bootstrap", self.domain, str(self.path))
-                self.healthy(plistlib.loads(expected)["ProgramArguments"][1])
+                self.healthy(worker_path(expected))
             except (OSError, RuntimeError, subprocess.SubprocessError) as recovery:
                 raise RuntimeError("The launcher update and automatic recovery failed. Inspect the saved plist.") from recovery
             raise RuntimeError("The launcher update failed. The previous companion is running.") from error
@@ -143,13 +151,11 @@ def main():
         current = plist.read_bytes()
         if args.action == "rollback":
             original = backup.read_bytes()
-            installed = plistlib.loads(current).get("ProgramArguments", [])
             expected = plistlib.loads(original)
-            expected["ProgramArguments"] = [
-                expected["ProgramArguments"][0], str(resources / "mobile.py"), "serve",
-                "--root", str(state)
-            ]
-            if plistlib.loads(current) != expected or len(installed) != 5:
+            expected["ProgramArguments"] = bundled_arguments(
+                expected["ProgramArguments"][0], state, resources
+            )
+            if plistlib.loads(current) != expected:
                 raise ValueError("The active launcher differs from the app installation.")
             require_idle(lease_file)
             agent.replace(current, original)
