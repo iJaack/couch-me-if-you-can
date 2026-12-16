@@ -34,10 +34,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<div class="playerControls"><h2></h2><div class="playerTimeline">' +
     '<span class="playerPosition">0:00</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Playback position">' +
     '<span class="playerDuration">0:00</span></div><div class="playerActions">' +
-    '<button type="button" class="playerBackTen" aria-label="Back 10 seconds">↶<small>10</small></button>' +
+    '<button type="button" class="playerBackTen" aria-label="Back 10 seconds">' + window.lettoIcon('backTen') + '</button>' +
     '<button type="button" class="playerPlay" aria-label="Pause"><span class="pauseIcon">' + window.lettoIcon('pause') +
     '</span><span class="playIcon">' + window.lettoIcon('play') + '</span></button>' +
-    '<button type="button" class="playerForwardTen" aria-label="Forward 10 seconds">↷<small>10</small></button>' +
+    '<button type="button" class="playerForwardTen" aria-label="Forward 10 seconds">' + window.lettoIcon('forwardTen') + '</button>' +
     '<span class="playerStatus" role="status"></span>' +
     '<button type="button" class="playerLanguages" aria-label="Audio &amp; Subtitles" aria-expanded="false">' +
     window.lettoIcon('captions') + '</button>' +

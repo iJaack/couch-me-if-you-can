@@ -1,6 +1,6 @@
 # TV Hub for iPhone Duo
 
-TV Hub 0.2 (7) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+TV Hub 0.2 (9) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
 
 On the Duo in tabletop mode, Home keeps the Tailscale button at the upper left beside the system status indicators. Tap it to check the connection. The title and playback controls stay above the hinge and the shelves or live guide stay below.
 
