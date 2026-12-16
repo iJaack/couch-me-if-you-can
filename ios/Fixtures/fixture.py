@@ -112,6 +112,53 @@ class Fixture:
         if q=="error":
             raise OSError()
         return [t for t in self.titles if q.casefold() in t["name"].casefold()]
+    def activity(self, enabled):
+        self.receipts = set()
+        self.snapshot = dict(account="debug-household" if enabled else "", available=enabled,
+            pending=0, updated=time.time(), aliases={}, unmatched=[], changes=[], progress={},
+            watchlist=[], history=[], ratings=[])
+        if enabled:
+            for title in self.titles:
+                title["score"]=8.2
+            series = dict(self.titles[1],id="s-2",status="Unavailable")
+            for key in ("episode","season"):
+                series.pop(key)
+            self.snapshot.update(watchlist=[self.titles[0],series,self.titles[8]],
+                history=[dict(self.titles[1],historyId=str(100+i),watchedAt=time.time()-86400*i) for i in [1,5]],
+                ratings=[dict(series,rating=8),dict(self.titles[1],rating=7)],
+                progress={"m-4":dict(position=13,duration=42,source="TV",at=time.time()-3600)})
+
+    def call(self,path,payload=None):
+        assert path=="trakt"
+        state=self.snapshot
+        if payload is None:return state
+        if not state["account"] or payload.get("account")!=state["account"]:return dict(ok=False,reason="account")
+        if payload.get("request") in self.receipts:return dict(ok=True)
+        if payload["op"]=="retry":return dict(ok=True)
+        op,key=payload["op"],payload["key"]
+        ref=next((x for x in self.titles if x["id"]==key or x["id"].startswith("e-"+key[2:]+"-")),None)
+        if not ref:return dict(ok=False,reason="play")
+        card=dict(ref,id=key)
+        if key.startswith("s-"):
+            card.pop("episode",None)
+            card.pop("season",None)
+            card["status"]="Unavailable"
+        if op in ("save","unsave","rate","unrate"):
+            group="watchlist" if op in ("save","unsave") else "ratings"
+            state[group]=[row for row in state[group] if row["id"]!=key]
+            if op=="save":state[group].insert(0,card)
+            if op=="rate":state[group].insert(0,dict(card,rating=payload["rating"]))
+        if op in ("watch","finish"):
+            state["history"].insert(0,dict(card,historyId=str(time.time_ns()),watchedAt=payload["at"]))
+        if op=="remove":
+            state["history"]=[row for row in state["history"] if row["historyId"]!=payload["historyId"]]
+        if op in ("pause","start","position","finish"):
+            state["progress"][key]=dict(position=payload.get("position"),duration=payload.get("duration"),
+                at=payload["at"],source="iPhone")
+        self.receipts.add(payload["request"])
+        print("fixture",op,key,flush=True)
+        return dict(ok=True)
+
     def event(self,identity,session,action):
         print(action,identity,flush=True)
         return True
@@ -122,11 +169,13 @@ if __name__=="__main__":
     parser.add_argument("video",type=Path)
     parser.add_argument("--catalogue",type=Path)
     parser.add_argument("--downloads",action="store_true",help="Pace full GETs and inject missing, expired session and denied media")
+    parser.add_argument("--trakt",action="store_true",help="Use synthetic, memory-only Trakt activity")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         store(root/"owner.json",{"owner":digest("fixture")})
         backend=Fixture(root)
+        backend.activity(args.trakt)
         backend.index=args.catalogue
         (root/"video.mp4").write_bytes(args.video.read_bytes())
         for title in backend.titles:

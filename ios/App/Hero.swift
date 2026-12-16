@@ -58,7 +58,7 @@ struct Hero: View {
           }
         }
         let minimumRowWidth: CGFloat = compactActions ? 360 : (resuming ? 452 : 395)
-        let stack = type >= .xxLarge || width < minimumRowWidth
+        let stack = type >= .xxLarge || width < minimumRowWidth + (model.linked ? 54 : 0)
         let layout =
           stack
           ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
@@ -90,6 +90,9 @@ struct Hero: View {
             .foregroundStyle(local ? Color.mint : Color.white.opacity(0.82))
           }
           .buttonStyle(.plain)
+        }
+        if detailed, model.linked, let key = model.activityKey(title) {
+          TraktDetails(title: title, key: key).padding(.top, 4)
         }
       }
       .padding(.bottom, shortPanel ? 12 : (detailed ? 29 : 5))
@@ -151,7 +154,9 @@ struct Hero: View {
     let detail = [title.episode, title.year, timeLabel].compactMap { $0 }.filter { !$0.isEmpty }
       .joined(separator: "  ·  ")
     let catalogue = model.tab == .search || model.tab == .discover
-    return Text(catalogue ? title.metadata : detail.isEmpty ? title.availability : detail)
+    let line = catalogue ? title.metadata : detail.isEmpty ? title.availability : detail
+    let origin = resuming ? model.snapshot.activity?.progress[title.id]?.source : nil
+    return Text([line, origin].compactMap { $0 }.joined(separator: "  ·  "))
       .font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.92))
       .shadow(color: .black.opacity(0.65), radius: 5)
   }
@@ -164,11 +169,13 @@ struct Hero: View {
 
   @ViewBuilder private var primary: some View {
     if local {
-      GlassPlayButton("Play") { model.start(title) }
+      GlassPlayButton(resuming && model.linked ? "Resume" : "Play") { model.start(title) }
     } else if missing {
       GlassPlayButton("View Downloads", symbol: "arrow.down.circle") { downloads.panel = .library }
     } else if title.ready {
-      GlassPlayButton("Stream") { model.start(title, streamOnly: true) }
+      GlassPlayButton(resuming && model.linked ? "Resume" : "Stream") {
+        model.start(title, streamOnly: true)
+      }
     } else {
       Label(title.availability, systemImage: title.icon)
         .font(.headline).frame(minHeight: 48)
@@ -241,6 +248,15 @@ struct Hero: View {
         GlassIconButton("Start over", symbol: "arrow.counterclockwise", size: 44) {
           model.start(title, restart: true, streamOnly: !local)
         }
+      }
+      if model.linked, model.watchKey(title) != nil {
+        let saved = model.isSaved(title)
+        GlassIconButton(
+          saved ? "Remove from Watchlist" : "Add to Watchlist",
+          symbol: saved ? "bookmark.fill" : "bookmark", size: 44
+        ) {
+          model.toggle(title)
+        }.accessibilityAddTraits(saved ? .isSelected : [])
       }
       if !detailed {
         GlassIconButton("Title info", symbol: "info", size: 44, action: details)

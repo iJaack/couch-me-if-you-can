@@ -12,14 +12,16 @@ class Unavailable(Exception):pass
 def request(path,client,token=None,body=None,*,pagination=False):
     auth=path=='/oauth/token'
     write=body is not None and not auth
-    if write and (path!='/sync/history' or not token):raise ValueError('invalid route')
+    allowed = {'/sync/history', '/sync/history/remove', '/sync/ratings', '/sync/ratings/remove',
+               '/sync/watchlist', '/sync/watchlist/remove', '/scrobble/start', '/scrobble/pause'}
+    if write and (path not in allowed or not token):raise ValueError('invalid route')
     conn=http.client.HTTPSConnection('auth.trakt.tv' if auth else 'api.trakt.tv',timeout=12,context=ssl.create_default_context())
     headers={'Content-Type':'application/json','User-Agent':'LettoOS/1.0'}
     if token:headers.update({'Authorization':'Bearer '+token,'trakt-api-key':client,'trakt-api-version':'2'})
     try:
         conn.request('POST' if body is not None else 'GET',path,json.dumps(body) if body is not None else None,headers)
         response=conn.getresponse()
-        if response.status!=(201 if write else 200):raise Unavailable('HTTP '+str(response.status))
+        if response.status not in ((200,201) if write else (200,)):raise Unavailable('HTTP '+str(response.status))
         data=json.loads(response.read(16*1024*1024))
         if pagination:
             return data,{field:response.getheader('X-Pagination-'+header) for field,header in
@@ -226,7 +228,7 @@ def collect(get,now,prior=()):
         if not ep:continue
         season,episode=number(ep)
         if episode<1 or season<0 or not show['ids'].get('slug') or not 0<len(show['title'])<=100:continue
-        result.append(dict(name=show['title'],slug=show['ids']['slug'],season=season,episode=episode))
+        result.append(dict(name=show['title'],slug=show['ids']['slug'],trakt=sid,season=season,episode=episode))
         if show['ids'].get('imdb'):result[-1]['imdb']=show['ids']['imdb']
         if ep.get("title"):result[-1]["episodeTitle"]=ep["title"]
         if len(result)==12:break

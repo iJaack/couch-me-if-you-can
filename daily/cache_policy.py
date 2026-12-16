@@ -397,12 +397,13 @@ class State:
                          {key:point[key] for key in ('position','duration')})
         return True
 
-    def checkpoint(self, identity, session, step, point):
+    def checkpoint(self, identity, session, step, point, source=None):
         with self.lock:
             entry=self.db.get('resume',{}).get(identity,{})
             previous=entry.get('step')
             ok=self._checkpoint(identity,session,step,point)
             if ok and entry['step']!=previous:
+                entry.update(at=self.now(),source=source or 'TV')
                 self.persist()
             return ok
 
@@ -416,7 +417,7 @@ class State:
         receipts[session]={'id':identity,'at':int(self.now())}
         entry=self.db.setdefault('resume',{}).setdefault(identity,{})
         if entry.get('session') in (None,session):
-            entry.update(point=None,finished=True)
+            entry.update(point=None,finished=True,at=self.now(),source='TV')
         self.persist()
         return True
 

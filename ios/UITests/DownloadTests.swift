@@ -72,6 +72,27 @@ import XCTest
       XCTAssertTrue(app.buttons["Download"].firstMatch.waitForExistence(timeout: 5))
     }
 
+    func testCancelRemovingTraktPlay() throws {
+      try launch("wifi", cover: true)
+      tap("Library")
+      try XCTSkipUnless(
+        app.buttons["History"].firstMatch.waitForExistence(timeout: 5), "Use the --trakt fixture")
+      tap("History")
+      let plays = app.buttons.matching(
+        NSPredicate(format: "label BEGINSWITH %@", "Remove play from "))
+      XCTAssertTrue(plays.firstMatch.waitForExistence(timeout: 5))
+      let original = plays.firstMatch.label
+      plays.firstMatch.tap()
+      let dialog = app.alerts.firstMatch
+      XCTAssertTrue(dialog.waitForExistence(timeout: 4))
+      XCTAssertTrue(dialog.buttons["Remove play"].isHittable)
+      XCTAssertTrue(dialog.buttons["Cancel"].isHittable)
+      capture("confirm-one-trakt-play")
+      dialog.buttons["Cancel"].tap()
+      XCTAssertTrue(dialog.waitForNonExistence(timeout: 3))
+      XCTAssertEqual(plays.firstMatch.label, original)
+    }
+
     func testFoldedTransfer() throws {
       try launch("cellular", cover: true)
       cleanTitle()

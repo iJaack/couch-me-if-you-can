@@ -238,6 +238,16 @@ struct Companion: Sendable {
     return value
   }
 
+  func activity() async throws -> TraktActivity { try await request("trakt") }
+
+  func submit(_ event: TraktEvent) async throws -> TraktReply {
+    var payload =
+      try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any]
+    payload?.removeValue(forKey: "title")
+    guard let payload else { throw HubError.invalid }
+    return try await request("trakt", body: payload)
+  }
+
   func library() async throws -> Shelves { try await request("library") }
 
   struct Results: Decodable, Sendable {

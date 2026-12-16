@@ -51,6 +51,15 @@ struct RootView: View {
     .preferredColorScheme(.dark)
     .tint(.white)
     .task { await model.restore(using: context) }
+    .task(id: phase) {
+      while phase == .active && !Task.isCancelled {
+        do { try await Task.sleep(for: .seconds(model.syncStatus == nil ? 30 : 6)) } catch { break }
+        if model.loaded && model.playing == nil && !model.busy { await model.syncActivity() }
+      }
+    }
+    .onChange(of: model.syncStatus) { _, value in
+      if let value { AccessibilityNotification.Announcement(value).post() }
+    }
     .onChange(of: model.downloads.path) { old, path in
       if path == .offline {
         model.route = .disconnected
@@ -107,12 +116,13 @@ private struct Browser: View {
       switch tab {
       case .search: model.results
       case .discover: model.shelves.recommendedRows.flatMap(\.titles)
-      case .library: model.downloads.titles + model.libraryTitles
+      case .library: model.libraryTitles + model.privateSaves + model.downloads.titles
       case .home: []
       }
     if let current = model.selection[tab], let match = candidates.first(where: { $0 == current }) {
-      return match
+      return tab == .library ? model.playable(match) : match
     }
+    if tab == .library, let first = candidates.first { return model.playable(first) }
     return candidates.first
   }
 
@@ -279,7 +289,37 @@ private struct Browser: View {
             .padding(.horizontal, 18)
             .padding(.trailing, aligned ? 126 : 0)
         }
-        if tab == .library
+        if tab == .library, model.linked {
+          ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+              ForEach(LibrarySection.allCases, id: \.self) { section in
+                let selected = model.librarySection == section
+                Button(section.rawValue) {
+                  model.librarySection = section
+                  model.selection[.library] = nil
+                  model.showDetail = false
+                }
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+                .padding(.horizontal, 15)
+                .background(selected ? Color.white : .white.opacity(0.10), in: Capsule())
+                .foregroundStyle(selected ? .black : .white)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+              }
+            }.padding(.horizontal, 18)
+          }.scrollIndicators(.hidden)
+          Button {
+            model.showSync = true
+          } label: {
+            Label(
+              model.syncStatus ?? "Synced with Trakt",
+              systemImage: model.syncStatus == nil
+                ? "checkmark.circle" : "arrow.triangle.2.circlepath"
+            )
+            .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+          }.padding(.horizontal, 18)
+        }
+        if (tab == .library && (!model.linked || model.librarySection == .downloads))
           || (tab == .home && (!model.downloads.titles.isEmpty || model.downloads.path == .offline))
         {
           Button {
@@ -321,8 +361,8 @@ private struct Browser: View {
           if !model.shelves.up.isEmpty {
             shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
           }
-          if !model.shelves.library.isEmpty {
-            shelf("Watchlist", titles: model.shelves.library.unique, compact: compact)
+          if !model.watchlist.isEmpty {
+            shelf("Watchlist", titles: model.watchlist.unique, compact: compact)
           }
           if !model.shelves.ready.isEmpty {
             shelf("Ready to Watch", titles: model.shelves.ready.unique, compact: compact)
@@ -356,6 +396,36 @@ private struct Browser: View {
             Text("Series").tag(SearchKind.show)
           }.pickerStyle(.segmented).controlSize(.large).padding(.horizontal, 18)
           results(compact: compact)
+        } else if model.linked
+          && (model.librarySection == .history || model.librarySection == .ratings)
+        {
+          ActivityLibrary(select: select)
+        } else if model.linked && model.librarySection == .downloads {
+          if model.downloads.titles.isEmpty {
+            ContentUnavailableView(
+              "No downloads", systemImage: "arrow.down.circle",
+              description: Text("Choose Download on a movie or episode to watch it offline."))
+          }
+        } else if model.linked && model.librarySection == .watchlist {
+          if model.watchlist.isEmpty {
+            ContentUnavailableView(
+              "Your Watchlist is empty", systemImage: "bookmark",
+              description: Text("Use the bookmark on a movie or series to add it here."))
+          } else {
+            grid(model.watchlist, compact: compact)
+          }
+          if !model.privateSaves.isEmpty {
+            Button {
+              model.showImports = true
+            } label: {
+              Label(
+                model.snapshot.importedAccount == model.account
+                  ? "Manage iPhone saves" : "Review iPhone saves",
+                systemImage: "iphone"
+              ).frame(minHeight: 44)
+            }.padding(.horizontal, 18)
+            grid(model.privateSaves, compact: compact)
+          }
         } else if model.libraryTitles.isEmpty && model.downloads.titles.isEmpty {
           ContentUnavailableView(
             "Your library is empty", systemImage: "bookmark",
@@ -527,6 +597,12 @@ private struct Browser: View {
               }
             }
           }
+          .overlay(alignment: .topLeading) {
+            if model.linked && model.isSaved(title) {
+              Image(systemName: "bookmark.fill").font(.caption.bold()).padding(7)
+                .background(.black.opacity(0.6), in: Circle()).padding(6).accessibilityHidden(true)
+            }
+          }
           .overlay(alignment: .topTrailing) {
             if model.downloads.ready(title) {
               Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette)
@@ -551,10 +627,22 @@ private struct Browser: View {
       .contentShape(.rect)
     }
     .buttonStyle(.plain)
+    .contextMenu {
+      if model.linked && model.watchKey(title) != nil {
+        Button {
+          model.toggle(title)
+        } label: {
+          Label(
+            model.isSaved(title) ? "Remove from Watchlist" : "Add to Watchlist",
+            systemImage: "bookmark")
+        }
+      }
+    }
     .accessibilityLabel(title.name)
     .accessibilityValue(
       [
         model.downloads.availability(title), title.episode,
+        model.linked && model.isSaved(title) ? "In Watchlist" : nil,
         landscape ? "\(Int(progress * 100)) percent watched" : nil,
       ]
       .compactMap { $0 }.joined(separator: ", ")
@@ -582,6 +670,16 @@ private struct ScreeningPresentation: ViewModifier {
       ) {
         RouteSheet()
       }
+      .sheet(
+        isPresented: Binding(
+          get: { active && model.showSync },
+          set: { if active { model.showSync = $0 } })
+      ) { SyncReview() }
+      .sheet(
+        isPresented: Binding(
+          get: { active && model.showImports },
+          set: { if active { model.showImports = $0 } })
+      ) { ImportSaves() }
       .sheet(
         isPresented: Binding(
           get: {

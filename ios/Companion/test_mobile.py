@@ -12,6 +12,10 @@ class Backend:
     def __init__(self,media):
         self.media=media
         self.events=[]
+    def call(self,path,payload=None):
+        self.events.append((path,payload))
+        return {"account":"test"} if payload is None else {"ok":True}
+
     def library(self):
         return {"up":[],"ready":[],"discover":[],"library":[]}
     def event(self,*entry):
@@ -57,6 +61,18 @@ class TestMobile(unittest.TestCase):
             return r.status,body,dict(r.getheaders())
         finally:
             c.close()
+
+    def test_activity_is_scoped_to_the_pairing_and_source(self):
+        self.assertEqual(self.send("trakt")[0],401)
+        self.assertEqual(self.send("trakt",{"op":"rate"})[0],401)
+        self.pair()
+        self.assertEqual(self.send("trakt",user="another")[0],403)
+        self.assertFalse(self.backend.events)
+        self.assertEqual(self.send("trakt")[1],{"account":"test"})
+        self.assertEqual(self.send("trakt",{"op":"retry","account":"test","source":"TV"})[1],{"ok":True})
+        self.assertEqual(self.backend.events,[("trakt",None),("trakt",{"op":"retry","account":"test","source":"iPhone"})])
+        self.assertEqual(self.send("disconnect",{"confirm":True})[0],200)
+        self.assertEqual(self.send("trakt")[0],401)
 
     def pair(self):
         code=issue(self.root)

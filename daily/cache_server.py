@@ -20,6 +20,7 @@ import cache_policy as policy
 from corner_feed import CornerFeed
 import discover
 import trakt_api
+import trakt_sync
 from stremio_sources import torrentio_endpoint
 
 
@@ -37,6 +38,11 @@ class Service:
                 not all(ipaddress.IPv4Address(x).is_private for x in [self.lan]+self.clients)
                 or not re.fullmatch(r'[0-9a-f]{48}',self.token)):
             raise ValueError('Invalid cache listener configuration')
+        rooms = policy.load(base/'settings.local.json',{}).get('tv_rooms',{})
+        self.rooms = {ip: name for ip, name in rooms.items()
+                      if ip in self.clients and isinstance(name, str)
+                      and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 -]{0,30}', name)
+                      and name not in ('Trakt','iPhone')} if isinstance(rooms,dict) else {}
         self.prefix = '/'+self.token
         self.directory = base/'media-cache'
         self.media = self.directory/'media'
@@ -65,6 +71,7 @@ class Service:
         self.sync_guard = threading.Lock()
         self.details={}
         self.offers={}
+        self.activity=trakt_sync.Activity(self)
 
     def reader(self):
         with (self.base/'job.lock').open('a') as lock:
@@ -223,7 +230,8 @@ class Service:
                 action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
             return False
         if action=='checkpoint':
-            return 'point' in data and self.state.checkpoint(identity,session,data.get('step'),data['point'])
+            return 'point' in data and self.state.checkpoint(identity,session,data.get('step'),data['point'],
+                                                               data.get('source'))
         if action=='resume-seed':
             return self.state.seed_resume(identity,data.get('point'))
         ok=self.state.claim(identity,session,action,resume=data.get('sharedResume') is True,recover=data.get('recover'))
@@ -251,11 +259,12 @@ class Service:
                 if time.monotonic()>=retry_at:
                     try:
                         if pending:
-                            get=self.reader()
+                            get=self.activity.verified_reader() if hasattr(self, 'activity') else self.reader()
                             for session,receipt in pending:
                                 _,show,season,episode=receipt['id'].split('-')
                                 trakt_api.record_episode(get,int(show),int(season),int(episode),receipt['at'])
                                 self.state.confirm_completion(session)
+                                if hasattr(self, 'activity'): self.activity.request()
                                 needed=True
                         if check_home or needed:
                             updated=event_refresh(force=bool(needed))
@@ -278,7 +287,7 @@ class Service:
             key=query.casefold()
             if key not in self.search_cache:
                 get=self.reader()
-                rows=get('/search/movie,show?'+urlencode(dict(query=query,limit=15,extended='images')))
+                rows=get('/search/movie,show?'+urlencode(dict(query=query,limit=15,extended='full,images')))
                 candidates=discover.search_titles(rows)
                 if len(self.search_cache)>=32:self.search_cache.pop(next(iter(self.search_cache)))
                 self.search_cache[key]=(asked+300,candidates)
@@ -377,9 +386,13 @@ class Service:
             def do_GET(self):
                 if self.path==service.prefix+'/api/state':
                     data=service.state.public()
+                    if hasattr(service, 'activity'):
+                        data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
                     data['corner']=True
                     self.reply(200,data)
+                elif self.path==service.prefix+'/api/trakt':
+                    self.reply(200,service.activity.snapshot())
                 elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/corner/frame':
                     frame=service.corner.frame()
                     if frame:
@@ -402,7 +415,7 @@ class Service:
                     service.home()
                     self.reply(200,{'ok':True})
                     return
-                if self.path!=service.prefix+'/api/event':
+                if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt'):
                     self.reply(404)
                     return
                 try:
@@ -411,10 +424,20 @@ class Service:
                         raise ValueError('Invalid payload')
                     self.connection.settimeout(4)
                     event=json.loads(self.rfile.read(size))
+                    if self.path==service.prefix+'/api/trakt':
+                        self.reply(200,service.activity.accept(event))
+                        return
+                    if isinstance(event,dict) and event.get('action')=='checkpoint':
+                        # Caddy supplies the peer address. Only a local display label is shared.
+                        peer=self.headers.get('X-Forwarded-For','').split(',')[-1].strip()
+                        event['source']=service.rooms.get(peer,'TV')
                     ok=service.event(event)
                     reply={'ok':ok}
                     if ok and event['action']=='start' and event.get('sharedResume') is True:
                         reply.update(service.state.resume(event['id']))
+                        if hasattr(service, 'activity'):
+                            shared=service.activity.shared_resume(event['id'])
+                            if event['id'] in shared: reply['resume']=shared[event['id']]
                     self.reply(200,reply)
                 except (ValueError,OSError):
                     self.reply(400)
@@ -458,7 +481,8 @@ class Service:
         cfg.write_text(self.caddyfile())
         background=[threading.Thread(target=http.serve_forever,daemon=True),
                     threading.Thread(target=self.plan,daemon=True),
-                    threading.Thread(target=self.account,daemon=True)]
+                    threading.Thread(target=self.account,daemon=True),
+                    threading.Thread(target=self.activity.run,daemon=True)]
         for index,ports in enumerate(cache_media.PORT_PAIRS):
             movies_first = index >= len(cache_media.PORT_PAIRS)//2
             background.append(threading.Thread(target=self.download,args=(ports,movies_first,index==0),daemon=True))

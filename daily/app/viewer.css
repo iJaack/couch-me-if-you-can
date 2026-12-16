@@ -250,7 +250,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .connection::before { content: '●'; margin-right: 10px; font-size: 16px; }
 #viewer .utility { position: absolute; z-index: 2; top: 130px; right: 90px; display: flex; }
 #viewer .utility button,
-#viewer .hero .detailsAction {
+#viewer .hero .saveAction, #viewer .hero .detailsAction {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -433,7 +433,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .dock button.active,
 #viewer .utility button.active,
 #viewer .hero .resumeAction.active,
-#viewer .hero .detailsAction.active,
+#viewer .hero .saveAction.active, #viewer .hero .detailsAction.active,
 #viewer .pair button.active,
 #viewer .rail .showCard.active,
 
@@ -477,3 +477,15 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer[data-mode="search"] button:focus:active, #viewer[data-mode="search"] button:focus.pressed {
   background: #d7dae3;
 }
+
+#viewer .viewerDialog p { white-space: pre-line; font-size: 30px; }
+#viewer .viewerDialog h2 { overflow: hidden; max-height: 144px; line-height: 1.18; }
+#viewer .viewerDialog button { margin: 8px 14px 8px 0; }
+#viewer .viewerDialog > div { width: 1030px; }
+#viewer .scoreDialog button:nth-of-type(-n+10) { width: 76px; padding: 0; }
+#viewer .scoreDialog button[aria-pressed=true] { box-shadow: inset 0 0 0 4px #dfaf81; }
+#viewer .scoreDialog button[aria-disabled=true] { opacity: .48; }
+#viewer .saveAction[aria-pressed=true] path { fill: currentColor; }
+#viewer .searchDetails { position: absolute; top: 395px; left: 1310px; border-radius: 40px; padding: 17px 36px; font-size: 30px; background: #ffffff21; }
+#viewer .searchDetails:focus { background: #f5f6fb; color: #191c24; }
+#viewer .searchDetails[hidden], #viewer .hero .saveAction[hidden] { display: none; }

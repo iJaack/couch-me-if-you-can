@@ -101,6 +101,10 @@ def card(data,identity,status="Unavailable"):
     for key in ("season","episode","year","runtime"):
         if number(data.get(key)):
             row[key]=data[key]
+    if type(data.get("trakt")) is int and data["trakt"] > 0:
+        row["trakt"]=data["trakt"]
+    if type(data.get("rating")) in (float,int) and 0 < data["rating"] <= 10:
+        row["score"]=round(data["rating"],1)
     imdb=data.get("imdb")
     if imdb and re.fullmatch("tt[0-9]{7,10}",str(imdb)):
         row["imdb"]=imdb
@@ -129,7 +133,7 @@ class Companion:
             response=conn.getresponse()
             if response.status!=200:
                 raise OSError("Companion unavailable")
-            return json.loads(response.read(4_000_000))
+            return json.loads(response.read(12_000_000 if path=="trakt" else 4_000_000))
 
     def event(self,identity,session,action):
         return self.call("event",dict(id=identity,session=session,action=action)).get("ok") is True
@@ -382,6 +386,9 @@ class Handler(BaseHTTPRequestHandler):
         if not key:
             return self.reply(401)
         if self.command=="POST":
+            if u.path=="/v1/trakt":
+                data["source"]="iPhone"
+                return self.reply(200,self.server.backend.call("trakt",data))
             if u.path=="/v1/disconnect":
                 for entry in list(self.server.leases):
                     if entry[0]==key:
@@ -409,6 +416,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409)
         elif u.path.startswith("/v1/media/"):
             return self.stream(key,u.path[len("/v1/media/"):])
+        elif u.path=="/v1/trakt":
+            return self.reply(200,self.server.backend.call("trakt"))
         elif u.path=="/v1/library":
             return self.catalogue(self.server.backend.library())
         elif u.path=="/v1/recommendations":

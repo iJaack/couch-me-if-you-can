@@ -2,12 +2,20 @@ window.lettoSearch = function (cache, makeCard) {
   'use strict';
   var query='', results=[], selected='', status='', timer, generation=0, panel, loading=false, failed=false, dockIndex=2, keyboardHandler;
 
-  function mount(host, actions, back, launch) {
+  function mount(host, actions, back, launch, details) {
     var field=host.querySelector('.searchField');
     var grid=host.querySelector('.searchPosters');
     var feedback=host.querySelector('.searchStatus');
     var clear=host.querySelector('.searchClear');
     var retry=host.querySelector('.searchRetry');
+    var info=host.querySelector('.searchDetails');
+    function showDetails(){
+      var index=results.findIndex(function(t){return t.key===selected;});
+      if(index<0)return;
+      focus(grid.children[index]);
+      details(results[index]);
+    }
+    info.onclick=showDetails;
     var editing=false;
     field.readOnly=true;
     if(keyboardHandler)document.removeEventListener('keyboardStateChange',keyboardHandler);
@@ -36,6 +44,7 @@ window.lettoSearch = function (cache, makeCard) {
       var focused=grid.contains(document.activeElement);
       var scroll=grid.scrollTop, restore=null;
       grid.textContent='';
+      info.hidden=!results.length;
       results.forEach(function(t){
         var button=document.createElement('button');
         button.type='button';
@@ -54,9 +63,13 @@ window.lettoSearch = function (cache, makeCard) {
         var meta=document.createElement('span');
         meta.textContent=t.cacheId?['Cached',t.episode].filter(Boolean).join(' · '):t.availability;
         button.appendChild(art);button.appendChild(title);button.appendChild(year);button.appendChild(meta);
-        button.onfocus=function(){selected=t.key;};
+        button.onfocus=function(){
+          selected=t.key;
+          info.textContent=window.lettoTrakt.saved(t)?'Details · Saved':'Details';
+        };
         button.onmousemove=function(){if(document.activeElement!==button)focus(button);};
         button.onclick=function(){
+          if(!t.cacheId&&!t.app){details(t);return;}
           if(t.cacheId||t.app)cache.play(t,function(){
             if(t.app)launch(t);
             else feedback.textContent='Cached copy unavailable';
@@ -137,7 +150,11 @@ window.lettoSearch = function (cache, makeCard) {
         }
         e.preventDefault();e.stopPropagation();return;
       }
-      if(active===field){
+      if(active===info){
+        if(key===13&&!e.repeat)showDetails();
+        else if(key===37||key===38||key===40)target=buttons[results.findIndex(function(t){return t.key===selected;})]||field;
+        else return;
+      }else if(active===field){
         if(key===13){
           if(!e.repeat){
             if(editing){clearTimeout(timer);lookup();stopEditing();}
@@ -163,7 +180,8 @@ window.lettoSearch = function (cache, makeCard) {
       }else if(i>=0){
         if(key===38)target=i===0?field:buttons[i-1];
         else if(key===40)target=buttons[i+1];
-        else if(key===39&&!clear.hidden)target=clear;
+        else if(key===39)target=info;
+        else if(key===457&&!e.repeat)showDetails();
         else if(key===13&&!e.repeat)active.click();
         else return;
       }else if(key===40||key===13){target=buttons[0]||field;}

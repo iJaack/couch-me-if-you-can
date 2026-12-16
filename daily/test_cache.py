@@ -38,6 +38,23 @@ class MediaCache(unittest.TestCase):
     def sync(self,watched=(),hot=()):
         self.cache.update([CURRENT],{'card':CURRENT['id']},[FILM_ITEM],list(hot),set(watched))
 
+    def test_room_name_comes_from_private_mapping_not_payload(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        (self.root/'settings.local.json').write_text(json.dumps({'tv_rooms':{'10.77.0.22':'Study'}}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        with HTTPServer(('127.0.0.1',0),svc.handler()) as http, patch.object(svc,'event',return_value=True) as event:
+            for peer,label in [('10.77.0.22','Study'),('10.77.0.22, 10.77.0.99','TV')]:
+                worker=threading.Thread(target=http.handle_request,daemon=True)
+                worker.start()
+                client=HTTPConnection('127.0.0.1',http.server_port,timeout=2)
+                client.request('POST',svc.prefix+'/api/event',json.dumps({'action':'checkpoint','source':'iPhone'}),
+                               {'X-Forwarded-For':peer})
+                self.assertTrue(json.loads(client.getresponse().read())['ok'])
+                self.assertEqual(event.call_args.args[0]['source'],label)
+                client.close()
+                worker.join(2)
+
     def test_corner_frames_require_private_prefix_and_state_does_not_start_relay(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
@@ -389,7 +406,7 @@ class MediaCache(unittest.TestCase):
             self.assertTrue(force)
             self.assertFalse(svc.state.pending_completions())
             finished.set()
-        with patch.object(svc,'reader',return_value='fixture reader'),patch('trakt_api.record_episode') as record,patch('refresh.event_refresh',side_effect=refresh):
+        with patch.object(svc.activity,'verified_reader',return_value='fixture reader'),patch('trakt_api.record_episode') as record,patch('refresh.event_refresh',side_effect=refresh):
             thread=threading.Thread(target=svc.account,daemon=True)
             thread.start()
             try:self.assertTrue(finished.wait(3))

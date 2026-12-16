@@ -35,9 +35,15 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var type: SearchKind?
   var miniseries: Bool?
   var bytes: Int64?
+  var trakt: Int?
+  var score: Double?
+  var rating: Int?
+  var historyId: String?
+  var watchedAt: Double?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
+    case trakt, score, rating, historyId, watchedAt
     case episodeNumber = "episode"
     case yearNumber = "year"
     case minutes = "runtime"
@@ -143,6 +149,11 @@ struct Snapshot: Codable {
   var saved = [Title]()
   var progress = [String: ProgressMark]()
   var updated: Date?
+  var activity: TraktActivity?
+  var outbox: [TraktEvent]?
+  var importedAccount: String?
+  var imports: [TraktEvent]?
+  var conflicts: [TraktEvent]?
 }
 
 @Model
@@ -154,6 +165,13 @@ final class LocalLibrary {
 @MainActor @Observable
 final class Screening {
   var tab = GlassDestination.home
+  var librarySection = LibrarySection.watchlist
+  var syncingActivity = false
+  var syncAgain = false
+  var activityOffline = false
+  var showImports = false
+  var showSync = false
+  var playbackBaseline = 0.0
   var selection: [GlassDestination: Title] = [:]
   var route = GlassConnectionButton.Status.disconnected
   var showConnection = false
@@ -183,7 +201,15 @@ final class Screening {
     let remote = current == activeQuery ? hits : []
     return (matches.filter(\.ready) + remote + matches).catalogueTitles
   }
-  var libraryTitles: [Title] { (saved + shelves.library).catalogueTitles }
+  var libraryTitles: [Title] {
+    guard linked else { return (saved + shelves.library).catalogueTitles }
+    switch librarySection {
+    case .watchlist: return watchlist
+    case .history: return plays
+    case .ratings: return ratedTitles
+    case .downloads: return downloads.titles
+    }
+  }
   private var activeQuery: CatalogueQuery?
   private(set) var nextPage = 1
   private var nextSource: String?
@@ -307,6 +333,7 @@ final class Screening {
       selection = selection.mapValues { old in cards.first { $0.id == old.id } ?? old }
       route = .privateNetwork
       persist()
+      await syncActivity()
     } catch {
       if !Task.isCancelled {
         route = .disconnected
@@ -386,9 +413,16 @@ final class Screening {
     }
   }
 
-  func isSaved(_ title: Title) -> Bool { saved.contains { $0.catalogueID == title.catalogueID } }
+  func isSaved(_ title: Title) -> Bool {
+    if linked, let key = watchKey(title) { return savedKeys.contains(key) }
+    return saved.contains { $0.catalogueID == title.catalogueID }
+  }
 
   func toggle(_ title: Title) {
+    if linked, let key = watchKey(title) {
+      enqueue(isSaved(title) ? "unsave" : "save", key: key, title: title)
+      return
+    }
     if isSaved(title) {
       snapshot.saved.removeAll { $0.catalogueID == title.catalogueID }
     } else {
@@ -418,6 +452,7 @@ final class Screening {
     }
     downloads.panel = nil
     if restart || position(title) >= 1 { snapshot.progress[title.id] = nil }
+    playbackBaseline = snapshot.activity?.progress[title.id]?.at ?? 0
     playing = title
   }
 
@@ -442,6 +477,7 @@ final class Screening {
     playbackFile = nil
     connectionError = nil
     snapshot = Snapshot()
+    librarySection = .watchlist
     selection = [:]
     hits = []
     query = ""

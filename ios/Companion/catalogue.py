@@ -176,7 +176,7 @@ class Trakt:
         poster = next(("https://" + p for p in paths if isinstance(p,str) and re.fullmatch(pattern,p)),None)
         imdb = str(ids.get("imdb"))
         return dict(name=title, type=kind, trakt=trakt, year=item.get("year"),
-                    runtime=item.get("runtime"), summary=item.get("overview"), poster=poster,
+                    runtime=item.get("runtime"), rating=item.get("rating"), summary=item.get("overview"), poster=poster,
                     imdb=imdb.lower() if IMDB.fullmatch(imdb) else None)
 
     def search(self, query, kind, page):

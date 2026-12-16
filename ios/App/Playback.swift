@@ -53,6 +53,18 @@ final class Playback {
   private var seeking = false
   private var generation = UUID()
   private var seekID = UUID()
+  private var reporting = false
+  private var completed = false
+  private var advanced = false
+
+  static func reachedEnd(
+    _ title: Title, seconds: Double, duration: Double,
+    ended: Bool, advanced: Bool
+  ) -> Bool {
+    guard advanced, duration > 0, seconds > 0 else { return false }
+    if title.id.hasPrefix("e-") { return duration - seconds <= 10 }
+    return ended && title.id.hasPrefix("m-")
+  }
 
   var fraction: Double { duration > 0 ? min(max(seconds / duration, 0), 1) : 0 }
 
@@ -63,6 +75,7 @@ final class Playback {
 
   func seek(_ value: Double) {
     guard duration > 0 else { return }
+    advanced = false
     seconds = max(0, min(value, 1)) * duration
     if scrubbing { return }
     let id = UUID()
@@ -90,7 +103,15 @@ final class Playback {
   }
 
   func save(_ title: Title, model: Screening) {
-    guard duration > 0, !seeking, !scrubbing, model.client != nil else { return }
+    guard duration > 0, seconds > 0, !seeking, !scrubbing, !completed, model.client != nil else {
+      return
+    }
+    if advanced, seconds < duration, playing || reporting {
+      model.enqueue(
+        playing ? "position" : "pause", key: title.id, title: title,
+        position: seconds, duration: duration)
+      if !playing { reporting = false }
+    }
     model.snapshot.progress[title.id] = ProgressMark(
       seconds: seconds, duration: duration, date: Date())
     model.persist()
@@ -104,6 +125,9 @@ final class Playback {
     let local = model.playbackFile
     let loader = local == nil ? MediaLoader(client: client, title: title, session: session) : nil
     loading = true
+    reporting = false
+    advanced = false
+    completed = false
     failure = nil
     stalled = false
     seeking = false
@@ -111,6 +135,7 @@ final class Playback {
     var leased = false
     defer {
       if id == generation {
+        playing = false
         save(title, model: model)
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -142,6 +167,16 @@ final class Playback {
       try Task.checkCancellation()
       try await MovieAudio.shared.acquire(id)
       try Task.checkCancellation()
+      var didEnd = false
+      let ending = Task { @MainActor in
+        for await _ in NotificationCenter.default.notifications(
+          named: AVPlayerItem.didPlayToEndTimeNotification, object: item
+        ).map({ _ in true }) {
+          didEnd = true
+          return
+        }
+      }
+      defer { ending.cancel() }
       player.replaceCurrentItem(with: item)
       var heartbeat = Date()
       var savedAt = Date()
@@ -157,7 +192,11 @@ final class Playback {
         {
           duration = item.duration.seconds
           loading = false
-          seconds = min(model.snapshot.progress[title.id]?.seconds ?? 0, duration)
+          let resume = model.snapshot.progress[title.id]
+          seconds = 0
+          if let resume, abs(resume.duration - duration) <= 2, resume.seconds < duration {
+            seconds = resume.seconds
+          }
           if seconds > 0 { seek(fraction) }
           setPlaying(playing)
           lastMovement = Date()
@@ -165,9 +204,30 @@ final class Playback {
         if !loading && !scrubbing && !seeking {
           let actual = player.currentTime().seconds
           if actual.isFinite {
-            if abs(seconds - actual) > 0.04 { lastMovement = Date() }
+            let delta = actual - seconds
+            if abs(delta) > 0.04 { lastMovement = Date() }
+            if playing, delta > 0.04, delta < 3, !completed {
+              advanced = true
+              if !reporting, actual < duration {
+                reporting = true
+                model.enqueue(
+                  "start", key: title.id, title: title, position: actual, duration: duration)
+              }
+            }
             seconds = max(0, min(actual, duration))
-            if seconds >= duration - 0.05 && player.timeControlStatus == .paused {
+            let ended = didEnd && seconds >= duration - 0.05
+            if !completed,
+              Self.reachedEnd(
+                title, seconds: seconds, duration: duration,
+                ended: ended, advanced: advanced)
+            {
+              completed = true
+              reporting = false
+              model.snapshot.progress[title.id] = nil
+              model.enqueue("finish", key: title.id, title: title)
+              model.persist()
+            }
+            if ended {
               seconds = duration
               setPlaying(false)
             }

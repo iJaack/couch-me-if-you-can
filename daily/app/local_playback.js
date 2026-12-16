@@ -64,6 +64,14 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var choice = null;
   var started = false, closed = false, fault = '', hideTimer;
   var completionSent=false, movieEnded=false, seekedToEnd=false, nextEntry=null;
+  var reporting=false, advanced=false, previousTime=0;
+  function activity(op){
+    if(!episodeActions||!episodeActions.activity||!started||completionSent||closed)return;
+    if(op==='start'&&(!advanced||reporting))return;
+    if(op==='pause'&&(!reporting||video.ended))return;
+    reporting=op==='start';
+    episodeActions.activity(op,video.currentTime,video.duration);
+  }
   var resume = window.lettoResume;
   var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
   var titleKey = /^(e-[1-9]\d*)-[1-9]\d*-[1-9]\d*$/.exec(cacheId||'');
@@ -301,6 +309,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   function close(replaced) {
     if (closed) return false;
     savePosition();
+    activity('pause');
     closed = true;
     clearTimeout(hideTimer);
     window.removeEventListener('keydown', onKey, true);
@@ -339,6 +348,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (isFinite(video.duration) && video.duration>0) {
       resumeTarget=null;
       seekedToEnd=target>=video.duration;
+      advanced=false;previousTime=target;
       video.currentTime = Math.max(0,Math.min(video.duration,target));
       display();
     }
@@ -400,18 +410,25 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('timeupdate',function () {
     if (!closed && started) {
       var remaining=video.duration-video.currentTime;
-      if (!video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=10) completeEpisode();
+      if(!video.paused&&!video.seeking&&video.currentTime>previousTime&&video.currentTime-previousTime<3){
+        advanced=true;activity('start');
+      }
+      previousTime=video.currentTime;
+      if (advanced && !video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=10) completeEpisode();
       if (!completionSent && Date.now()-lastCheckpoint>=5000) savePosition();
     }
     display();
   });
   video.addEventListener('loadedmetadata',function () { loadPosition();restoreAudio(); display(); });
   video.addEventListener('seeked',function () { if (!closed) savePosition(); });
-  video.addEventListener('pause',function () { if (!closed) savePosition(); display(); showControls(); });
+  video.addEventListener('pause',function () { if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
     if(closed)return;
     savePosition();display();showControls();
-    if(video.ended)completeEpisode();
+    if(video.ended&&advanced&&!seekedToEnd){
+      if(titleKey)completeEpisode();
+      else if(!completionSent){activity('finish');completionSent=true;}
+    }
     if(!next.disabled)next.focus();
   });
   video.addEventListener('error',failed);

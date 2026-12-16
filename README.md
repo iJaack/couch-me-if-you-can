@@ -1,6 +1,6 @@
 # Couch Me If You Can
 
-Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
+Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, a shared Watchlist, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
 
 Start with the [first public preview](https://github.com/iJaack/couch-me-if-you-can/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
@@ -59,6 +59,14 @@ Open **Library** for the demo shelves or **Apps** for the starter shortcuts. The
 The second IPK, `io.github.ijaack.tvhub.corner`, is optional. Its Canale 5 overlay needs a configured LAN companion service and webOS support for an overlay window. Trakt Up Next, cross-service search, and cached playback also use the companion setup. Replacing the default launcher or intercepting the Home button requires a separate integration on rooted webOS.
 
 The public packages use their own app IDs, so they can be installed alongside the household build. Each has separate app data. Existing feed-delivery scripts targeting the household app ID need separate configuration to deliver to this build.
+
+## Watch across devices
+
+The Mini shares one verified Trakt account with the paired iPhone and the TVs. The Library has a Watchlist, dated plays and personal ratings. Downloads stay on the phone. Select the saves to import on the phone or leave them there. Custom lists are outside this integration.
+
+Start a cached movie or episode on one device and resume on another. An interrupted video keeps its position. An episode counts as watched in the last ten seconds of playback and a movie at its natural end. A manual mark adds one play. Removing a play targets just that date, even after a rewatch. In Details, choose a rating from 1 to 10 for the movie, series or individual episode.
+
+Update the cache worker, including `trakt_sync.py`, and the mobile companion together. Keep the existing private settings, pairing records and media cache. The worker stores pending changes and the last confirmed activity in `media-cache/activity-v1.json`. Back up this file alongside `state.json` before an upgrade. For room names in Resume, map known TV client addresses to short display names under `tv_rooms` in the private `settings.local.json`. Unmapped clients appear as TV. If a service goes offline, changes wait for the same account. Review any competing offline positions on the phone before replacing the one on the Mini. Keep pending work during rollback and never replay it against a different account.
 
 ## Run the backend tests
 

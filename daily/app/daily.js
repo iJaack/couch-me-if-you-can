@@ -29,6 +29,11 @@ window.upNext = function (base, live) {
   function title(r,provider) {
     if(typeof r.name!=='string'||!r.name.trim()||r.name.length>110)throw Error('name');
     var item={name:r.name,source:provider[0],app:provider[1],color:'#214761'};
+    if(Number.isInteger(r.trakt)&&r.trakt>0){
+      item.traktId=(r.type==='movie'?'m-':'s-')+r.trakt;
+      if(r.season>0&&r.episode>0)item.traktId='e-'+r.trakt+'-'+r.season+'-'+r.episode;
+    }
+    if(typeof r.score==='number'&&r.score>0&&r.score<=10)item.score=Math.round(r.score*10)/10;
     if(provider[2]){
       if(!/^[0-9]{7,9}$/.test(provider[2]))throw Error('id');
       item.params={contentTarget:'m=https://www.netflix.com/title/'+provider[2]+'&source_type=4'};

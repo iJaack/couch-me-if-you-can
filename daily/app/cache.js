@@ -20,7 +20,7 @@ window.lettoCache = (function () {
       xhr.timeout=path.indexOf('search?')===0?45000:1800;
       xhr.onload=function() {
         var parsed=null;
-        if(xhr.status===200 && xhr.responseText.length<600000){
+        if(xhr.status===200 && xhr.responseText.length<(path==='trakt'?12000000:600000)){
           try{parsed=JSON.parse(xhr.responseText);}catch(ignore){}
         }
         done(parsed);
@@ -42,6 +42,7 @@ window.lettoCache = (function () {
       if(listener)listener();
       window.dispatchEvent(new Event('letto-cache-state'));
       if(reachable){
+        if(window.lettoTrakt)window.lettoTrakt.connect(request,listener);
         sendReceipts();
         if(view.resume){
           Object.keys(pendingCheckpoints).forEach(sendCheckpoint);
@@ -53,6 +54,7 @@ window.lettoCache = (function () {
   function configure(value) {
     var target=address(value)?value:'';
     if(target===endpoint)return;
+    if(window.lettoTrakt)window.lettoTrakt.reset();
     endpoint=target;polling=false;reachable=false;view=null;generation++;
     refresh();
   }
@@ -143,6 +145,7 @@ window.lettoCache = (function () {
     opening=true;
     var media=endpoint+'/media/'+data.id+'.mp4';
     var shared=!!view.resume, step=0;
+    var source='TV';
     request('POST','event',{id:data.id,session:session,action:'start',sharedResume:shared,
       recover:shared?pendingCheckpoints[data.id]:undefined},function(reply){
       opening=false;
@@ -159,9 +162,14 @@ window.lettoCache = (function () {
         return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
       }),data.id,{
         resume:reply.resume,
+        activity:function(op,position,duration){
+          if(!shared||!window.lettoTrakt||!window.lettoTrakt.enabled())return;
+          if(op!=='finish'&&!(position>=0&&position<duration&&duration<=86400))return;
+          window.lettoTrakt.send(op,data.id,{session:session,position:position,duration:duration,source:source});
+        },
         checkpoint:function(point){
           if(!shared)return;
-          pendingCheckpoints[data.id]={id:data.id,session:session,action:'checkpoint',step:++step,point:point};
+          pendingCheckpoints[data.id]={id:data.id,session:session,action:'checkpoint',step:++step,point:point,source:source};
           storeCheckpoints();sendCheckpoint(data.id);
         },
         next:function(){return next(data.id);},

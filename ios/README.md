@@ -1,6 +1,12 @@
 # TV Hub for iPhone Duo
 
-TV Hub browses the household TV feed. Build 0.1 (4) can stream compatible MP4 files from the Mini and download individual movies or episodes to iPhone. The phone retains existing saves, watch progress and the last catalog snapshot. Trakt and the TV watchlist remain read-only.
+TV Hub 0.1 (5) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+
+## Watch with Trakt
+
+Use the bookmark for the shared Watchlist. In Library, open History to remove a single dated play or Ratings to review a score. A series and an episode can have separate ratings. Downloaded files remain on this phone until you remove them or disconnect.
+
+Review existing iPhone saves before importing them. Only selected titles move to the Watchlist after confirmation. Playing offline keeps changes on the phone for the same account. If another device has a newer position, choose which one to resume when you reconnect. Keep the Mini's cache worker and the mobile companion up to date together.
 
 ## Watch on iPhone
 
@@ -74,6 +80,8 @@ work="$(mktemp -d)"
 ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=24 -t 42 -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$work/test.mp4"
 python3 Fixtures/fixture.py "$work/test.mp4" --downloads
 ```
+
+Add `--trakt` to exercise a synthetic account with two plays of the same episode, separate ratings, shared progress and a Watchlist. Restart without that flag for the original unlinked download and pairing scenarios. The synthetic account is held in memory and never connects to Trakt.
 
 Leave the fixture running in that terminal while testing. Only a simulator Debug build accepts `http://127.0.0.1:19190` with the fixture code `012345ABCDEF`. Use a fresh, isolated Duo simulator. Never pair a UI test with a household library.
 

@@ -83,6 +83,8 @@ def search_titles(rows):
         result.append(dict(name=title,type=kind,trakt=ident,year=item.get('year'),
                            tmdb=tmdb if type(tmdb) is int and tmdb>0 else None,
                            poster=trakt_art(item,kind,'poster')))
+        if type(item.get('rating')) in (int,float) and 0 < item['rating'] <= 10:
+            result[-1]['score'] = round(item['rating'],1)
         if len(result)==15:break
     return result
 
@@ -163,6 +165,8 @@ def build(get,queue,seen,now,previous,cache,activity=False,hidden=None,stremio=N
             desc=' '.join((t.get('overview') or '').split())
             if len(desc)>118:desc=desc[:115].rsplit(' ',1)[0]+'…'
             cards.append(dict(name=t['title'],service=service,summary=desc,img=picture(t),**extra))
+            if t['ids'].get('trakt'):
+                cards[-1].update(trakt=t['ids']['trakt'],type='show',score=t.get('rating'))
             if title_id and service in ('netflix','prime','apple'):cards[-1][service]=title_id
             counts[service]=counts.get(service,0)+1
             used.add(key(t['title']))
