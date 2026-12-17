@@ -28,6 +28,8 @@ from stremio_sources import torrentio_endpoint
 
 ROOT = Path(__file__).resolve().parent
 RECHECK = 300
+EPISODE_SOURCE_RETRY = 5 * 60
+DOWNLOAD_FAILURE_RETRY = 60 * 60
 SLOW_PREFETCH_DEPTH = 5
 
 
@@ -401,9 +403,11 @@ class Service:
                 retry = -60
                 outcome = 'Download worker busy'
             except Exception as error:
-                retry = 3600
+                source_unavailable = isinstance(error, cache_media.Unavailable)
+                retry = (EPISODE_SOURCE_RETRY if source_unavailable and item['kind'] == 'series'
+                         else DOWNLOAD_FAILURE_RETRY)
                 outcome = 'No complete playable source was available'
-                reason=str(error) if isinstance(error,cache_media.Unavailable) else type(error).__name__
+                reason = str(error) if source_unavailable else type(error).__name__
                 print('Cache source deferred',identity,reason,flush=True)
             else:
                 outcome = 'Ready to play'

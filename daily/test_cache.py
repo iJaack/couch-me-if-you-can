@@ -38,6 +38,44 @@ class MediaCache(unittest.TestCase):
     def sync(self,watched=(),hot=()):
         self.cache.update([CURRENT],{'card':CURRENT['id']},[FILM_ITEM],list(hot),set(watched))
 
+    def test_worker_schedules_retries_by_failure_and_media_kind(self):
+        cases = (
+            (CURRENT, media.Unavailable, 300),
+            (FILM_ITEM, media.Unavailable, 3600),
+            (CURRENT, RuntimeError, 3600),
+            (CURRENT, media.WaitingForSpace, -900),
+            (CURRENT, media.EngineBusy, -60),
+        )
+        for item, failure, delay in cases:
+            with self.subTest(kind=item['kind'], failure=failure.__name__):
+                with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    base = Path(directory)
+                    (base/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+                    svc = Service(base, dict(lan='10.77.0.21', clients=['10.77.0.22'], token='a'*48))
+                    self.now = NOW
+                    svc.state.now = lambda: self.now
+                    episodes, movies = ([item], []) if item['kind'] == 'series' else ([], [item])
+                    links = {'card':item['id']} if episodes else {}
+                    svc.state.update(episodes, links, movies, [], set())
+                    svc.trakt_ok.set()
+
+                    def fail_source(*args, **kwargs):
+                        svc.stop.set()
+                        raise failure('test failure')
+
+                    with svc.search_pool, patch.object(media, 'acquire', side_effect=fail_source) as acquire:
+                        # Stop on the first attempt even if the fixture never becomes eligible.
+                        with patch.object(svc.state.wake, 'wait', side_effect=lambda _: svc.stop.set()):
+                            svc.download(media.PORT_PAIRS[0])
+                    acquire.assert_called_once()
+                    deadline = NOW + abs(delay)
+                    persisted = json.loads(svc.state.path.read_text())
+                    self.assertEqual(persisted['retry'][item['id']], deadline if delay > 0 else -deadline)
+                    self.now = deadline - 1
+                    self.assertIsNone(svc.state.task())
+                    self.now = deadline
+                    self.assertEqual(svc.state.task()['id'], item['id'])
+
     def test_room_name_comes_from_private_mapping_not_payload(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         (self.root/'settings.local.json').write_text(json.dumps({'tv_rooms':{'10.77.0.22':'Study'}}))
