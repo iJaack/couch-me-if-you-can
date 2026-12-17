@@ -251,6 +251,7 @@ final class Screening {
   var notice: String?
   var busy = false
   var loaded = false
+  private var restoring = false
   var client: Companion? {
     didSet { if let client { downloads.attach(client) } }
   }
@@ -294,7 +295,9 @@ final class Screening {
   }
 
   func restore(using context: ModelContext) async {
-    guard !loaded else { return }
+    guard !loaded, !restoring else { return }
+    restoring = true
+    defer { restoring = false }
     self.context = context
     do {
       if let pair = try Pairing.current() {
@@ -304,6 +307,13 @@ final class Screening {
           snapshot = (try? JSONDecoder().decode(Snapshot.self, from: record.payload)) ?? Snapshot()
         }
       }
+      #if os(macOS)
+      if client == nil, let invite = try await MacHost.automaticInvitation(), !Task.isCancelled {
+        if let error = await self.pair(invite) { notice = error.localizedDescription }
+        loaded = true
+        return
+      }
+      #endif
     } catch { notice = error.localizedDescription }
     loaded = true
     await refresh()
@@ -507,6 +517,9 @@ final class Screening {
       try context?.delete(model: LocalLibrary.self)
       try context?.save()
       try Pairing.clear()
+      #if os(macOS)
+      if MacHost.detected { MacHost.suppressAutomaticPairing() }
+      #endif
     } catch {
       notice = error.localizedDescription
       return

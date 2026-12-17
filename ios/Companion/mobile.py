@@ -1,6 +1,7 @@
 """Loopback-only TV Hub adapter for Tailscale Serve. Python standard library only."""
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import hmac
 from http.client import HTTPConnection
@@ -22,6 +23,7 @@ import living_room
 
 MEDIA = re.compile(r"(?:m-[1-9]\d{0,11}|e-[1-9]\d{0,11}-[1-9]\d{0,2}-[1-9]\d{0,3})",re.ASCII)
 LOCK = threading.RLock()
+INVITES = ("pair.json", "pair-local.json")
 
 
 def digest(value):
@@ -38,10 +40,19 @@ def store(path, data):
     os.replace(f.name,path)
 
 
-def issue(root):
-    # The operator displays this once on a private terminal, never in server logs.
+@contextlib.contextmanager
+def invite_lock(root):
+    with (root/"pair.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        yield
+
+
+def issue(root,*,local=False):
+    # The code goes to the local caller, never to server logs.
     code = secrets.token_hex(6).upper()
-    store(root/"pair.json",dict(code=digest(code),expires=time.time()+600))
+    name = "pair-local.json" if local else "pair.json"
+    with invite_lock(root):
+        store(root/name,dict(code=digest(code),expires=time.time()+(60 if local else 600)))
     return code
 
 
@@ -58,14 +69,20 @@ class Access:
         return read(self.devices) if self.devices.exists() else {}
 
     def pair(self,code):
-        with LOCK:
-            pending=self.root/"pair.json"
-            if not pending.exists() or not isinstance(code,str):
+        if not isinstance(code,str):
+            return None
+        provided=digest(code.strip().upper())
+        with LOCK, invite_lock(self.root):
+            for name in INVITES:
+                pending=self.root/name
+                if not pending.exists():
+                    continue
+                value=read(pending)
+                if value["expires"]>time.time() and hmac.compare_digest(value["code"],provided):
+                    pending.unlink()
+                    break
+            else:
                 return None
-            value=read(pending)
-            if value["expires"]<=time.time() or not hmac.compare_digest(value["code"],digest(code.strip().upper())):
-                return None
-            pending.unlink()
             token=secrets.token_urlsafe(32)
             keys={k:v for k,v in self.keys().items() if v>time.time()}
             keys[digest(token)]=time.time()+180*86400
@@ -557,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("command",choices=["serve","issue","revoke-all","configure"])
+    parser.add_argument("command",choices=["serve","issue","issue-local","revoke-all","configure"])
     parser.add_argument("--root",type=Path,default=Path(__file__).resolve().parent)
     parser.add_argument("--base",type=Path,default=Path.home()/"Library/Application Support/Letto")
     args=parser.parse_args()
@@ -569,11 +586,13 @@ def main():
         if not login:
             raise SystemExit("A personal Tailscale owner is required.")
         store(args.root/"owner.json",dict(owner=digest(login)))
-    elif args.command=="issue":
-        print(issue(args.root))
+    elif args.command in ("issue","issue-local"):
+        print(issue(args.root,local=args.command=="issue-local"))
     elif args.command=="revoke-all":
-        store(args.root/"devices.json",{})
-        (args.root/"pair.json").unlink(missing_ok=True)
+        with invite_lock(args.root):
+            store(args.root/"devices.json",{})
+            for name in INVITES:
+                (args.root/name).unlink(missing_ok=True)
     else:
         import sys
         sys.path.insert(0,str(args.base.resolve()))

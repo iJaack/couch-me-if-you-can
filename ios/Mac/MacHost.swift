@@ -7,10 +7,23 @@ enum MacHost {
   private static let cache = home.appending(path: "Library/Application Support/Letto")
   private static let agent = home.appending(path: "Library/LaunchAgents/me.jaack.tvhub.mobile.plist")
   private static let endpoint = URL(string: "http://127.0.0.1:19189/v1/library")!
+  private static let skipAutomaticPairing = "skipAutomaticHostPairing"
 
   static var detected: Bool {
     FileManager.default.fileExists(atPath: agent.path)
       && FileManager.default.fileExists(atPath: state.appending(path: "owner.json").path)
+  }
+
+  static func suppressAutomaticPairing() {
+    UserDefaults.standard.set(true, forKey: skipAutomaticPairing)
+  }
+
+  static func automaticInvitation() async throws -> PairInvite? {
+    guard detected, !UserDefaults.standard.bool(forKey: skipAutomaticPairing),
+          await isRunning(), !Task.isCancelled
+    else { return nil }
+    let invitation = try await issue(local: true)
+    return try PairInvite(address: invitation.origin.absoluteString, code: invitation.code)
   }
 
   struct Status: Sendable {
@@ -103,15 +116,19 @@ enum MacHost {
       let trakt = FileManager.default.isReadableFile(atPath: cache.appending(path: "trakt-session.json").path)
       return (privateOrigin(), bytes, trakt, devices)
     }
+    let running = await isRunning()
+    let (origin, bytes, trakt, devices) = await metadata.value
+    return Status(running: running, origin: origin, mediaBytes: bytes, trakt: trakt, devices: devices)
+  }
+
+  private static func isRunning() async -> Bool {
     var probe = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
     probe.httpMethod = "HEAD"
     let response = try? await URLSession.shared.data(for: probe).1 as? HTTPURLResponse
-    let (origin, bytes, trakt, devices) = await metadata.value
-    return Status(running: response?.statusCode == 403, origin: origin, mediaBytes: bytes,
-                  trakt: trakt, devices: devices)
+    return response?.statusCode == 403
   }
 
-  static func issue() async throws -> Invitation {
+  static func issue(local: Bool = false) async throws -> Invitation {
     try await Task.detached(priority: .userInitiated) {
       guard detected, let origin = privateOrigin(),
         let worker = Bundle.main.url(forResource: "mobile", withExtension: "py"),
@@ -120,7 +137,8 @@ enum MacHost {
         let executable = (plist["ProgramArguments"] as? [String])?.first,
         executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
       else { throw HubError.service }
-      let data = try run(URL(filePath: executable), ["-B", worker.path, "issue", "--root", state.path])
+      let action = local ? "issue-local" : "issue"
+      let data = try run(URL(filePath: executable), ["-B", worker.path, action, "--root", state.path])
       let code = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       guard code.range(of: "^[A-F0-9]{12}$", options: .regularExpression) != nil else {
         throw HubError.invalid

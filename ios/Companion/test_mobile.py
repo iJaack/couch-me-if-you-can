@@ -86,6 +86,22 @@ class TestMobile(unittest.TestCase):
     def stream(self,r="bytes=3-5",method="GET"):
         return self.send("media/m-1",headers={"Range":r,"X-Playback-Session":self.session},method=method)
 
+    def test_local_pairing_preserves_the_manual_invite(self):
+        manual=issue(self.root)
+        local=issue(self.root,local=True)
+        self.assertEqual(self.send("pair",{"code":local},user="not-owner")[0],403)
+        self.assertEqual(self.send("pair",{"code":local})[0],200)
+        self.assertEqual(self.send("pair",{"code":local})[0],401)
+        self.assertEqual(self.send("pair",{"code":manual})[0],200)
+
+    def test_expired_local_invite_does_not_affect_manual_pairing(self):
+        with patch("mobile.time.time",return_value=100):
+            local=issue(self.root,local=True)
+            manual=issue(self.root)
+        with patch("mobile.time.time",return_value=161):
+            self.assertEqual(self.send("pair",{"code":local})[0],401)
+            self.assertEqual(self.send("pair",{"code":manual})[0],200)
+
     def test_pairing_boundary(self):
         self.assertEqual(self.send("library")[0],401)
         code=issue(self.root)
