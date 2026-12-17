@@ -120,7 +120,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (!cacheId) return;
     if (completionSent || video.ended) {
       resume.clear(cacheId);
-      if (!titleKey && video.ended && episodeActions && !movieEnded) {
+      if (!episodeIdentity && video.ended && episodeActions && !movieEnded) {
         movieEnded=true;
         episodeActions.checkpoint(null);
       }
@@ -401,7 +401,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function completeEpisode() {
-    if (!titleKey || !episodeActions || !started || seekedToEnd || completionSent) return;
+    if (!episodeIdentity || !episodeActions || !started || seekedToEnd || completionSent) return;
     completionSent=true;
     resume.clear(cacheId);
     episodeActions.complete();
@@ -472,7 +472,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(closed)return;
     savePosition();display();showControls();
     if(video.ended&&advanced&&!seekedToEnd){
-      if(titleKey)completeEpisode();
+      if(episodeIdentity)completeEpisode();
       else if(!completionSent){activity('finish');completionSent=true;}
     }
     if(!next.disabled)next.focus();
