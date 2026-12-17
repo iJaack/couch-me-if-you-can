@@ -57,6 +57,7 @@ class Service:
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
+        self.failed_episode_sources = cache_media.FailedEpisodeSources()
         self.state = policy.State(self.directory/'state.json',self.media)
         config = policy.load(base/'stremio-up.json',{})
         self.addon = torrentio_endpoint(config,('italian','english'))
@@ -393,7 +394,8 @@ class Service:
                 if not reused:
                     cache_media.acquire(
                         item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates,
-                        stage=lambda status: self.dashboard.stage(identity, status))
+                        stage=lambda status: self.dashboard.stage(identity, status),
+                        failed_episodes=self.failed_episode_sources)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:

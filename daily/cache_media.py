@@ -24,6 +24,8 @@ FFPROBE = '/opt/homebrew/bin/ffprobe'
 SOURCE_LIMIT = 2_500_000_000
 CACHE_RATE = 8 * 1024**2
 SOURCE_TRIALS = 6
+EPISODE_SOURCE_COOLDOWN = 60 * 60
+MAX_FAILED_EPISODE_SOURCES = 1024
 TRIAL_MIN_SPEED = 128 * 1024
 TRIAL_SPEED_WINDOW = 35
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
@@ -90,6 +92,30 @@ class WaitingForSpace(Exception):
 
 class EngineBusy(Exception):
     pass
+
+
+class FailedEpisodeSources:
+    """Keep recent source failures local to this worker and audio preference."""
+
+    def __init__(self):
+        self.deadlines = {}
+        self.lock = threading.Lock()
+
+    def eligible(self, episode, choices):
+        with self.lock:
+            untried = [choice for choice in choices if (episode, choice[1:3]) not in self.deadlines]
+            if untried:
+                return untried
+            now = time.monotonic()
+            return [choice for choice in choices if self.deadlines[episode, choice[1:3]] <= now]
+
+    def reject(self, episode, choice):
+        with self.lock:
+            key = (episode, choice[1:3])
+            self.deadlines.pop(key, None)
+            self.deadlines[key] = time.monotonic() + EPISODE_SOURCE_COOLDOWN
+            if len(self.deadlines) > MAX_FAILED_EPISODE_SOURCES:
+                del self.deadlines[next(iter(self.deadlines))]
 
 
 class DownloadRates:
@@ -359,7 +385,8 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     return False
 
 
-def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage=lambda _status: None):
+def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
+            stage=lambda _status: None, failed_episodes=None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
@@ -374,10 +401,23 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
         raise Unavailable('No matching source')
     if interrupted():
         raise Interrupted()
+    episode = (item['id'], preferred)
+    if not film and failed_episodes is not None:
+        choices = failed_episodes.eligible(episode, choices)
+        if not choices:
+            raise Unavailable('All matching episode sources recently failed')
+    else:
+        failed_episodes = None
+
+    def reject_source(choice):
+        if failed_episodes is not None and not interrupted():
+            failed_episodes.reject(episode, choice)
+
     attempted = False
     runtime_mismatch = False
     fastest_partial = None
     shortest_estimate = math.inf
+    has_untried_sources = failed_episodes is not None and len(choices) > SOURCE_TRIALS
     choices = choices[:SOURCE_TRIALS]
     with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
         trial = Path(directory)
@@ -389,7 +429,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
             if saved and (fallback or choice[0][0]<2 or alternative_tried):
                 break
             if fallback:
-                if fastest_partial is None:
+                if has_untried_sources or fastest_partial is None:
                     break
                 choice = fastest_partial
             if interrupted():
@@ -448,15 +488,13 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                     except Interrupted:
                         if interrupted():
                             raise
-                        if not budget(0) and not saved:
-                            raise WaitingForSpace()
                         good = False
                     finally:
                         elapsed = time.monotonic() - started
                 except (EngineBusy, Unavailable):
                     if not saved:
                         raise
-                    good = False
+                    break
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -466,6 +504,13 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                             process.kill()
                             process.wait()
             if not good or not raw.is_file() or raw.stat().st_size < 20_000_000:
+                if interrupted():
+                    raise Interrupted()
+                if not budget(0):
+                    if saved:
+                        break
+                    raise WaitingForSpace()
+                reject_source(choice)
                 received = raw.stat().st_size if raw.is_file() else 0
                 if not fallback and not good and 0 < received < maxsize:
                     estimate = length * elapsed / received
@@ -475,11 +520,16 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                 raw.unlink(missing_ok=True)
                 continue
             try:
-                video, audio, subtitles, duration = probe(raw)
+                try:
+                    video, audio, subtitles, duration = probe(raw)
+                except (ValueError, KeyError, subprocess.CalledProcessError):
+                    reject_source(choice)
+                    continue
                 tracks=audio_plan(audio)
                 if preferred:
                     tracks=[(track,code) for track,code in tracks if code==preferred]
                 if not video or not tracks or not 240 < duration < 18000:
+                    reject_source(choice)
                     continue
                 if film and not matches_movie_runtime(runtime,duration):
                     runtime_mismatch = True
@@ -495,11 +545,13 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                        '-map', '0:v:0', *video_args,*mux_audio(tracks),
                        '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
                 if not run(cmd, interrupted, 1800):
+                    reject_source(choice)
                     continue
                 v, a, _, end = probe(staged)
                 labels=[lang for _,lang in tracks]
                 if (not v or v['codec_name']!='h264' or not a or abs(end-duration)>2 or
                         any(x['codec_name']!='aac' for x in a) or [audio_language(x) for x in a]!=labels):
+                    reject_source(choice)
                     continue
                 if film and not movie_video_matches(runtime,v,a,end):
                     runtime_mismatch = True
@@ -509,6 +561,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                 # Do not advertise a partly written or undecodable file.
                 for sample_time in (5, int(end)-8):
                     if not decode_sample(staged,sample_time,interrupted):
+                        reject_source(choice)
                         break
                 else:
                     bilingual = set(labels)==set(cache_subtitles.CODES)
@@ -521,6 +574,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, sta
                     remaining = choices[position+1:]
                     if preferred and preferred not in captions:
                         # Keep looking without replacing an existing playable edition.
+                        reject_source(choice)
                         continue
                     try_alternative = (not preferred and not bilingual and
                                        any(candidate[0][0]>=2 for candidate in remaining))

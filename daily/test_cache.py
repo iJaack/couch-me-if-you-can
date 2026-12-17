@@ -198,6 +198,55 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
         commit.assert_called_once()
 
+    def test_episode_retries_skip_failed_sources_until_the_cooldown_expires(self):
+        choices = [((4,), letter * 40, 0, 40_000_000) for letter in 'abcdefg']
+        engine = MagicMock()
+        engine.__enter__.return_value.poll.return_value = 0
+        failures = media.FailedEpisodeSources()
+        attempted = []
+
+        def stalled(args, interrupted, timeout):
+            attempted.append(args[-1].split('/')[-2])
+            return False
+
+        def acquire(budget):
+            media.acquire(CURRENT, 'fixture', self.root, Mock(), lambda: False, budget,
+                          media.PORT_PAIRS[0], media.DownloadRates(self.root/'rate'),
+                          failed_episodes=failures)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media, 'fetch', return_value=[]))
+            stack.enter_context(patch.object(media, 'select', return_value=choices))
+            stack.enter_context(patch.object(media.socket, 'socket'))
+            stack.enter_context(patch.object(media.subprocess, 'Popen', return_value=engine))
+            stack.enter_context(patch.object(media, 'engine_ready'))
+            stack.enter_context(patch.object(media, 'run', side_effect=stalled))
+            stack.enter_context(patch.object(media.time, 'monotonic', side_effect=lambda: self.now))
+
+            with self.assertRaises(media.WaitingForSpace):
+                acquire(lambda size: False)
+            self.assertEqual(attempted, [])
+            with self.assertRaises(media.Unavailable):
+                acquire(lambda size: True)
+            self.now += 300
+            with self.assertRaises(media.Unavailable):
+                acquire(lambda size: True)
+            self.assertEqual(attempted, [choice[1] for choice in choices])
+
+            with self.assertRaisesRegex(media.Unavailable, 'recently failed'):
+                acquire(lambda size: True)
+            self.assertEqual(len(attempted), len(choices))
+            self.now += media.EPISODE_SOURCE_COOLDOWN
+            new_choice = ((4,), 'h' * 40, 0, 40_000_000)
+            choices.append(new_choice)
+            with self.assertRaises(media.Unavailable):
+                acquire(lambda size: True)
+            self.assertEqual(attempted.pop(), new_choice[1])
+            with self.assertRaises(media.Unavailable):
+                acquire(lambda size: True)
+            self.assertEqual(attempted[len(choices) - 1:],
+                             [choice[1] for choice in choices[:media.SOURCE_TRIALS]])
+
     def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
@@ -717,7 +766,7 @@ class MediaCache(unittest.TestCase):
         settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failed_episodes):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
