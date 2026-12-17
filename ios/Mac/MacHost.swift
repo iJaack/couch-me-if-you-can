@@ -128,17 +128,37 @@ enum MacHost {
     return response?.statusCode == 403
   }
 
+  private static func runCompanion(_ arguments: [String]) throws -> Data {
+    guard detected,
+      let worker = Bundle.main.url(forResource: "mobile", withExtension: "py"),
+      let plist = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: agent), format: nil) as? [String: Any],
+      let executable = (plist["ProgramArguments"] as? [String])?.first,
+      executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
+    else { throw HubError.service }
+    return try run(URL(filePath: executable), ["-B", worker.path] + arguments)
+  }
+
+  static func cacheDashboard() async throws -> CacheDashboardSnapshot {
+    try await Task.detached(priority: .utility) {
+      let response = try runCompanion(["cache-dashboard", "--base", cache.path])
+      return try JSONDecoder().decode(CacheDashboardSnapshot.self, from: response)
+    }.value
+  }
+
+  static func retryCacheItem(_ id: String) async throws -> Bool {
+    struct Response: Decodable { let ok: Bool }
+    return try await Task.detached(priority: .userInitiated) {
+      let response = try runCompanion(["cache-dashboard", "--base", cache.path, "--retry", id])
+      return try JSONDecoder().decode(Response.self, from: response).ok
+    }.value
+  }
+
   static func issue(local: Bool = false) async throws -> Invitation {
     try await Task.detached(priority: .userInitiated) {
-      guard detected, let origin = privateOrigin(),
-        let worker = Bundle.main.url(forResource: "mobile", withExtension: "py"),
-        let plist = try PropertyListSerialization.propertyList(
-          from: Data(contentsOf: agent), format: nil) as? [String: Any],
-        let executable = (plist["ProgramArguments"] as? [String])?.first,
-        executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
-      else { throw HubError.service }
+      guard detected, let origin = privateOrigin() else { throw HubError.service }
       let action = local ? "issue-local" : "issue"
-      let data = try run(URL(filePath: executable), ["-B", worker.path, action, "--root", state.path])
+      let data = try runCompanion([action, "--root", state.path])
       let code = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       guard code.range(of: "^[A-F0-9]{12}$", options: .regularExpression) != nil else {
         throw HubError.invalid
@@ -149,6 +169,7 @@ enum MacHost {
 }
 
 struct MacHostSections: View {
+  @Environment(\.openWindow) private var openWindow
   @State private var status: MacHost.Status?
   @State private var invite: MacHost.Invitation?
   @State private var devicesExpanded = false
@@ -169,6 +190,11 @@ struct MacHostSections: View {
       Button("Check server") { Task { status = await MacHost.status() } }
     }
     Section("Server") {
+      Button {
+        openWindow(id: "server-dashboard")
+      } label: {
+        Label("Open Server Dashboard", systemImage: "server.rack")
+      }
       LabeledContent("Media cache", value: status?.mediaBytes.map {
         ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
       } ?? "Unavailable")

@@ -73,6 +73,12 @@ If a phone is lost or disconnected while offline, the operator can invalidate **
 
 The included companion adds optional byte counts for ready videos and distinguishes missing files from busy playback sessions. Downloads also work with the previous media contract. TV Hub acquires a separate lease, checks the size with HEAD, performs a single authenticated GET and renews the lease during longer downloads. iPhone copies live in Application Support, excluded from backup. The app verifies the checksum before local playback.
 
+## Mac cache dashboard
+
+Open the Mac app on the cache host and choose **Open Server Dashboard** in Settings. It shows the live queue, current download or conversion, recent cached items, and the media-cache space in use. A waiting item with a scheduled retry can be sent back to the worker queue with **Retry now**.
+
+The dashboard uses an owner-only Unix socket beside the cache state. Install `daily/cache_server.py`, `daily/cache_media.py`, and `daily/cache_dashboard.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
+
 ## Search and Discover
 
 Search matches your on-device shelves and saved titles. The updated companion adds paged Trakt results and an optional personal IMDb index. Use a title, an alternate title, a year, a title with a year, or an IMDb title ID. The All, Movies and Series filters apply to both local and remote results. Search loads each active source in pages of 25. When one source is unavailable the other stays usable. The previous iPhone build can still request the original unpaged search.

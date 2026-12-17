@@ -1,6 +1,7 @@
 """Private LAN control for the existing Caddy and Stremio playback path."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 
+import cache_dashboard
 import cache_media
 import cache_policy as policy
 from corner_feed import CornerFeed
@@ -60,6 +62,7 @@ class Service:
         self.stop = threading.Event()
         self.corner = CornerFeed(self.work,self.stop)
         self.trakt_ok = threading.Event()
+        self.dashboard = cache_dashboard.Dashboard(self.state, self.trakt_ok.is_set)
         self.condition = threading.Event()
         self.account_wake = threading.Event()
         self.last_home_trigger = 0
@@ -354,26 +357,34 @@ class Service:
                 return self.state.download_budget(identity,size,self.work)
 
             retry = 0
+            outcome = 'Attempt interrupted'
+            self.dashboard.start(identity)
             try:
                 print('Cache download',identity,'port',ports[0],flush=True)
                 reused = signature and cache_media.reuse_language(
                     self.state.file(identity),language,self.work,commit,interrupted,budget)
                 if not reused:
-                    cache_media.acquire(item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates)
+                    cache_media.acquire(
+                        item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates,
+                        stage=lambda status: self.dashboard.stage(identity, status))
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
                 retry = -900
+                outcome = 'Waiting for cache space'
             except cache_media.EngineBusy:
                 retry = -60
+                outcome = 'Download worker busy'
             except Exception as error:
                 retry = 3600
+                outcome = 'No complete playable source was available'
                 reason=str(error) if isinstance(error,cache_media.Unavailable) else type(error).__name__
                 print('Cache source deferred',identity,reason,flush=True)
             else:
+                outcome = 'Ready to play'
                 print('Cache ready',identity,flush=True)
             finally:
-                self.state.finish(identity,retry,language=language)
+                self.dashboard.finish(identity,retry,language=language,message=outcome)
 
     def handler(self):
         service=self
@@ -495,7 +506,14 @@ class Service:
 """
 
     def run(self):
-        http=ThreadingHTTPServer(('127.0.0.1',19186),self.handler())
+        with ThreadingHTTPServer(('127.0.0.1',19186),self.handler()) as http, ExitStack() as stack:
+            try:
+                stack.enter_context(cache_dashboard.serve(self.directory, self.dashboard))
+            except (OSError, ValueError):
+                print('Cache operator controls unavailable',flush=True)
+            self.run_workers(http)
+
+    def run_workers(self, http):
         cfg=self.directory/'Caddyfile'
         cfg.write_text(self.caddyfile())
         background=[threading.Thread(target=http.serve_forever,daemon=True),

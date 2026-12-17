@@ -627,13 +627,14 @@ class MediaCache(unittest.TestCase):
         settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
                 running.wait()
                 self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE // slot_count)
                 settled.wait()
+            stage('Converting')
             staged = work/(item['id']+'.mp4')
             staged.write_bytes(b'checked')
             self.assertTrue(commit(staged,{},8400))

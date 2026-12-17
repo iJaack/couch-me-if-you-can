@@ -22,6 +22,14 @@ struct TVHubApp: App {
         .preferredColorScheme(.dark)
         .frame(width: 490, height: 490)
     }
+
+    Window("Server Dashboard", id: "server-dashboard") {
+      ServerDashboard()
+        .preferredColorScheme(.dark)
+    }
+    .defaultSize(width: 870, height: 590)
+    .defaultLaunchBehavior(.suppressed)
+    .restorationBehavior(.disabled)
     #else
     WindowGroup { RootView() }
       .modelContainer(for: LocalLibrary.self)

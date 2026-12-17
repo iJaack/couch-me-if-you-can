@@ -359,7 +359,7 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     return False
 
 
-def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
+def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage=lambda _status: None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
@@ -384,6 +384,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
         saved = None
         alternative_tried = False
         for position, choice in enumerate([*choices, None]):
+            stage('Downloading')
             fallback = choice is None
             if saved and (fallback or choice[0][0]<2 or alternative_tried):
                 break
@@ -489,6 +490,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                 video_args = ['-c:v', 'copy'] if compatible else [
                     '-c:v', 'h264_videotoolbox', '-vf', r'scale=-2:min(1080\,ih)',
                     '-pix_fmt', 'yuv420p', '-g', '48', '-b:v', '3000k']
+                stage('Converting')
                 cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
                        '-map', '0:v:0', *video_args,*mux_audio(tracks),
                        '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]

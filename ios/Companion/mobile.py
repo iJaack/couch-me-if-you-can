@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import stat
 import tempfile
@@ -572,14 +573,35 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=do_POST=do_HEAD=dispatch
 
 
+def cache_dashboard(base, identity=None):
+    request = dict(action="status") if identity is None else dict(action="retry", id=identity)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(4)
+        client.connect(str(base/"media-cache/operator/control.sock"))
+        client.sendall(json.dumps(request).encode() + b"\n")
+        with client.makefile("rb") as stream:
+            reply = stream.readline(1_048_577)
+    if len(reply) > 1_048_576 or not reply.endswith(b"\n"):
+        raise ValueError("Invalid cache dashboard response")
+    return json.loads(reply)
+
+
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("command",choices=["serve","issue","issue-local","revoke-all","configure"])
+    parser.add_argument("command",choices=["serve","issue","issue-local","revoke-all","configure","cache-dashboard"])
     parser.add_argument("--root",type=Path,default=Path(__file__).resolve().parent)
     parser.add_argument("--base",type=Path,default=Path.home()/"Library/Application Support/Letto")
+    parser.add_argument("--retry")
     args=parser.parse_args()
     os.umask(0o077)
-    if args.command=="configure":
+    if args.command=="cache-dashboard":
+        if args.retry is not None and not MEDIA.fullmatch(args.retry):
+            parser.error("invalid cache item identifier")
+        try:
+            print(json.dumps(cache_dashboard(args.base,args.retry)))
+        except (OSError, ValueError):
+            raise SystemExit("Local cache worker is unavailable.")
+    elif args.command=="configure":
         import sys
         status=json.load(sys.stdin)
         login=status["User"][str(status["Self"]["UserID"])]["LoginName"].strip().lower()
