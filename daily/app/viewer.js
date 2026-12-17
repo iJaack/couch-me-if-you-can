@@ -8,7 +8,26 @@ window.createViewer = function (api) {
   var config = window.CONFIG || {};
   var section = 'home', heroRow = -1, dialog, dialogOpener;
   var trakt=window.lettoTrakt, dialogBack;
-  function catalogue(){return trakt.shelves(feed.library(),section==='library');}
+  var youtubeShelf='From Your Subscriptions', youtubeApp='youtube.leanback.v4';
+  function catalogue(){
+    var titles=trakt.shelves(feed.library(),section==='library');
+    var youtube=section==='home'&&window.lettoCache.subscriptions();
+    if(!youtube)return titles;
+    var videos=(Array.isArray(youtube.videos)?youtube.videos:[]).filter(function(video){
+      return video&&typeof video.id==='string'&&/^[A-Za-z0-9_-]{11}$/.test(video.id)&&
+        typeof video.title==='string'&&typeof video.channel==='string';
+    }).map(function(video){
+      return {youtubeID:video.id,collection:youtubeShelf,app:youtubeApp,name:video.title,source:'YouTube',
+        episode:video.channel,art:'https://i.ytimg.com/vi/'+video.id+'/mqdefault.jpg',
+        params:{contentTarget:'https://www.youtube.com/tv?v='+video.id}};
+    });
+    var message=youtube.status==='disconnected'?'Connect YouTube on your iPhone to see your subscriptions here.':
+      youtube.status==='loading'?'Loading your subscriptions…':
+      youtube.status==='unavailable'?'YouTube subscriptions are temporarily unavailable.':
+      videos.length?'':'New uploads from your subscriptions will appear here.';
+    return titles.concat(videos,[{youtubeHome:true,collection:youtubeShelf,app:youtubeApp,
+      name:'YouTube Home',source:'YouTube',color:'#330d16',description:message}]);
+  }
   var views={}, history=[], dockFocus={}, contentFocus={};
   host.id = 'viewer';
   document.body.appendChild(host);
@@ -88,7 +107,7 @@ window.createViewer = function (api) {
       var shelf=shelves[page];
       shelf.cursor=x;
       if(x<shelf.left)shelf.left=x;
-      if(x>=shelf.left+size)shelf.left=x-size+1;
+      if(!shelf.items[x].youtubeHome&&x>=shelf.left+size)shelf.left=x-size+1;
       if(page<first)first=page;
       if(section==='library'||page>first)first=page;
       paint();feature();
@@ -113,7 +132,7 @@ window.createViewer = function (api) {
       shelves:shelves.map(function(s){return {name:s.name,left:s.left,cursor:s.cursor};})};
   }
   function sameItem(a,b){
-    return a&&b&&a.name===b.name&&a.collection===b.collection&&a.historyId===b.historyId&&a.activityId===b.activityId&&a.cacheId===b.cacheId&&a.cacheLookup===b.cacheLookup;
+    return a&&b&&a.youtubeID===b.youtubeID&&a.name===b.name&&a.collection===b.collection&&a.historyId===b.historyId&&a.activityId===b.activityId&&a.cacheId===b.cacheId&&a.cacheLookup===b.cacheLookup;
   }
   function locate(anchor){
     page=Math.min(anchor.page,Math.max(0,shelves.length-1));
@@ -229,7 +248,7 @@ window.createViewer = function (api) {
     }
     hero.resume.setAttribute('aria-label',(item.progress?'Resume ':'Play ')+item.name);
     hero.action.hidden=!!item.progress;
-    setText(hero.remaining,item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
+    setText(hero.remaining,item.youtubeID||item.youtubeHome?'Open in YouTube':item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
     if(item.progress){
       var minutes=Math.ceil((item.progress.duration-item.progress.position)/60);
       setText(hero.remaining,'Resume · '+minutes+' min left');
@@ -300,10 +319,11 @@ window.createViewer = function (api) {
     return cache?cache.status:(t.badge||'');
   }
   function card(t){
+    if(t.youtubeHome)return '<button type="button" class="youtubeHome">YouTube Home ↗</button>';
     var badge=cacheBadge(t);
     var percent=t.progress?100*t.progress.position/t.progress.duration:0;
     var progress=t.progress?'<span class="resumeTrack" aria-hidden="true"><b style="width:'+percent.toFixed(2)+'%"></b></span>':'';
-    return '<button class="showCard'+(progress?' inProgress':'')+'">'+
+    return '<button class="showCard'+(progress?' inProgress':'')+(t.youtubeID?' youtubeVideo':'')+'">'+
       '<span class="cardArtwork"><span class="releaseTag cacheFlag"'+(badge?'':' hidden')+'>'+safeText(badge||'')+'</span>'+
       (t.number?'<span class="live">● Live</span><span class="station">'+safeText(t.name)+'</span>':'')+
       '</span><span class="cardText"><span class="label">'+safeText(t.name)+'</span>'+
@@ -326,14 +346,15 @@ window.createViewer = function (api) {
       }
       if(s.offset===s.left)continue;
       s.offset=s.left;
-      if(s.items.length>size)s.track.style.transform='translate3d('+(-s.left*cardPitch())+'px,0,0)';
+      if(s.items.length>size || s.name===youtubeShelf)s.track.style.transform='translate3d('+(-s.left*cardPitch())+'px,0,0)';
       s.prev.disabled=s.left===0;
-      s.next.disabled=s.left+size>=s.items.length;
+      s.next.disabled=s.left+size>=s.items.length-(s.name===youtubeShelf?1:0);
       for(var j=Math.max(0,s.left-2);j<Math.min(s.items.length,s.left+size+2);j++){
         var button=rows[i+1][j];
         if(!button.painted){
           var item=s.items[j];
           var art=button.querySelector('.cardArtwork');
+          if(!art)continue;
           if(item.number)art.style.backgroundImage='linear-gradient(0deg,#111318,transparent),'+background(item);
           else art.style.backgroundImage=item.poster?'url('+item.poster+')':background(item);
           button.painted=true;
@@ -343,7 +364,7 @@ window.createViewer = function (api) {
   }
   function jump(i,delta){
     var s=shelves[i];
-    if(delta)s.left=Math.max(0,Math.min(s.items.length-size,s.left+size*delta));
+    if(delta)s.left=Math.max(0,Math.min(s.items.length-size-(s.name===youtubeShelf?1:0),s.left+size*delta));
     focus(i+1,delta?s.left:s.cursor);
   }
   function currentItem(){return shelves[page]&&shelves[page].items[selected];}
@@ -405,6 +426,7 @@ window.createViewer = function (api) {
   }
   function play(item,recovery){
     if(!item)return;
+    if(item.youtubeID||item.youtubeHome){provider(item);return;}
     if(item.traktOnly&&!item.app&&!window.lettoCache.info(item)){details(item);return;}
     var cache=window.lettoCache;
     var status=cache.info(item);
@@ -517,6 +539,15 @@ window.createViewer = function (api) {
       return '<button type="button" class="libraryIcon '+(kind||'')+'" aria-label="'+label+'">'+window.lettoIcon(icon)+'</button>';
     }
     var html=shelves.map(function(s,i){
+      if(s.name===youtubeShelf){
+        var home=s.items[s.items.length-1], items=s.items.slice(0,-1);
+        return '<section class="rail youtubeRail" id="rail'+i+'"><h3>'+
+          '<button class="heading"><span aria-hidden="true">▶</span>'+youtubeShelf+'</button>'+
+          '<span class="pager"'+(items.length>size?'':' hidden')+'><button class="prev" aria-label="Previous videos">‹</button>'+
+          '<span class="count"></span><button class="next" aria-label="More videos">›</button></span></h3>'+
+          (home.description?'<p class="youtubeStatus">'+safeText(home.description)+'</p>':'')+
+          '<div class="clip"><div class="row">'+items.map(card).join('')+'</div></div>'+card(home)+'</section>';
+      }
       return '<section class="rail" id="rail'+i+'"><h3><button class="heading">'+safeText(s.name)+'</button>'+
         '<span class="pager"><button class="prev" aria-label="Previous titles">‹</button><span class="count"></span><button class="next" aria-label="More titles">›</button></span></h3>'+
         '<div class="clip"><div class="row">'+s.items.map(card).join('')+'</div></div></section>';
@@ -559,7 +590,7 @@ window.createViewer = function (api) {
       s.heading.onclick=function(){jump(i,0);};
       s.prev.onclick=function(){jump(i,-1);};
       s.next.onclick=function(){jump(i,1);};
-      row('#rail'+i+' .showCard',s.items.map(function(t){
+      row('#rail'+i+' .showCard,#rail'+i+' .youtubeHome',s.items.map(function(t){
         return function(){if(section==='library')details(t);else play(t);};
       }));
       s.items.forEach(function(t,j){
@@ -600,7 +631,7 @@ window.createViewer = function (api) {
     var anchor=snapshot(), fresh=catalogue();
     var same=fresh.length===library.length&&fresh.every(function(t,i){
       var previous=library[i];
-      return t.historyId===previous.historyId&&t.activityId===previous.activityId&&t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
+      return t.youtubeID===previous.youtubeID&&t.historyId===previous.historyId&&t.activityId===previous.activityId&&t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
         t.up===previous.up&&sameProgress(t.progress,previous.progress)&&
         t.collection===previous.collection&&t.episode===previous.episode&&t.art===previous.art&&
         t.description===previous.description&&t.badge===previous.badge&&

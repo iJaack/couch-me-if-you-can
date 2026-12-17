@@ -239,6 +239,7 @@ window.lettoCache = (function () {
   return {configure:configure,refresh:refresh,info:info,pin:pin,play:play,cards:cards,
     cardId:cardId,progress:progress,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
+    subscriptions:function(){return view&&view.youtube?(reachable?view.youtube:{status:"unavailable",videos:[]}):null;},
     corner:function(){return reachable&&view&&view.corner===true?endpoint:'';},
     connection:function(){return endpoint?(reachable?'Mini connected':view?'Mini offline':'Connecting to Mini'):'';},
     enabled:function(){return !!endpoint;},observe:function(cb){listener=cb;}};

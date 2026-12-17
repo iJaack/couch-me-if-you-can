@@ -410,6 +410,13 @@ struct RouteSheet: View {
   }
 
   @ViewBuilder private var clientSections: some View {
+    #if os(iOS)
+    Section {
+      NavigationLink(destination: YouTubeSettings()) {
+        Label("YouTube", systemImage: "play.rectangle.fill")
+      }
+    }
+    #endif
     Section {
       Label(
         model.route == .disconnected ? "Mini unavailable" : "Connected through Tailscale",

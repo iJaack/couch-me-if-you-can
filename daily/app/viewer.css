@@ -489,3 +489,31 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .searchDetails { position: absolute; top: 395px; left: 1310px; border-radius: 40px; padding: 17px 36px; font-size: 30px; background: #ffffff21; }
 #viewer .searchDetails:focus { background: #f5f6fb; color: #191c24; }
 #viewer .searchDetails[hidden], #viewer .hero .saveAction[hidden] { display: none; }
+
+#viewer .youtubeRail { position: relative; }
+#viewer .youtubeRail .heading span {
+  display: inline-block;
+  margin-right: 14px;
+  padding: 1px 9px;
+  border-radius: 6px;
+  background: #d90026;
+  color: white;
+  font-size: .55em;
+  vertical-align: middle;
+  line-height: 1.4;
+}
+#viewer .youtubeRail .pager { margin-right: 230px; }
+#viewer .youtubeHome {
+  position: absolute;
+  top: 8px;
+  right: 19px;
+  padding: 9px 16px;
+  border-radius: 12px;
+  background: #39232b;
+  color: #fff;
+  font-size: 23px;
+}
+#viewer .youtubeHome.active { background: #fff; color: #211a1b; }
+#viewer .youtubeStatus { margin: 20px; font-size: 25px; color: #f0dfda; }
+#viewer .youtubeRail .showCard { height: 224px; }
+#viewer .youtubeRail .cardArtwork { flex: 0 0 125px; }

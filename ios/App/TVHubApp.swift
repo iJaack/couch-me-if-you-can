@@ -464,6 +464,9 @@ private struct Browser: View {
           if !model.shelves.discover.isEmpty {
             shelf("For You", titles: model.shelves.discover.unique, compact: compact)
           }
+          #if os(iOS)
+          YouTubeShelf()
+          #endif
         } else if tab == .discover {
           let rows = model.shelves.recommendedRows
           ForEach(rows) { row in
