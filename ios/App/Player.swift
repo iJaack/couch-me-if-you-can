@@ -151,9 +151,15 @@ struct Player: View {
       }
       .frame(width: geo.size.width, height: geo.size.height)
       .sheet(isPresented: $showOptions) {
+        #if os(macOS)
+        PlaybackSheet(
+          space: DisplaySpace(geo), title: title, tracks: stream.tracks,
+          player: stream.player, next: next, advance: advance)
+        #else
         PlaybackSheet(
           space: DisplaySpace(geo), title: title, tracks: stream.tracks, next: next,
           advance: advance)
+        #endif
       }
     }
     .onAppear { picture.model = model }

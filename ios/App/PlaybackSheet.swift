@@ -65,6 +65,9 @@ struct PlaybackSheet: View {
   let space: DisplaySpace
   let title: Title
   let tracks: MediaTracks
+  #if os(macOS)
+  let player: AVPlayer
+  #endif
   let next: Title?
   let advance: (Title) -> Void
   @State private var menu: TrackKind?
@@ -140,7 +143,11 @@ struct PlaybackSheet: View {
         if tracks.options[.audio] != nil { option(.audio, "Audio", "waveform") }
         if tracks.options[.subtitles] != nil { option(.subtitles, "Subtitles", "captions.bubble") }
         VStack(spacing: 5) {
+          #if os(macOS)
+          RoutePicker(player: player).frame(width: 46, height: 40)
+          #else
           RoutePicker().frame(width: 46, height: 40)
+          #endif
           Text(output).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, minHeight: 88).panelSurface()
       }
@@ -276,8 +283,17 @@ extension View {
 
 #if os(macOS)
 private struct RoutePicker: NSViewRepresentable {
-  func makeNSView(context: Context) -> AVRoutePickerView { AVRoutePickerView() }
-  func updateNSView(_ view: AVRoutePickerView, context: Context) {}
+  let player: AVPlayer
+
+  func makeNSView(context: Context) -> AVRoutePickerView {
+    let view = AVRoutePickerView()
+    view.player = player
+    return view
+  }
+
+  func updateNSView(_ view: AVRoutePickerView, context: Context) {
+    view.player = player
+  }
 }
 #else
 private struct RoutePicker: UIViewRepresentable {
