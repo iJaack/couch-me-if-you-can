@@ -28,6 +28,7 @@ from stremio_sources import torrentio_endpoint
 
 ROOT = Path(__file__).resolve().parent
 RECHECK = 300
+SLOW_PREFETCH_DEPTH = 5
 
 
 class Service:
@@ -163,6 +164,9 @@ class Service:
             with self.state.lock:
                 before = self.state.db['items'].copy()
                 active = self.state.live()
+                slow = self.state.slow_episodes()
+                retained = self.state.downloads.keys() & set(self.state.db['hot'])
+                continuing = {before[i]['trakt'] for i in retained if i in before}
             viewing = [v for i,v in before.items() if i in active and v['kind']=='series']
             for record in get('/sync/playback/episodes?limit=20'):
                 episode = record.get('episode')
@@ -170,6 +174,7 @@ class Service:
                         and 0 < float(record['progress']) < 100 and episode['season']>0):
                     viewing.append(policy.episode(record['show'],episode['season'],episode['number']))
             immediate, following = {}, {}
+            prefetch = {}
             successors = {}
             for current in viewing:
                 if current['trakt'] in excluded or current['id'] in successors:
@@ -179,10 +184,30 @@ class Service:
                 if item:
                     immediate[item['id']] = item
                     successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
-                    second = policy.next_episode(item,seasons,now)
-                    if second:
-                        following[second['id']] = second
-            # Give every viewer their next episode before any second episode.
+                    if item['id'] in slow or item['trakt'] in continuing:
+                        prefetch[item['id']] = (item, seasons)
+            for item in episodes:
+                identity, show = item['id'], item['trakt']
+                if (identity in immediate or not item['aired'] or not item.get('imdb')
+                        or (identity not in slow and show not in continuing)):
+                    continue
+                try:
+                    seasons = self.details_for(get,f"/shows/{show}/seasons?extended=episodes,full")
+                except trakt_api.Unavailable:
+                    continue
+                immediate[identity] = item
+                prefetch[identity] = (item, seasons)
+            # Keep each next episode ahead of speculative ones, then order by distance.
+            for _ in range(1, SLOW_PREFETCH_DEPTH):
+                for head, (item, seasons) in list(prefetch.items()):
+                    successor = policy.next_episode(item,seasons,now)
+                    if not successor:
+                        del prefetch[head]
+                        continue
+                    identity = successor['id']
+                    if head in slow or identity in retained:
+                        following[identity] = successor
+                    prefetch[head] = (successor, seasons)
             hot = list((immediate | following).values())
             # Complete history reads are mandatory before any deletion.
             watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}

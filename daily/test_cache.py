@@ -415,7 +415,7 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.public()['next'][identity]['id'],target)
         self.assertEqual(self.cache.public()['next'][identity]['status'],'Ready')
 
-    def test_prefetch_two_per_show_with_immediate_successors_first(self):
+    def test_prefetch_expands_for_slow_episode_and_shrinks_after_recovery(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
         self.addCleanup(svc.search_pool.shutdown)
@@ -429,7 +429,8 @@ class MediaCache(unittest.TestCase):
         # A local session and its Trakt pause describe the same episode.
         playback=[dict(show=show,episode=ep(2,11),progress=20,paused_at='2026-12-14T11:50:00Z')
                   for show in (SHOW,other)]
-        seasons=[dict(number=3,episodes=[ep(3,1),ep(3,2)]),dict(number=2,episodes=[ep(2,12)])]
+        seasons=[dict(number=3,episodes=[ep(3,n) for n in range(1,7)]),
+                 dict(number=2,episodes=[ep(2,12)])]
         def get(path):
             route=path.split('?')[0]
             if route=='/sync/playback/episodes':return playback
@@ -441,31 +442,82 @@ class MediaCache(unittest.TestCase):
         with patch.object(svc,'reader',return_value=get), patch('cache_server.time.time',return_value=NOW):
             svc.sync()
             self.assertTrue(svc.trakt_ok.is_set())
-            expected=['e-12-2-12','e-13-2-12','e-12-3-1','e-13-3-1']
-            self.assertEqual(self.cache.db['hot'],expected)
+            immediate=[NEXT['id'],'e-13-2-12']
+            additional=[f'e-12-3-{n}' for n in range(1,5)]
+            self.assertEqual(self.cache.db['hot'],immediate)
             self.assertEqual(self.cache.take(),NEXT)
+            self.now += policy.SLOW_EPISODE_SECONDS - 1
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],immediate)
+            self.now += 1
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],immediate+additional)
             self.cache.finish(NEXT['id'],retry=3600)
-            self.assertEqual(self.cache.take()['id'],expected[1])
-            self.assertEqual(self.cache.take()['id'],expected[2])
-            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
-            self.cache.finish(expected[1])
-            self.cache.finish(expected[2])
-            self.complete(NEXT)
-            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
-            self.assertEqual(self.cache.task()['id'],expected[1])
-            # Do not jump over an unaired episode to get a second download.
+            # Do not jump over an unaired episode even when the head has stalled.
             seasons[0]['episodes'][0]['first_aired']='2027-01-01'
             svc.sync()
-            self.assertTrue(svc.trakt_ok.is_set())
-            self.assertEqual(self.cache.db['hot'],expected[:2])
+            self.assertEqual(self.cache.db['hot'],immediate)
+            seasons[0]['episodes'][0]['first_aired']='2026-12-01'
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],immediate+additional)
+            self.assertEqual(self.cache.take()['id'],immediate[1])
+            self.assertEqual(self.cache.take()['id'],additional[0])
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
+            self.cache.finish(immediate[1])
+            self.now += 3600
+            self.assertEqual(self.cache.take(),NEXT)
+            self.complete(NEXT)
+            self.cache.finish(NEXT['id'])
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],immediate+additional[:1])
+            self.assertFalse(self.cache.should_stop(additional[0]))
+            self.cache.finish(additional[0])
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],immediate)
             # Move forward one episode, with only the local session remaining.
             playback.clear()
-            seasons[0]['episodes'][0]['first_aired']='2026-12-01'
+            self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
             self.assertTrue(self.cache.claim(CURRENT['id'],'tv','stop'))
             self.assertTrue(self.cache.claim(NEXT['id'],'tv','start'))
             svc.sync()
-            self.assertEqual(self.cache.db['hot'],['e-12-3-1','e-12-3-2'])
+            self.assertEqual(self.cache.db['hot'],additional[:1])
             self.assertEqual(self.cache.public()['next'][NEXT['id']]['id'],'e-12-3-1')
+
+    def test_up_next_prefetch_expands_after_source_failure_without_playback(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state=self.cache
+        first=dict(season=2,number=12,first_aired='2026-12-01')
+        second=dict(season=3,number=1,first_aired='2026-12-01')
+        policy.save(self.root/'daily.json',{'up':[dict(name=SHOW['title'],slug='example',
+                                                     season=2,episode=12)]})
+
+        def get(path):
+            route=path.split('?')[0]
+            if route=='/shows/example':return SHOW
+            if route=='/shows/12/seasons/2/episodes/12':return first
+            if route=='/shows/12/seasons':
+                return [dict(number=2,episodes=[first]),dict(number=3,episodes=[second])]
+            if route=='/shows/12/progress/watched':return {}
+            if route.startswith(('/users/hidden/','/sync/')):return []
+            self.fail(path)
+
+        with patch.object(svc,'reader',return_value=get), patch('cache_server.time.time',return_value=NOW):
+            svc.sync()
+            self.assertEqual(self.cache.db['up'],[NEXT['id']])
+            self.assertEqual(self.cache.db['hot'],[])
+            self.assertEqual(self.cache.take(),NEXT)
+            self.cache.finish(NEXT['id'],retry=-60)
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],[])
+            self.now += 60
+            self.assertEqual(self.cache.take(),NEXT)
+            self.cache.finish(NEXT['id'],retry=3600)
+            svc.sync()
+            self.assertEqual(self.cache.db['hot'],[NEXT['id'],'e-12-3-1'])
+            self.assertEqual(self.cache.take()['id'],'e-12-3-1')
 
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
