@@ -151,9 +151,15 @@ struct Player: View {
       }
       .frame(width: geo.size.width, height: geo.size.height)
       .sheet(isPresented: $showOptions) {
+        #if os(macOS)
+        PlaybackSheet(
+          space: DisplaySpace(geo), title: title, tracks: stream.tracks,
+          player: stream.player, next: next, advance: advance)
+        #else
         PlaybackSheet(
           space: DisplaySpace(geo), title: title, tracks: stream.tracks, next: next,
           advance: advance)
+        #endif
       }
     }
     .onAppear { picture.model = model }
@@ -190,6 +196,7 @@ struct Player: View {
     .onChange(of: picture.presenting) {
       if !picture.presenting && phase == .background { stream.setPlaying(false) }
     }
+    #if os(iOS)
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) {
       event in
       if event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
@@ -198,6 +205,7 @@ struct Player: View {
         stream.setPlaying(false)
       }
     }
+    #endif
     .alert(
       "Picture in Picture",
       isPresented: Binding(
@@ -264,6 +272,7 @@ struct Player: View {
   }
 
   func canExtendPlayer(_ g: GeometryProxy, divided: Bool) -> Bool {
+    #if os(iOS)
     guard #available(iOS 27.1, *), !divided,
       g.size.height >= 480
     else { return false }
@@ -271,6 +280,9 @@ struct Player: View {
     return g.reservedRegions(kind: .occlusion).allSatisfy {
       $0.frame.maxY + $0.margins.bottom < g.size.height * 0.4
     }
+    #else
+    return false
+    #endif
   }
 
   @ViewBuilder private var playOrReconnect: some View {

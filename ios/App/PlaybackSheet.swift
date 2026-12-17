@@ -53,7 +53,9 @@ struct MediaPanel<Actions: View, Content: View>: View {
     }
     .ignoresSafeArea(.container, edges: space.sideRail ? .horizontal : [])
     .presentationDetents([.height(height), .large], selection: detent)
+    #if os(iOS)
     .presentationDragIndicator(.visible)
+    #endif
   }
 }
 
@@ -63,6 +65,9 @@ struct PlaybackSheet: View {
   let space: DisplaySpace
   let title: Title
   let tracks: MediaTracks
+  #if os(macOS)
+  let player: AVPlayer
+  #endif
   let next: Title?
   let advance: (Title) -> Void
   @State private var menu: TrackKind?
@@ -70,8 +75,12 @@ struct PlaybackSheet: View {
   @State private var savingLanguage = false
   @State private var languageError = false
   @State private var connection = false
+  #if os(macOS)
+  private let output = "AirPlay"
+  #else
   @State private var output =
     AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "iPhone"
+  #endif
 
   private var showID: String? {
     guard title.id.hasPrefix("e-"), title.episode != nil, model.client != nil,
@@ -117,10 +126,12 @@ struct PlaybackSheet: View {
       }
     }
     .sheet(isPresented: $connection) { RouteSheet() }
+    #if os(iOS)
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
       _ in
       output = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "iPhone"
     }
+    #endif
   }
 
   private var overview: some View {
@@ -132,7 +143,11 @@ struct PlaybackSheet: View {
         if tracks.options[.audio] != nil { option(.audio, "Audio", "waveform") }
         if tracks.options[.subtitles] != nil { option(.subtitles, "Subtitles", "captions.bubble") }
         VStack(spacing: 5) {
+          #if os(macOS)
+          RoutePicker(player: player).frame(width: 46, height: 40)
+          #else
           RoutePicker().frame(width: 46, height: 40)
+          #endif
           Text(output).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, minHeight: 88).panelSurface()
       }
@@ -266,6 +281,21 @@ extension View {
   func panelSurface() -> some View { background(.white.opacity(0.09), in: .rect(cornerRadius: 22)) }
 }
 
+#if os(macOS)
+private struct RoutePicker: NSViewRepresentable {
+  let player: AVPlayer
+
+  func makeNSView(context: Context) -> AVRoutePickerView {
+    let view = AVRoutePickerView()
+    view.player = player
+    return view
+  }
+
+  func updateNSView(_ view: AVRoutePickerView, context: Context) {
+    view.player = player
+  }
+}
+#else
 private struct RoutePicker: UIViewRepresentable {
   func makeUIView(context: Context) -> AVRoutePickerView {
     let view = AVRoutePickerView()
@@ -276,3 +306,5 @@ private struct RoutePicker: UIViewRepresentable {
   }
   func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
+
+#endif

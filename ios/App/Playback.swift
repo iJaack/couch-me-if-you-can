@@ -1,6 +1,25 @@
 import AVFoundation
 import SwiftUI
 
+#if os(macOS)
+struct VideoSurface: NSViewRepresentable {
+  let player: AVPlayer
+  let picture: PictureSession
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    view.wantsLayer = true
+    let layer = AVPlayerLayer(player: player)
+    view.layer = layer
+    picture.attach(layer)
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    (view.layer as? AVPlayerLayer)?.player = player
+  }
+}
+#else
 struct VideoSurface: UIViewRepresentable {
   let player: AVPlayer
   let picture: PictureSession
@@ -23,6 +42,8 @@ struct VideoSurface: UIViewRepresentable {
   }
 }
 
+#endif
+
 // Audio-session negotiation can block while routes change. A lease identifier
 // prevents a late teardown from silencing a newer player.
 private actor MovieAudio {
@@ -30,15 +51,19 @@ private actor MovieAudio {
   private var owner: UUID?
 
   func acquire(_ id: UUID) throws {
+    #if os(iOS)
     let audio = AVAudioSession.sharedInstance()
     try audio.setCategory(.playback, mode: .moviePlayback)
     try audio.setActive(true)
+    #endif
     owner = id
   }
 
   func release(_ id: UUID) {
     guard owner == id else { return }
+    #if os(iOS)
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    #endif
     owner = nil
   }
 }

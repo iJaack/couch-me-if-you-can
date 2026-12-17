@@ -9,6 +9,7 @@ struct DisplaySpace: Equatable {
 
   init() {}
   init(_ g: GeometryProxy) {
+    #if os(iOS)
     if #available(iOS 27.1, *), g.reservedRegions(kind: .division).isEmpty {
       let insets = g.safeAreaInsets
       leading = insets.leading
@@ -26,6 +27,7 @@ struct DisplaySpace: Equatable {
         .max() ?? 0
       statusBottom = max(occupied, safe.minY)
     }
+    #endif
   }
 
   // Keep a conservative space for the four destinations while the dock is visible.

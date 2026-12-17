@@ -20,9 +20,15 @@ public struct GlassDock<Content: View>: View {
             Tab("Home", systemImage: "house.fill", value: .home) { content(.home) }
             Tab("Discover", systemImage: "safari.fill", value: .discover) { content(.discover) }
             Tab("Library", systemImage: "bookmark.fill", value: .library) { content(.library) }
+            #if os(macOS)
+            Tab("Search", systemImage: "magnifyingglass", value: .search) { content(.search) }
+            #else
             Tab(value: .search, role: .search) { content(.search) }
+            #endif
         }
+        #if os(iOS)
         .tabViewStyle(.tabBarOnly)
+        #endif
     }
 }
 
@@ -83,13 +89,14 @@ public struct GlassPlayButton: View {
 
 public struct GlassConnectionButton: View {
     public enum Status: String {
-        case home = "Home", connected = "Away", disconnected = "Offline", privateNetwork = "Tailscale"
+        case home = "Home", connected = "Away", disconnected = "Offline", privateNetwork = "Tailscale", hosting = "Hosting"
 
         fileprivate var spokenValue: String {
             switch self {
             case .home, .connected: rawValue + " via Tailscale"
             case .disconnected: "Offline"
             case .privateNetwork: "Connected through Tailscale"
+            case .hosting: "Server on this Mac"
             }
         }
     }

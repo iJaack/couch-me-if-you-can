@@ -627,13 +627,14 @@ class MediaCache(unittest.TestCase):
         settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
                 running.wait()
                 self.assertEqual(int(rates.path.read_text()), media.CACHE_RATE // slot_count)
                 settled.wait()
+            stage('Converting')
             staged = work/(item['id']+'.mp4')
             staged.write_bytes(b'checked')
             self.assertTrue(commit(staged,{},8400))
@@ -876,6 +877,18 @@ class MediaCache(unittest.TestCase):
         self.assertNotIn('0:3',args)
         self.assertIn('language=ita',args)
         self.assertIn('language=eng',args)
+        self.assertEqual(args[args.index('-c:a:1')+1],'copy')
+        self.assertNotIn('-b:a:1',args)
+
+    def test_audio_transcode_bitrate_scales_with_channel_count(self):
+        for channels, bitrate in ((1,'144k'),(2,'256k'),(6,'384k'),(8,'512k'),(None,'256k')):
+            with self.subTest(channels=channels):
+                track = dict(index=1,codec_name='ac3')
+                if channels is not None:
+                    track['channels'] = channels
+                args = media.mux_audio([(track,'eng')])
+                self.assertEqual(args[args.index('-c:a:0')+1],'aac')
+                self.assertEqual(args[args.index('-b:a:0')+1],bitrate)
 
     def test_audio_unknown_is_labeled_and_explicit_foreign_only_is_skipped(self):
         unknown=dict(index=1,codec_name='aac',tags={'language':'und'})

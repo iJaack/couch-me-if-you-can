@@ -194,7 +194,16 @@ def mux_audio(tracks):
         args+=['-map',f"0:{track['index']}",f'-c:{cod}','copy' if copy else 'aac',
                f'-metadata:s:{cod}',f'language={language}',f'-disposition:{cod}','default' if i==0 else '0']
         if not copy:
-            args += [f'-b:{cod}','144k']
+            channels = track.get('channels') or 2
+            if channels == 1:
+                bitrate = '144k'
+            elif channels == 2:
+                bitrate = '256k'
+            elif channels <= 6:
+                bitrate = '384k'
+            else:
+                bitrate = '512k'
+            args += [f'-b:{cod}', bitrate]
     return args
 
 
@@ -270,7 +279,7 @@ def run(args, interrupted, timeout):
 def probe(path):
     raw = subprocess.check_output(
         [FFPROBE, '-v', 'error', '-show_entries',
-         'stream=index,codec_name,codec_type,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
+         'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
          '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
@@ -350,7 +359,7 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     return False
 
 
-def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
+def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage=lambda _status: None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
@@ -375,6 +384,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
         saved = None
         alternative_tried = False
         for position, choice in enumerate([*choices, None]):
+            stage('Downloading')
             fallback = choice is None
             if saved and (fallback or choice[0][0]<2 or alternative_tried):
                 break
@@ -480,6 +490,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates):
                 video_args = ['-c:v', 'copy'] if compatible else [
                     '-c:v', 'h264_videotoolbox', '-vf', r'scale=-2:min(1080\,ih)',
                     '-pix_fmt', 'yuv420p', '-g', '48', '-b:v', '3000k']
+                stage('Converting')
                 cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
                        '-map', '0:v:0', *video_args,*mux_audio(tracks),
                        '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]

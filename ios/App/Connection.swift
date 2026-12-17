@@ -57,7 +57,9 @@ struct PairView: View {
         }
       }
       .scrollBounceBehavior(.basedOnSize)
+      #if os(iOS)
       .scrollDismissesKeyboard(.interactively)
+      #endif
       .background {
         ZStack {
           Color.black
@@ -70,6 +72,7 @@ struct PairView: View {
         }.ignoresSafeArea()
       }
     }
+    #if os(iOS)
     .sheet(isPresented: $scanning) {
       NavigationStack {
         PairScanner { result in
@@ -89,9 +92,26 @@ struct PairView: View {
     .onChange(of: phase) { _, value in
       if value == .background { scanning = false }
     }
+    #endif
     .onChange(of: step) { _, _ in
       headingFocused = true
     }
+  }
+
+  private var setupNote: String {
+    #if os(macOS)
+    "Turn on Tailscale, then connect to your Mini or open this Mac’s host settings."
+    #else
+    "Turn on Tailscale, then scan the QR code on your Mac to connect your library."
+    #endif
+  }
+
+  private var manualNote: String {
+    #if os(macOS)
+    "With Tailscale connected, enter the address and pairing code shown on the Mini."
+    #else
+    "With Tailscale connected, enter the details from pair.command on your Mac."
+    #endif
   }
 
   private var heading: (symbol: String, title: String, note: String) {
@@ -99,13 +119,12 @@ struct PairView: View {
     case .start:
       (
         "play.tv.fill", "TV Hub",
-        model.notice
-          ?? "Turn on Tailscale, then scan the QR code on your Mac to connect your library."
+        model.notice ?? setupNote
       )
     case .manual:
       (
         "play.tv.fill", "TV Hub",
-        "With Tailscale connected, enter the details from pair.command on your Mac."
+        manualNote
       )
     case .confirm:
       (
@@ -153,8 +172,13 @@ struct PairView: View {
     VStack(alignment: .leading, spacing: 12) {
       switch step {
       case .start:
+        #if os(macOS)
+        primary("Connect to a Mini", symbol: "network", action: manual)
+        if MacHost.detected { SettingsLink { Label("Host on this Mac", systemImage: "macmini") } }
+        #else
         primary("Scan Mac QR", symbol: "qrcode.viewfinder", action: scan)
         secondary("Enter manually", action: manual)
+        #endif
       case .manual:
         fields
         primary("Pair this device", action: submit)
@@ -166,14 +190,17 @@ struct PairView: View {
       case .failure(let issue, let invite):
         if let invite, issue.retryable {
           primary("Try again", symbol: "arrow.clockwise") { pair(invite) }
-        } else if issue == .cameraDenied {
+        }
+        #if os(iOS)
+        if issue == .cameraDenied {
           primary("Open Settings") {
             cancel()
             if let settings = URL(string: UIApplication.openSettingsURLString) { openURL(settings) }
           }
-        } else {
+        } else if invite == nil || !issue.retryable {
           primary("Scan Mac QR", symbol: "qrcode.viewfinder", action: scan)
         }
+        #endif
         secondary("Enter manually", action: manual)
       }
     }
@@ -209,16 +236,29 @@ struct PairView: View {
       Text("Mini address").font(.subheadline.bold()).accessibilityHidden(true)
       TextField("https://mini.example.ts.net:10443", text: $address)
         .accessibilityLabel("Mini address")
+        #if os(iOS)
         .textInputAutocapitalization(.never).keyboardType(.URL)
-        .focused($focus, equals: .server).submitLabel(.next).onSubmit { focus = .code }
+        #endif
+        .focused($focus, equals: .server)
+        #if os(iOS)
+        .submitLabel(.next)
+        #endif
+        .onSubmit { focus = .code }
         .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 20))
       Text("Pairing code").font(.subheadline.bold()).accessibilityHidden(true)
       TextField("12 characters", text: $code)
         .accessibilityLabel("Pairing code")
         .accessibilityHint("Enter the 12 characters shown on your Mac.")
-        .privacySensitive().keyboardType(.asciiCapable)
+        .privacySensitive()
+        #if os(iOS)
+        .keyboardType(.asciiCapable)
         .textInputAutocapitalization(.characters).textContentType(.oneTimeCode)
-        .focused($focus, equals: .code).submitLabel(.go).onSubmit { submit() }
+        #endif
+        .focused($focus, equals: .code)
+        #if os(iOS)
+        .submitLabel(.go)
+        #endif
+        .onSubmit { submit() }
         .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 20))
       if let validation {
         Text(validation).font(.footnote).foregroundStyle(.orange).fixedSize(
@@ -251,6 +291,7 @@ struct PairView: View {
     }
   }
 
+  #if os(iOS)
   private func scan() {
     guard !requesting, !scanning else { return }
     #if DEBUG && targetEnvironment(simulator)
@@ -271,6 +312,8 @@ struct PairView: View {
       }
     }
   }
+
+  #endif
 
   private func submit() {
     focus = nil
@@ -303,49 +346,25 @@ struct RouteSheet: View {
   @Environment(Screening.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var confirming = false
+  #if os(macOS)
+  @Environment(\.openWindow) private var openWindow
+  var settings = false
+  #endif
   var body: some View {
     NavigationStack {
-      List {
-        Section {
-          Label(
-            model.route == .disconnected ? "Mini unavailable" : "Connected through Tailscale",
-            systemImage: model.route == .disconnected ? "wifi.slash" : "lock.shield.fill"
-          )
-          .foregroundStyle(model.route == .disconnected ? .orange : .mint)
-          Text(
-            model.notice
-              ?? "Keep Tailscale on at home and away. Streaming over cellular uses your mobile data."
-          )
-          if let updated = model.snapshot.updated {
-            LabeledContent("Library updated") { Text(updated, style: .relative) }
-          }
-          if model.connectionError == .expired {
-            Button("Pair again") {
-              model.showConnection = false
-              model.playing = nil
-              model.repairing = true
-            }
-          }
-          Button("Check connection") {
-            Task {
-              await model.refresh()
-              if model.route != .disconnected { dismiss() }
-            }
-          }.disabled(model.busy)
-        }
-        Section {
-          Button("Disconnect this device", role: .destructive) { confirming = true }
-            .disabled(model.busy)
-        } footer: {
-          Text(
-            "Disconnecting deletes downloads, saved titles and progress on this iPhone. Your Trakt watchlist stays on the Mini."
-          )
+      connectionContents
+      .navigationTitle("Connection")
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          #if os(macOS)
+          if !settings { Button("Done") { dismiss() } }
+          #else
+          Button("Done") { dismiss() }
+          #endif
         }
       }
-      .navigationTitle("Connection")
-      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
       .confirmationDialog(
-        "Disconnect and delete downloads, saves and progress from this iPhone?",
+        "Disconnect and delete downloads, saves and progress from \(device)?",
         isPresented: $confirming,
         titleVisibility: .visible
       ) {
@@ -353,6 +372,93 @@ struct RouteSheet: View {
         Button("Cancel", role: .cancel) {}
       }
     }
+    #if os(macOS)
+    .frame(minWidth: 410, minHeight: 420)
+    #else
     .presentationDetents([.medium, .large])
+    #endif
+  }
+
+  @ViewBuilder private var connectionContents: some View {
+    #if os(macOS)
+    Form {
+      if MacHost.detected { MacHostSections() }
+      if model.client != nil {
+        clientSections
+      } else if !MacHost.detected {
+        Section("Mac mini") {
+          Label("No Mini paired", systemImage: "macmini")
+          Button("Connect to a Mini") {
+            openWindow(id: "main")
+            if !settings { dismiss() }
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    #else
+    List { clientSections }
+    #endif
+  }
+
+  private var device: String {
+    #if os(macOS)
+    "this Mac"
+    #else
+    "this iPhone"
+    #endif
+  }
+
+  @ViewBuilder private var clientSections: some View {
+    Section {
+      Label(
+        model.route == .disconnected ? "Mini unavailable" : "Connected through Tailscale",
+        systemImage: model.route == .disconnected ? "wifi.slash" : "lock.shield.fill"
+      )
+      .foregroundStyle(model.route == .disconnected ? .orange : .mint)
+      #if os(macOS)
+      LabeledContent("Server", value: "Mac mini")
+      if let notice = model.notice { Text(notice) }
+      #else
+      Text(
+        model.notice
+          ?? "Keep Tailscale on at home and away. Streaming over cellular uses your mobile data."
+      )
+      #endif
+      if let updated = model.snapshot.updated {
+        LabeledContent("Library updated") { Text(updated, style: .relative) }
+      }
+      if model.connectionError == .expired {
+        Button("Pair again") {
+          model.showConnection = false
+          model.playing = nil
+          model.repairing = true
+          #if os(macOS)
+          openWindow(id: "main")
+          #endif
+        }
+      }
+      Button("Check connection") {
+        Task {
+          await model.refresh()
+          #if os(macOS)
+          if !settings && model.route != .disconnected { dismiss() }
+          #else
+          if model.route != .disconnected { dismiss() }
+          #endif
+        }
+      }.disabled(model.busy)
+    }
+    Section {
+      Button("Disconnect this device", role: .destructive) { confirming = true }
+        .disabled(model.busy)
+    } footer: {
+      Text(
+        "Disconnecting deletes downloads, saved titles and progress on \(device). Your Trakt watchlist stays on the Mini."
+      )
+      #if os(macOS)
+      .fixedSize(horizontal: false, vertical: true)
+      #endif
+    }
   }
 }

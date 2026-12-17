@@ -4,18 +4,52 @@ import TVHubGlass
 
 @main
 struct TVHubApp: App {
+  #if os(macOS)
+  @State private var model = Screening()
+  #endif
+
   var body: some Scene {
+    #if os(macOS)
+    Window("Couch Me If You Can", id: "main") {
+      RootView(model: model).frame(minWidth: 640, minHeight: 450)
+    }
+    .defaultSize(width: 1020, height: 680)
+    .modelContainer(for: LocalLibrary.self)
+
+    Settings {
+      RouteSheet(settings: true)
+        .environment(model)
+        .preferredColorScheme(.dark)
+        .frame(width: 490, height: 490)
+    }
+
+    Window("Server Dashboard", id: "server-dashboard") {
+      ServerDashboard()
+        .preferredColorScheme(.dark)
+    }
+    .defaultSize(width: 870, height: 590)
+    .defaultLaunchBehavior(.suppressed)
+    .restorationBehavior(.disabled)
+    #else
     WindowGroup { RootView() }
       .modelContainer(for: LocalLibrary.self)
+    #endif
   }
 }
 
 struct RootView: View {
   @Environment(\.modelContext) private var context
   @Environment(\.scenePhase) private var phase
+  #if os(macOS)
+  let model: Screening
+  #else
   @State private var model = Screening()
+  #endif
 
   var body: some View {
+    #if os(macOS)
+    @Bindable var model = model
+    #endif
     Group {
       if !model.loaded {
         ProgressView()
@@ -36,7 +70,9 @@ struct RootView: View {
           GlassDock(selection: $model.tab) { tab in
             Browser(tab: tab)
               .accessibilityHidden(showPlayer)
+    #if os(iOS)
               .toolbar(showPlayer ? .hidden : .automatic, for: .tabBar)
+    #endif
           }
           .opacity(showPlayer ? 0 : 1)
           .accessibilityHidden(showPlayer)
@@ -96,9 +132,11 @@ struct Panels {
   init(_ geometry: GeometryProxy) {
     width = geometry.size.width
     height = geometry.size.height
+    #if os(iOS)
     if #available(iOS 27.1, *), let gap = geometry.reservedRegions(kind: .division).first?.frame {
       if gap.height > gap.width { vertical = gap } else { horizontal = gap }
     }
+    #endif
   }
 
   var wide: Bool { vertical != nil || (width >= 730 && horizontal == nil) }
@@ -116,6 +154,13 @@ private struct Browser: View {
   @FocusState private var searching: Bool
 
   @Environment(\.dynamicTypeSize) private var type
+
+  private var connectionStatus: GlassConnectionButton.Status {
+    #if os(macOS)
+    if MacHost.detected { return .hosting }
+    #endif
+    return model.route
+  }
 
   private var selected: Title? {
     if tab == .home { return model.homeFeature }
@@ -218,7 +263,9 @@ private struct Browser: View {
             .background(.black)
             .presentScreening(active: true)
           }
+    #if os(iOS)
           .presentationDragIndicator(.hidden)
+    #endif
         }
       }
       .presentScreening(active: model.tab == tab && !presentsDetail)
@@ -237,7 +284,7 @@ private struct Browser: View {
     if let title {
       feature(title, height: height, isSheet: false, bleed: bleed)
     } else {
-      GlassConnectionButton(status: model.route) { model.showConnection = true }
+      GlassConnectionButton(status: connectionStatus) { model.showConnection = true }
         .padding(.horizontal, 25).padding(.top, 4 - Self.headerLift(bleed))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -252,7 +299,7 @@ private struct Browser: View {
   @ViewBuilder
   private func header(compact: Bool, aligned: Bool) -> some View {
     let heading = Text(tab.rawValue).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-    let connection = GlassConnectionButton(status: model.route) { model.showConnection = true }
+    let connection = GlassConnectionButton(status: connectionStatus) { model.showConnection = true }
     if aligned && tab == .search {
       HStack(spacing: 14) {
         searchField
@@ -494,15 +541,21 @@ private struct Browser: View {
     .environment(\.displaySpace, space)
     .scrollPosition(id: $shelfID)
     .scrollIndicators(.hidden)
+    #if os(iOS)
     .scrollDismissesKeyboard(.immediately)
+    #endif
     .padding(.top, tab == .home ? -lift : aligned ? -bleed.top : 0)
   }
 
   private static func headerLift(_ bleed: EdgeInsets) -> CGFloat {
+    #if os(iOS)
     guard #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone,
       bleed.top >= 72
     else { return 0 }
     return bleed.top - 24
+    #else
+    return 0
+    #endif
   }
 
   private func shelf(_ heading: String, titles: [Title], landscape: Bool = false, compact: Bool)
