@@ -133,6 +133,7 @@ class State:
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.downloads = {}
+        self.blends = set()
         self.episode_started = {}
         self.movie_checks = {}
         self.movie_repairs = set()
@@ -406,6 +407,39 @@ class State:
                         print('Cache subtitle deferred',identity,code,flush=True)
             return True
 
+    def commit_blend(self, identity, staged, code, caption, duration, *, language, signature):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (identity not in self.ordered() or identity in self.live()
+                    or self.future_language(identity) != language
+                    or self.file_signature(identity) != signature):
+                return False
+            film = identity.startswith('m-')
+            runtime = self.db['items'][identity].get('runtime')
+            if film and not matches_movie_runtime(runtime, duration):
+                return False
+            video = self.file(identity)
+            target = cache_subtitles.sidecar(video, code)
+            with tempfile.TemporaryDirectory(dir=self.media) as backup:
+                previous = Path(backup)/target.name
+                had_caption = target.is_symlink() or target.exists()
+                if had_caption:
+                    os.replace(target, previous)
+                try:
+                    os.replace(caption, target)
+                    if staged is not None:
+                        os.replace(staged, video)
+                except OSError:
+                    if had_caption:
+                        os.replace(previous, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                    raise
+            if language:
+                self.record_language(identity, self.file_signature(identity), language)
+            if film:
+                self.movie_checks[identity] = self.file_signature(identity), runtime
+            return True
+
     def quarantine_movie(self, identity, duration):
         directory = self.media.parent/'rejected'
         if directory.is_symlink():
@@ -614,7 +648,7 @@ class State:
                 signature = self.file_signature(key)
                 if not signature:
                     outputs += 1
-                elif self.replacement(key,signature,self.future_language(key)):
+                elif key in self.blends or self.replacement(key,signature,self.future_language(key)):
                     growth += max(0,SOURCE_LIMIT-signature[1])
             if not self.budget(sum(reservations.values()),outputs,work,extra=growth):
                 return False

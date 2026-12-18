@@ -60,6 +60,22 @@ def valid(path, duration):
         0 <= seconds(start) < seconds(end) <= duration + 2 for start,end in timings)
 
 
+def retime(path, duration, rate, offset):
+    def timestamp(time):
+        milliseconds = round(max(0, min(duration, (seconds(time) - offset) / rate)) * 1000)
+        total, fraction = divmod(milliseconds, 1000)
+        hours, remainder = divmod(total, 3600)
+        minutes, whole = divmod(remainder, 60)
+        return f'{hours:02}:{minutes:02}:{whole:02}.{fraction:03}'
+
+    def cue(match):
+        settings = match[0][match.end(2) - match.start():]
+        return f'{timestamp(match[1])} --> {timestamp(match[2])}{settings}'
+
+    path.write_text(CUE.sub(cue, path.read_text(encoding='utf-8-sig')), encoding='utf-8')
+    return valid(path, duration)
+
+
 def conversion(ffmpeg, source, output, stream, source_format=None):
     demux = ['-f',source_format] if source_format else []
     return [ffmpeg,'-nostdin','-v','error','-y',*demux,'-i',str(source),

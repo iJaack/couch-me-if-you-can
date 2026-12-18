@@ -57,8 +57,9 @@ class Service:
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
-        self.failed_episode_sources = cache_media.FailedEpisodeSources()
+        self.failed_sources = cache_media.FailedSources(self.directory/'failed-sources.sqlite3')
         self.state = policy.State(self.directory/'state.json',self.media)
+        self.pending_blends = {}
         config = policy.load(base/'stremio-up.json',{})
         self.addon = torrentio_endpoint(config,('italian','english'))
         if not self.addon:
@@ -363,28 +364,41 @@ class Service:
 
     def download(self, ports, prefer_movies=False, prioritize_next=True):
         while not self.stop.is_set():
+            blend = None
             with self.state.wake:
                 if self.stop.is_set():
                     return
                 item = self.state.take(prefer_movies) if self.trakt_ok.is_set() else None
-                if not item:
+                if not item and self.trakt_ok.is_set():
+                    blend = self.take_blend()
+                if not item and not blend:
                     self.state.wake.wait(30)
                     continue
+            if blend:
+                self.upgrade_tracks(*blend, ports)
+                continue
             identity=item['id']
             language, signature = item.get('preferred_language'),item.get('cache_signature')
+            committed_signature = None
 
             def interrupted():
                 return (self.stop.is_set() or not self.trakt_ok.is_set() or
                         self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
 
             def commit(path,captions,duration):
-                return self.state.commit(identity,path,prioritize_next,captions,duration,
-                                         language=language,signature=signature)
+                nonlocal committed_signature
+                with self.state.lock:
+                    if self.state.commit(identity,path,prioritize_next,captions,duration,
+                                         language=language,signature=signature):
+                        committed_signature = self.state.file_signature(identity)
+                        return True
+                    return False
 
             def budget(size):
                 return self.state.download_budget(identity,size,self.work)
 
             retry = 0
+            primary = None
             outcome = 'Attempt interrupted'
             self.dashboard.start(identity)
             try:
@@ -392,10 +406,10 @@ class Service:
                 reused = signature and cache_media.reuse_language(
                     self.state.file(identity),language,self.work,commit,interrupted,budget)
                 if not reused:
-                    cache_media.acquire(
+                    primary = cache_media.acquire(
                         item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates,
                         stage=lambda status: self.dashboard.stage(identity, status),
-                        failed_episodes=self.failed_episode_sources)
+                        failures=self.failed_sources)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
@@ -414,8 +428,71 @@ class Service:
             else:
                 outcome = 'Ready to play'
                 print('Cache ready',identity,flush=True)
+                if primary and committed_signature:
+                    with self.state.wake:
+                        self.pending_blends[identity] = item, primary, committed_signature
             finally:
                 self.dashboard.finish(identity,retry,language=language,message=outcome)
+
+    def take_blend(self):
+        if self.state.blends:
+            return None
+        queued = set(self.state.ordered())
+        live = self.state.live()
+        for identity, entry in tuple(self.pending_blends.items()):
+            item, _, signature = entry
+            if (identity not in queued or self.state.file_signature(identity) != signature
+                    or self.state.future_language(identity) != item.get('preferred_language')):
+                del self.pending_blends[identity]
+            elif identity not in live and identity not in self.state.downloads:
+                del self.pending_blends[identity]
+                self.state.downloads[identity] = 0
+                self.state.blends.add(identity)
+                return entry
+
+    def upgrade_tracks(self, item, primary, signature, ports):
+        identity = item['id']
+        language = item.get('preferred_language')
+        preempted = False
+
+        def interrupted():
+            nonlocal preempted
+            with self.state.lock:
+                if (self.stop.is_set() or not self.trakt_ok.is_set()
+                        or identity not in self.state.ordered()
+                        or self.state.file_signature(identity) != signature
+                        or self.state.future_language(identity) != language):
+                    return True
+                preempted = self.state.task() is not None
+                return preempted
+
+        def commit(staged, code, caption, duration):
+            with self.state.wake:
+                while identity in self.state.live() and not interrupted():
+                    self.state.wake.wait(5)
+                return not interrupted() and self.state.commit_blend(
+                    identity, staged, code, caption, duration,
+                    language=language, signature=signature)
+
+        def budget(size):
+            return self.state.download_budget(identity, size, self.work)
+
+        try:
+            if cache_media.upgrade(item, self.addon, self.work, self.state.file(identity), primary,
+                                   commit, interrupted, budget, ports, self.download_rates,
+                                   self.failed_sources):
+                print('Cache audio upgrade ready', identity, flush=True)
+        except (cache_media.Interrupted, cache_media.WaitingForSpace, cache_media.EngineBusy):
+            pass
+        except Exception as error:
+            print('Cache audio upgrade deferred', identity, type(error).__name__, flush=True)
+        finally:
+            with self.state.wake:
+                self.state.blends.discard(identity)
+                self.state.downloads.pop(identity, None)
+                if preempted:
+                    self.pending_blends[identity] = item, primary, signature
+                self.state.wake.notify_all()
 
     def handler(self):
         service=self

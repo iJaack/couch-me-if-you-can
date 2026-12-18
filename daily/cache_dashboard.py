@@ -83,7 +83,9 @@ class Dashboard:
                 deadline = abs(state.db["retry"].get(identity, 0))
                 scheduled = identity in ordered and self.can_retry(identity)
                 worker_stage = self.stages.get(identity, "Downloading")
-                if identity in state.downloads:
+                if identity in state.blends and state.ready(identity):
+                    status = "Ready"
+                elif identity in state.downloads:
                     status = worker_stage
                 elif scheduled:
                     status = "Retry scheduled"

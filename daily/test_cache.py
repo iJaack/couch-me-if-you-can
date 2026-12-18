@@ -6,6 +6,8 @@ from http.server import HTTPServer
 import json
 import os
 from pathlib import Path
+import random
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -162,7 +164,7 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(self.cache.claim(identity,'older-launcher','start'))
         self.assertTrue(self.cache.checkpoint(identity,current,1,dict(position=170,duration=1400)))
 
-    def test_source_router_switches_and_retries_the_best_partial(self):
+    def test_source_router_switches_without_retrying_a_partial(self):
         slow, faster = 'a'*40, 'b'*40
         attempted = []
         engine = MagicMock()
@@ -177,10 +179,10 @@ class MediaCache(unittest.TestCase):
             info_hash = args[-1].split('/')[-2]
             floor = int(args[args.index('--speed-limit')+1])
             attempted.append((info_hash,floor))
-            received = (1_000_000 if info_hash == slow else 2_000_000) if len(attempted)<3 else 30_000_000
+            received = 1_000_000 if info_hash == slow else 30_000_000
             with Path(args[-2]).open('wb') as output:
                 output.truncate(received)
-            return len(attempted)==3
+            return info_hash == faster
         with ExitStack() as stack:
             stack.enter_context(patch.object(media,'fetch',return_value=[]))
             stack.enter_context(patch.object(media,'select',return_value=[
@@ -195,14 +197,15 @@ class MediaCache(unittest.TestCase):
             stack.enter_context(patch.object(media.cache_subtitles,'extract',return_value={}))
             media.acquire(CURRENT,'fixture',self.root,commit,lambda:False,
                           lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
-        self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED),(faster,16384)])
+        self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED)])
         commit.assert_called_once()
 
-    def test_episode_retries_skip_failed_sources_until_the_cooldown_expires(self):
+    def test_failed_sources_stay_excluded_for_one_episode_across_restarts(self):
         choices = [((4,), letter * 40, 0, 40_000_000) for letter in 'abcdefg']
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
-        failures = media.FailedEpisodeSources()
+        ledger = self.root/'failed-sources.sqlite3'
+        failures = media.FailedSources(ledger)
         attempted = []
 
         def stalled(args, interrupted, timeout):
@@ -212,7 +215,7 @@ class MediaCache(unittest.TestCase):
         def acquire(budget):
             media.acquire(CURRENT, 'fixture', self.root, Mock(), lambda: False, budget,
                           media.PORT_PAIRS[0], media.DownloadRates(self.root/'rate'),
-                          failed_episodes=failures)
+                          failures=failures)
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(media, 'fetch', return_value=[]))
@@ -233,19 +236,18 @@ class MediaCache(unittest.TestCase):
                 acquire(lambda size: True)
             self.assertEqual(attempted, [choice[1] for choice in choices])
 
-            with self.assertRaisesRegex(media.Unavailable, 'recently failed'):
+            failures = media.FailedSources(ledger)
+            with self.assertRaisesRegex(media.Unavailable, 'No eligible'):
                 acquire(lambda size: True)
             self.assertEqual(len(attempted), len(choices))
-            self.now += media.EPISODE_SOURCE_COOLDOWN
+            self.assertEqual(failures.eligible(NEXT['id'], choices), choices)
             new_choice = ((4,), 'h' * 40, 0, 40_000_000)
             choices.append(new_choice)
             with self.assertRaises(media.Unavailable):
                 acquire(lambda size: True)
-            self.assertEqual(attempted.pop(), new_choice[1])
-            with self.assertRaises(media.Unavailable):
+            self.assertEqual(attempted, [choice[1] for choice in choices])
+            with self.assertRaisesRegex(media.Unavailable, 'No eligible'):
                 acquire(lambda size: True)
-            self.assertEqual(attempted[len(choices) - 1:],
-                             [choice[1] for choice in choices[:media.SOURCE_TRIALS]])
 
     def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
         engine = MagicMock()
@@ -288,7 +290,7 @@ class MediaCache(unittest.TestCase):
         commit.assert_called_once()
         self.assertEqual(set(commit.call_args.args[1]),{'ita'})
 
-    def test_audio_alternative_keeps_playable_copy_when_it_fails(self):
+    def test_acquire_commits_the_first_playable_copy_without_trying_a_donor(self):
         first, alternative = 'a'*40, 'b'*40
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
@@ -308,7 +310,6 @@ class MediaCache(unittest.TestCase):
             return True
         def commit(path, captions, duration):
             self.assertEqual(path.read_bytes(),b'validated fixture')
-            self.assertEqual(path.name,'playable.mp4')
             return True
         with ExitStack() as stack:
             stack.enter_context(patch.object(media,'fetch',return_value=[]))
@@ -322,7 +323,96 @@ class MediaCache(unittest.TestCase):
             stack.enter_context(patch.object(media,'decode_sample',return_value=True))
             media.acquire(CURRENT,'fixture',self.root,commit,lambda:False,
                           lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
-        self.assertEqual(attempted,[first,alternative])
+        self.assertEqual(attempted,[first])
+
+    def test_blend_swap_requires_idle_playback_and_preserves_existing_captions(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity = CURRENT['id']
+        path = self.cache.file(identity)
+        signature = self.cache.file_signature(identity)
+        existing = subtitles.sidecar(path, 'eng')
+        existing.write_bytes(b'existing caption')
+        staged = self.root/'blend.mp4'
+        staged.write_bytes(b'new playable video')
+        caption = self.root/'ita.vtt'
+        caption.write_bytes(b'verified caption')
+        self.assertTrue(self.cache.claim(identity, 'living-room', 'start'))
+        self.assertFalse(self.cache.commit_blend(identity, staged, 'ita', caption, 1200,
+                                                language=None, signature=signature))
+        self.assertEqual(self.cache.file_signature(identity), signature)
+        self.assertTrue(self.cache.claim(identity, 'living-room', 'stop'))
+        self.assertTrue(self.cache.commit_blend(identity, staged, 'ita', caption, 1200,
+                                               language=None, signature=signature))
+        self.assertEqual(path.read_bytes(), b'new playable video')
+        self.assertEqual(existing.read_bytes(), b'existing caption')
+        self.assertEqual(subtitles.sidecar(path, 'ita').read_bytes(), b'verified caption')
+        updated_signature = self.cache.file_signature(identity)
+        caption.write_bytes(b'caption-only improvement')
+        self.assertTrue(self.cache.commit_blend(identity, None, 'ita', caption, 1200,
+                                               language=None, signature=updated_signature))
+        self.assertEqual(self.cache.file_signature(identity), updated_signature)
+        self.assertEqual(subtitles.sidecar(path, 'ita').read_bytes(), b'caption-only improvement')
+
+    @unittest.skipUnless(Path(media.FFMPEG).is_file() and Path(media.FFPROBE).is_file(),
+                         'Requires the cache worker media tools')
+    def test_blend_matches_a_lower_resolution_offset_donor_and_preserves_video(self):
+        base, donor, wrong = (self.root/name for name in ('base.mp4', 'donor.mkv', 'wrong.mkv'))
+        frames = random.Random(12).randbytes(24 * 16 * 8 * 48)
+        original = self.root/'frames.gray'
+        original.write_bytes(frames)
+        common = [media.FFMPEG, '-nostdin', '-v', 'error']
+        subtitle = self.root/'dialogue.srt'
+        subtitle.write_text('1\n00:00:04,000 --> 00:00:06,000\nPrima battuta\n\n'
+                            '2\n00:00:39,000 --> 00:00:42,000\nUltima battuta\n')
+        subprocess.run([*common, '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '24x16',
+                        '-r', '8', '-i', str(original), '-f', 'lavfi', '-i', 'sine=440',
+                        '-vf', 'scale=96:64:flags=neighbor', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-t', '48', str(base)],
+                       check=True, timeout=30)
+        for target, filters in ((donor, 'scale=48:32,tpad=start_duration=0.5'),
+                                (wrong, 'scale=48:32,hflip,tpad=start_duration=0.5')):
+            subprocess.run([*common, '-i', str(base), '-itsoffset', '0.5', '-i', str(subtitle), '-map', '0:v',
+                            '-map', '0:a', '-map', '1:s', '-vf', filters,
+                            '-af', 'adelay=500:all=1', '-c:v', 'libx264',
+                            '-metadata:s:a:0', 'language=ita', '-metadata:s:s:0', 'language=ita',
+                            str(target)], check=True, timeout=30)
+        base_probe = media.probe(base)
+        donor_probe, wrong_probe = media.probe(donor), media.probe(wrong)
+        self.assertIsNone(media.alignment(base, wrong, base_probe[0], wrong_probe[0],
+                                          base_probe[3], wrong_probe[3], self.root, lambda: False))
+        verify = Mock(return_value=True)
+        candidate = ((4,), 'b'*40, 0, 40_000_000)
+        staged = self.root/'verified-blend.mp4'
+        caption = self.root/'verified-caption.vtt'
+
+        def commit(video, code, vtt, duration):
+            self.assertEqual(code, 'ita')
+            self.assertAlmostEqual(duration, base_probe[3], delta=.5)
+            verify.assert_called_once_with(vtt, 'ita')
+            video.replace(staged)
+            vtt.replace(caption)
+            return True
+
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL': 'fixture'}), \
+                patch.object(media, 'candidates', return_value=[candidate]), \
+                patch.object(media, 'download_source', return_value=donor), \
+                patch.object(subtitles, 'sync_verifier', return_value=verify):
+            self.assertTrue(media.upgrade(
+                CURRENT, 'fixture', self.root, base, ((4,), 'a'*40, 0, 40_000_000),
+                commit, lambda: False, lambda _size: True, media.PORT_PAIRS[0], None, None))
+        first_cue = subtitles.CUE.search(caption.read_text())
+        self.assertAlmostEqual(subtitles.seconds(first_cue[1]), 4, delta=.02)
+        self.assertAlmostEqual(subtitles.seconds(first_cue[2]), 6, delta=.02)
+        tracks = media.probe(staged)[1]
+        self.assertEqual([media.audio_language(track) for track in tracks], ['eng', 'ita'])
+        self.assertEqual([track['disposition']['default'] for track in tracks], [1, 0])
+
+        def packet_hash(path):
+            return subprocess.check_output([*common, '-i', str(path), '-map', '0:v:0',
+                                            '-map', '0:a:0', '-c', 'copy', '-f', 'streamhash', '-'],
+                                           timeout=15)
+        self.assertEqual(packet_hash(staged), packet_hash(base))
 
     def test_priority_next_then_up_next_then_movies(self):
         self.sync(hot=[NEXT])
@@ -766,7 +856,7 @@ class MediaCache(unittest.TestCase):
         settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failed_episodes):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failures):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
@@ -949,6 +1039,15 @@ class MediaCache(unittest.TestCase):
                    for i,tag in enumerate(labels,1)]
         choices = media.select(dict(CURRENT,preferred_language='ita'),entries)
         self.assertEqual([x[1] for x in choices],['4'*40,'3'*40,'2'*40,'1'*40])
+
+    def test_donor_selection_accepts_a_lower_resolution_with_the_missing_language(self):
+        labels = [('576p', 'ITA'), ('1080p', 'ENG'), ('1080p', 'MULTI')]
+        streams = [dict(name=f'Torrentio {quality}', title='👤 20 💾 412 MB',
+                        infoHash=str(i)*40, fileIdx=0,
+                        behaviorHints=dict(filename=f'Example.S02E11.{quality}.{language}.mkv'))
+                   for i, (quality, language) in enumerate(labels, 1)]
+        choices = media.select(dict(CURRENT, preferred_language='ita'), streams, donor=True)
+        self.assertEqual([choice[1] for choice in choices], ['1'*40, '3'*40])
 
     def test_missing_caption_checks_episode_frame_rate_and_host(self):
         source = self.root/'raw.mkv'
