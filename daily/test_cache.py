@@ -1069,6 +1069,34 @@ class MediaCache(unittest.TestCase):
         self.assertIn(f'/subtitles/series/{CURRENT["imdb"]}:2:11/videoHash=0000000000020000',fetch.call_args_list[0].args[1])
         self.assertEqual(fetch.call_args_list[1].args,(subtitles.CAPTION_HOST,'/verified.srt'))
 
+    def test_transcribed_episode_captions_must_pass_dialogue_verification(self):
+        track = dict(index=2, tags={'language':'eng'})
+        output = self.root/'eng.vtt'
+        cue = 'WEBVTT\n\n00:00:10.000 --> 00:00:13.000\nA complete line of dialogue.\n'
+        def execute(args, timeout):
+            if args[0] == media.FFMPEG:
+                self.assertIn('0:2', args)
+                self.assertTrue(args[-1].endswith('.flac'))
+            else:
+                self.assertEqual(args[args.index('--language')+1], 'en')
+                self.assertEqual(timeout, 600)
+                Path(args[1]).with_suffix('.vtt').write_text(cue)
+            return True
+
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL': str(self.root)}), \
+                patch.object(subtitles, 'WHISPER', __file__):
+            for matches in (False, True):
+                with self.subTest(matches=matches):
+                    verify = Mock(return_value=matches)
+                    result = subtitles.transcribe_episode(
+                        media.FFMPEG, self.root/'video.mp4', [track], self.root,
+                        'eng', 1200, execute, verify)
+                    verify.assert_called_once()
+                    self.assertEqual(result, output if matches else None)
+                    self.assertEqual(output.exists(), matches)
+                    self.assertEqual(list(self.root.glob('.caption-recovery-*')), [])
+        self.assertEqual(output.read_text(), cue)
+
     def test_caption_sync_needs_dialogue_across_the_video_and_rejects_cut_drift(self):
         caption = self.root/'checked.vtt'
         dialogue = [

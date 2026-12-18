@@ -22,6 +22,8 @@ from urllib.parse import urlencode, urlsplit
 LANGUAGES = {'it':'ita','ita':'ita','italian':'ita','italiano':'ita',
              'en':'eng','eng':'eng','english':'eng','inglese':'eng'}
 CODES = ('ita','eng')
+WHISPER_LANGUAGES = {'eng': 'en', 'ita': 'it'}
+WHISPER = '/opt/homebrew/bin/mlx_whisper'
 TEXT_CODECS = {'ass','ssa','subrip','webvtt','mov_text','text'}
 MAX_BYTES = 2_000_000
 ADDON_HOST = 'opensubtitles-v3.strem.io'
@@ -132,12 +134,10 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
     model = os.environ.get('LETTO_CAPTION_MODEL')
     if not model:
         return None
-    whisper = '/opt/homebrew/bin/mlx_whisper'
-    if not Path(whisper).is_file() or not Path(model).is_dir():
+    if not Path(WHISPER).is_file() or not Path(model).is_dir():
         return lambda _path, _code: False
     track_indices = {language((track.get('tags') or {}).get('language')): track['index']
                      for track in audio}
-    language_options = {'eng':'en','ita':'it'}
     transcribed = {}
 
     def sample_audio(code):
@@ -158,7 +158,7 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
                                 '-ac','1','-ar','16000',str(wave)]):
                     continue
                 transcript.unlink(missing_ok=True)
-                if not execute([whisper,str(wave),'--model',model,'--language',language_options[code],
+                if not execute([WHISPER,str(wave),'--model',model,'--language',WHISPER_LANGUAGES[code],
                                 '--word-timestamps','True','--output-dir',str(folder),
                                 '--output-format','json','--verbose','False']):
                     continue
@@ -176,6 +176,35 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
         return synchronized(path,transcribed[code])
 
     return verify
+
+
+def transcribe_episode(ffmpeg, video, audio, work, code, duration, execute, verify):
+    """Generate a sidecar from the selected output track and verify its timing."""
+    model = os.environ.get('LETTO_CAPTION_MODEL')
+    if (verify is None or not model or not Path(model).is_dir()
+            or not Path(WHISPER).is_file() or code not in WHISPER_LANGUAGES):
+        return None
+    track = next((track for track in audio
+                  if language((track.get('tags') or {}).get('language')) == code), None)
+    if track is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix='.caption-recovery-', dir=work) as directory:
+            folder = Path(directory)
+            sound = folder/'dialogue.flac'
+            caption = sound.with_suffix('.vtt')
+            if not execute([ffmpeg, '-nostdin', '-v', 'error', '-i', str(video),
+                            '-map', f"0:{track['index']}", '-ac', '1', '-ar', '16000', str(sound)], 60):
+                return None
+            if not execute([WHISPER, str(sound), '--model', model, '--language', WHISPER_LANGUAGES[code],
+                            '--word-timestamps', 'True', '--condition-on-previous-text', 'False',
+                            '--output-dir', str(folder), '--output-format', 'vtt', '--verbose', 'False'], 600):
+                return None
+            if valid(caption, duration) and verify(caption, code):
+                return caption.replace(work/(code+'.vtt'))
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def extract(ffmpeg, source, work, tracks, duration, execute, verify=None, *, codes=CODES):

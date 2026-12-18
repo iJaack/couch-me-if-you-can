@@ -556,7 +556,14 @@ def prepare(raw, trial, item, codes, interrupted, stage):
     captions.update(cache_subtitles.find_missing(FFMPEG, raw, trial, item, v, end,
                                                captions, execute, verify))
     if preferred and preferred not in captions:
-        return False
+        caption = None
+        if item['kind'] == 'series':
+            caption = cache_subtitles.transcribe_episode(
+                FFMPEG, staged, a, trial, preferred, end,
+                lambda args, timeout: run(args, interrupted, timeout), verify)
+        if caption is None:
+            return False
+        captions[preferred] = caption
     return staged, captions, end
 
 
