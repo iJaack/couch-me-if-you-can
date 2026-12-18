@@ -88,6 +88,27 @@ final class TVHubTests: XCTestCase {
   }
 
   @MainActor
+  func testHomeFeaturesFirstUpNextTitleBeforeReadyTitles() {
+    let queued = Title(id: "e-1-2-9", name: "First", status: "Queued", synopsis: "")
+    let ready = Title(id: "e-2-1-1", name: "Second", status: "Ready", synopsis: "")
+    let other = Title(id: "e-3-1-1", name: "Outside Up Next", status: "Ready", synopsis: "")
+    let model = Screening()
+    model.snapshot.shelves.up = [queued]
+    model.snapshot.shelves.ready = [other]
+
+    XCTAssertEqual(model.homeFeature, queued)
+    model.snapshot.shelves.up.append(ready)
+    XCTAssertEqual(model.homeFeature, queued)
+
+    model.selection[.home] = other
+    XCTAssertEqual(model.homeFeature, other)
+
+    model.selection[.home] = nil
+    model.snapshot.shelves.up = []
+    XCTAssertEqual(model.homeFeature, other)
+  }
+
+  @MainActor
   func testLocalLibrary() async throws {
     let store = try ModelContainer(
       for: LocalLibrary.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))

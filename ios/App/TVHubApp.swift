@@ -368,6 +368,9 @@ private struct Browser: View {
             .padding(.horizontal, 18)
             .padding(.trailing, aligned ? 126 : 0)
         }
+        if tab == .home && !model.shelves.up.isEmpty {
+          shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
+        }
         if (tab == .library || tab == .home)
           && model.shelves.capabilities?.contains("guide") == true
         {
@@ -448,9 +451,6 @@ private struct Browser: View {
         if tab == .home {
           if !model.continuing.isEmpty {
             shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)
-          }
-          if !model.shelves.up.isEmpty {
-            shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
           }
           if let releases = model.shelves.releases, !releases.isEmpty {
             shelf("New episodes", titles: releases.unique, compact: compact)
