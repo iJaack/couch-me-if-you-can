@@ -22,6 +22,7 @@ from cache_media import SOURCE_LIMIT, matches_movie_runtime, movie_runtime
 CAP = 30_000_000_000
 FREE = 30_000_000_000
 RETENTION = 7 * 86400
+SLOW_EPISODE_SECONDS = 5 * 60
 ID = re.compile(r'(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})')
 REJECTED = re.compile(r'(m-[1-9][0-9]{0,11})-[a-z0-9_]{8}')
 IMDB = re.compile(r'tt[0-9]{7,10}')
@@ -132,6 +133,8 @@ class State:
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.downloads = {}
+        self.blends = set()
+        self.episode_started = {}
         self.movie_checks = {}
         self.movie_repairs = set()
         self.db = load(self.path, {'items':{},'leases':{},'links':{},'films':[],
@@ -329,8 +332,20 @@ class State:
         with self.lock:
             item = self.task(prefer_movies)
             if item:
-                self.downloads[item['id']] = 0
+                identity = item['id']
+                self.downloads[identity] = 0
+                if item['kind'] == 'series':
+                    self.episode_started[identity] = self.now()
             return item
+
+    def slow_episodes(self):
+        with self.lock:
+            now = self.now()
+            delayed = {i for i, start in self.episode_started.items()
+                       if now - start >= SLOW_EPISODE_SECONDS}
+            retries = {i for i, deadline in self.db['retry'].items()
+                       if i.startswith('e-') and deadline > 0}
+            return {i for i in delayed | retries if not self.ready(i)}
 
     def should_stop(self, identity, prioritize_next=True, *, language=None, signature=None):
         with self.lock:
@@ -390,6 +405,39 @@ class State:
                         os.replace(captions[code],cache_subtitles.sidecar(video,code))
                     except OSError:
                         print('Cache subtitle deferred',identity,code,flush=True)
+            return True
+
+    def commit_blend(self, identity, staged, code, caption, duration, *, language, signature):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (identity not in self.ordered() or identity in self.live()
+                    or self.future_language(identity) != language
+                    or self.file_signature(identity) != signature):
+                return False
+            film = identity.startswith('m-')
+            runtime = self.db['items'][identity].get('runtime')
+            if film and not matches_movie_runtime(runtime, duration):
+                return False
+            video = self.file(identity)
+            target = cache_subtitles.sidecar(video, code)
+            with tempfile.TemporaryDirectory(dir=self.media) as backup:
+                previous = Path(backup)/target.name
+                had_caption = target.is_symlink() or target.exists()
+                if had_caption:
+                    os.replace(target, previous)
+                try:
+                    os.replace(caption, target)
+                    if staged is not None:
+                        os.replace(staged, video)
+                except OSError:
+                    if had_caption:
+                        os.replace(previous, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                    raise
+            if language:
+                self.record_language(identity, self.file_signature(identity), language)
+            if film:
+                self.movie_checks[identity] = self.file_signature(identity), runtime
             return True
 
     def quarantine_movie(self, identity, duration):
@@ -528,6 +576,7 @@ class State:
     def finish(self, identity, retry=0, *, language=None):
         with self.lock:
             self.downloads.pop(identity,None)
+            self.episode_started.pop(identity,None)
             if retry and identity in self.db['items'] and self.future_language(identity)==language:
                 self.db['retry'][identity]=(self.now()+abs(retry))*(1 if retry>0 else -1)
             else:
@@ -599,7 +648,7 @@ class State:
                 signature = self.file_signature(key)
                 if not signature:
                     outputs += 1
-                elif self.replacement(key,signature,self.future_language(key)):
+                elif key in self.blends or self.replacement(key,signature,self.future_language(key)):
                     growth += max(0,SOURCE_LIMIT-signature[1])
             if not self.budget(sum(reservations.values()),outputs,work,extra=growth):
                 return False

@@ -1,6 +1,7 @@
 """Prepare one complete TV-compatible file with the mini's existing tools."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from fractions import Fraction
 import json
 import math
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -90,6 +92,37 @@ class WaitingForSpace(Exception):
 
 class EngineBusy(Exception):
     pass
+
+
+class FailedSources:
+    """Persist failed file identities per episode or movie."""
+
+    def __init__(self, path):
+        self.path = path
+        with self.connect() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS failed_sources (
+                    content TEXT, source TEXT, file_index INTEGER, purpose TEXT,
+                    PRIMARY KEY (content, source, file_index, purpose)
+                )
+            """)
+
+    @contextmanager
+    def connect(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            yield db
+
+    def eligible(self, content, choices, purpose=''):
+        with self.connect() as db:
+            rejected = set(db.execute(
+                'SELECT source, file_index FROM failed_sources WHERE content = ? AND purpose IN (?, ?)',
+                (content, '', purpose)))
+        return [choice for choice in choices if choice[1:3] not in rejected]
+
+    def reject(self, content, choice, purpose=''):
+        with self.connect() as db:
+            db.execute('INSERT OR IGNORE INTO failed_sources VALUES (?, ?, ?, ?)',
+                       (content, *choice[1:3], purpose))
 
 
 class DownloadRates:
@@ -207,7 +240,7 @@ def mux_audio(tracks):
     return args
 
 
-def select(item, streams):
+def select(item, streams, *, donor=False):
     choices = []
     preferred = item.get('preferred_language')
     for stream in streams:
@@ -227,7 +260,8 @@ def select(item, streams):
             continue
         label = ' '.join(str(stream.get(k, '')) for k in ('name', 'title'))
         size = re.search(r'💾\s*(\d+(?:\.\d+)?)\s*(GB|MB)\b', label, re.I)
-        quality = re.search(r'\b(1080|720|480)p\b', label, re.I)
+        quality = re.search(r'\b(1080|720|576|540|480)p\b' if donor else
+                            r'\b(1080|720|480)p\b', label, re.I)
         peers = re.search(r'👤\s*(\d+)', label)
         if not size or not quality or not peers or not int(peers[1]):
             continue
@@ -241,7 +275,11 @@ def select(item, streams):
         if preferred:
             language_rank = (4 if hints=={preferred} and not multilingual else
                              3 if preferred in hints else 2 if multilingual else int(not hints))
-        if item['kind']=='movie':
+        if donor:
+            if language_rank < 2:
+                continue
+            rank = (language_rank, int(peers[1]), -length)
+        elif item['kind']=='movie':
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
             rank = (language_rank,digital,avc,int(peers[1]),int(quality[1]),-length)
         else:
@@ -359,195 +397,321 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     return False
 
 
-def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage=lambda _status: None):
+def download_source(choice, trial, interrupted, budget, ports, rates):
+    _, info_hash, index, length = choice
+    maxsize = min(SOURCE_LIMIT, length + 70_000_000)
+    try:
+        for port in ports:
+            with socket.socket() as test:
+                test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                test.bind(('127.0.0.1',port))
+    except OSError:
+        raise EngineBusy()
+    (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
+    (trial/'data').mkdir(exist_ok=True)
+    (trial/'server-settings.json').write_text(json.dumps({
+        'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, SOURCE_LIMIT),
+        'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
+        'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
+        'btDownloadSpeedHardLimit': CACHE_RATE // len(PORT_PAIRS),
+    }))
+    raw = trial/'source'
+    with rates.transfer(), subprocess.Popen([str(ENGINE/'node'), '--require', str(trial/'loopback.cjs'),
+                           str(ENGINE/'server.js')], env=dict(os.environ, APP_PATH=str(trial),
+                           FFMPEG_BIN=str(ENGINE/'ffmpeg'), FFPROBE_BIN=str(ENGINE/'ffprobe'),
+                           LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1]),
+                           LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//len(PORT_PAIRS)),
+                           LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        try:
+            engine_ready(process, ports[0], interrupted)
+            url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
+            timeout = 1800
+            minimum_speed = TRIAL_MIN_SPEED
+            speed_window = TRIAL_SPEED_WINDOW
+            cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
+                   '--max-time', str(timeout), '--speed-limit', str(minimum_speed),
+                   '--speed-time', str(speed_window),
+                   '--max-filesize', str(maxsize), '--limit-rate',
+                   str(CACHE_RATE),
+                   '-o', str(raw), url]
+            def check():
+                return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
+            try:
+                good = run(cmd, check, timeout + 10)
+            except Interrupted:
+                if interrupted():
+                    raise
+                good = False
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    if interrupted():
+        raise Interrupted()
+    if not budget(0):
+        raise WaitingForSpace()
+    return raw if good and raw.is_file() and raw.stat().st_size >= 20_000_000 else None
+
+
+def candidates(item, addon, failures, *, donor=False):
+    media_id = item['imdb']
+    if item['kind'] == 'series':
+        media_id += f":{item['season']}:{item['episode']}"
+    streams = fetch(addon, media_id, item['kind'])
+    choices = select(item, streams, donor=True) if donor else select(item, streams)
+    purpose = ('donor:' if donor else 'primary:') + (item.get('preferred_language') or '')
+    return failures.eligible(item['id'], choices, purpose) if failures is not None else choices
+
+
+def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
+            stage=lambda _status: None, failures=None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
     codes = (preferred,) if preferred else cache_subtitles.CODES
     if film and not movie_runtime(runtime):
         raise Unavailable('Missing feature runtime')
-    media_id = item['imdb']
-    if item['kind'] == 'series':
-        media_id += f":{item['season']}:{item['episode']}"
-    choices = select(item, fetch(addon, media_id, item['kind']))
+    choices = candidates(item, addon, failures)
     if not choices:
-        raise Unavailable('No matching source')
+        raise Unavailable('No eligible matching source')
+    attempted = False
+    for choice in choices[:SOURCE_TRIALS]:
+        if interrupted():
+            raise Interrupted()
+        maxsize = min(SOURCE_LIMIT, choice[3] + 70_000_000)
+        if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
+            continue
+        attempted = True
+        stage('Downloading')
+        with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
+            trial = Path(directory)
+            raw = download_source(choice, trial, interrupted, budget, ports, rates)
+            result = None
+            if raw:
+                try:
+                    result = prepare(raw, trial, item, codes, interrupted, stage)
+                except (ValueError, KeyError, subprocess.CalledProcessError):
+                    pass
+            if result is False:
+                # The file could still supply tracks in another language.
+                if failures is not None and not interrupted():
+                    failures.reject(item['id'], choice, 'primary:' + preferred)
+                continue
+            if result is None:
+                if failures is not None and not interrupted():
+                    failures.reject(item['id'], choice)
+                continue
+            if commit(*result):
+                return choice
+            raise Interrupted()
     if interrupted():
         raise Interrupted()
-    attempted = False
-    runtime_mismatch = False
-    fastest_partial = None
-    shortest_estimate = math.inf
-    choices = choices[:SOURCE_TRIALS]
-    with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
-        trial = Path(directory)
-        saved = None
-        alternative_tried = False
-        for position, choice in enumerate([*choices, None]):
-            stage('Downloading')
-            fallback = choice is None
-            if saved and (fallback or choice[0][0]<2 or alternative_tried):
-                break
-            if fallback:
-                if fastest_partial is None:
-                    break
-                choice = fastest_partial
-            if interrupted():
-                raise Interrupted()
-            _, info_hash, index, length = choice
-            maxsize = min(SOURCE_LIMIT, length + 70_000_000)
-            held_size = saved[0].stat().st_size if saved else 0
-            if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000 + held_size):
-                continue
-            if saved:
-                alternative_tried = True
-            attempted = True
-            try:
-                for port in ports:
-                    with socket.socket() as test:
-                        test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-                        test.bind(('127.0.0.1',port))
-            except OSError:
-                if saved:
-                    break
-                raise EngineBusy()
-            (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
-            (trial/'data').mkdir(exist_ok=True)
-            (trial/'server-settings.json').write_text(json.dumps({
-                'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, SOURCE_LIMIT),
-                'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
-                'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
-                'btDownloadSpeedHardLimit': CACHE_RATE // len(PORT_PAIRS),
-            }))
-            raw, staged = trial/'source', trial/'ready.mp4'
-            with rates.transfer(), subprocess.Popen([str(ENGINE/'node'), '--require', str(trial/'loopback.cjs'),
-                                   str(ENGINE/'server.js')], env=dict(os.environ, APP_PATH=str(trial),
-                                   FFMPEG_BIN=str(ENGINE/'ffmpeg'), FFPROBE_BIN=str(ENGINE/'ffprobe'),
-                                   LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1]),
-                                   LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//len(PORT_PAIRS)),
-                                   LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-                elapsed = 0
-                try:
-                    engine_ready(process, ports[0], interrupted)
-                    url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
-                    timeout = 5400 if fallback else 1800
-                    minimum_speed = 16384 if fallback else TRIAL_MIN_SPEED
-                    speed_window = 75 if fallback else TRIAL_SPEED_WINDOW
-                    cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
-                           '--max-time', str(timeout), '--speed-limit', str(minimum_speed),
-                           '--speed-time', str(speed_window),
-                           '--max-filesize', str(maxsize), '--limit-rate',
-                           str(CACHE_RATE),
-                           '-o', str(raw), url]
-                    def check():
-                        return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
-                    started = time.monotonic()
-                    try:
-                        good = run(cmd, check, timeout + 10)
-                    except Interrupted:
-                        if interrupted():
-                            raise
-                        if not budget(0) and not saved:
-                            raise WaitingForSpace()
-                        good = False
-                    finally:
-                        elapsed = time.monotonic() - started
-                except (EngineBusy, Unavailable):
-                    if not saved:
-                        raise
-                    good = False
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
-            if not good or not raw.is_file() or raw.stat().st_size < 20_000_000:
-                received = raw.stat().st_size if raw.is_file() else 0
-                if not fallback and not good and 0 < received < maxsize:
-                    estimate = length * elapsed / received
-                    if estimate < shortest_estimate:
-                        fastest_partial, shortest_estimate = choice, estimate
-                print('Cache source incomplete',item['id'],received,'bytes',round(elapsed),'seconds',flush=True)
-                raw.unlink(missing_ok=True)
-                continue
-            try:
-                video, audio, subtitles, duration = probe(raw)
-                tracks=audio_plan(audio)
-                if preferred:
-                    tracks=[(track,code) for track,code in tracks if code==preferred]
-                if not video or not tracks or not 240 < duration < 18000:
-                    continue
-                if film and not matches_movie_runtime(runtime,duration):
-                    runtime_mismatch = True
-                    print('Cache rejected short or mismatched movie',item['id'],round(duration),'seconds',flush=True)
-                    continue
-                compatible = (video['codec_name'] == 'h264' and video.get('height', 0) <= 1080
-                              and video.get('pix_fmt') == 'yuv420p')
-                video_args = ['-c:v', 'copy'] if compatible else [
-                    '-c:v', 'h264_videotoolbox', '-vf', r'scale=-2:min(1080\,ih)',
-                    '-pix_fmt', 'yuv420p', '-g', '48', '-b:v', '3000k']
-                stage('Converting')
-                cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
-                       '-map', '0:v:0', *video_args,*mux_audio(tracks),
-                       '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
-                if not run(cmd, interrupted, 1800):
-                    continue
-                v, a, _, end = probe(staged)
-                labels=[lang for _,lang in tracks]
-                if (not v or v['codec_name']!='h264' or not a or abs(end-duration)>2 or
-                        any(x['codec_name']!='aac' for x in a) or [audio_language(x) for x in a]!=labels):
-                    continue
-                if film and not movie_video_matches(runtime,v,a,end):
-                    runtime_mismatch = True
-                    continue
-                if not 0 < staged.stat().st_size <= SOURCE_LIMIT or interrupted():
-                    continue
-                # Do not advertise a partly written or undecodable file.
-                for sample_time in (5, int(end)-8):
-                    if not decode_sample(staged,sample_time,interrupted):
-                        break
-                else:
-                    bilingual = set(labels)==set(cache_subtitles.CODES)
-                    if saved and not bilingual:
-                        break
-                    execute = lambda args:run(args,interrupted,30)
-                    verify = cache_subtitles.sync_verifier(FFMPEG,staged,a,end,execute)
-                    captions = cache_subtitles.extract(FFMPEG,raw,trial,subtitles,end,execute,verify,codes=codes)
-                    captions.update(cache_subtitles.find_missing(FFMPEG,raw,trial,item,v,end,captions,execute,verify))
-                    remaining = choices[position+1:]
-                    if preferred and preferred not in captions:
-                        # Keep looking without replacing an existing playable edition.
-                        continue
-                    try_alternative = (not preferred and not bilingual and
-                                       any(candidate[0][0]>=2 for candidate in remaining))
-                    if try_alternative:
-                        held = trial/'playable.mp4'
-                        staged.replace(held)
-                        held_captions = {}
-                        for code, path in captions.items():
-                            stored = trial/f'playable.{code}.vtt'
-                            path.replace(stored)
-                            held_captions[code] = stored
-                        saved = (held,held_captions,end)
-                        continue
-                    if commit(staged,captions,end):
-                        return
-                    raise Interrupted()
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                pass
-            finally:
-                raw.unlink(missing_ok=True)
-                staged.unlink(missing_ok=True)
-        if saved:
-            if not interrupted() and commit(*saved):
-                return
-            raise Interrupted()
     if not attempted:
         raise WaitingForSpace()
-    if runtime_mismatch:
-        raise Unavailable('No candidate passed the feature runtime check')
     raise Unavailable('No complete playable file within the cache limit')
+
+
+def prepare(raw, trial, item, codes, interrupted, stage):
+    preferred = item.get('preferred_language')
+    film = item['kind'] == 'movie'
+    runtime = item.get('runtime')
+    video, audio, subtitles, duration = probe(raw)
+    tracks = audio_plan(audio)
+    if not video or not tracks or not 240 < duration < 18000:
+        return None
+    if film and not matches_movie_runtime(runtime, duration):
+        return None
+    if preferred:
+        tracks = [(track, code) for track, code in tracks if code == preferred]
+        if not tracks:
+            return False
+    compatible = (video['codec_name'] == 'h264' and video.get('height', 0) <= 1080
+                  and video.get('pix_fmt') == 'yuv420p')
+    video_args = ['-c:v', 'copy'] if compatible else [
+        '-c:v', 'h264_videotoolbox', '-vf', r'scale=-2:min(1080\,ih)',
+        '-pix_fmt', 'yuv420p', '-g', '48', '-b:v', '3000k']
+    stage('Converting')
+    staged = trial/'ready.mp4'
+    cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
+           '-map', '0:v:0', *video_args, *mux_audio(tracks),
+           '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
+    if not run(cmd, interrupted, 1800):
+        return None
+    v, a, _, end = probe(staged)
+    if (not v or v['codec_name'] != 'h264' or not a or abs(end-duration) > 2
+            or any(x['codec_name'] != 'aac' for x in a)
+            or [audio_language(x) for x in a] != [lang for _, lang in tracks]
+            or (film and not movie_video_matches(runtime, v, a, end))
+            or not 0 < staged.stat().st_size <= SOURCE_LIMIT
+            or not all(decode_sample(staged, p, interrupted) for p in (5, int(end)-8))):
+        return None
+    execute = lambda args: run(args, interrupted, 30)
+    verify = cache_subtitles.sync_verifier(FFMPEG, staged, a, end, execute)
+    captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, end, execute, verify, codes=codes)
+    captions.update(cache_subtitles.find_missing(FFMPEG, raw, trial, item, v, end,
+                                               captions, execute, verify))
+    if preferred and preferred not in captions:
+        return False
+    return staged, captions, end
+
+
+FRAME_BYTES = 24 * 16
+MATCH_FPS = 8
+OFFSET_STEPS = 16
+
+
+def match_frames(video, start, rate, count, output, interrupted):
+    # Normalize resolution and cadence without comparing catalog labels.
+    if not run([FFMPEG, '-nostdin', '-y', '-v', 'error', '-ss', str(start), '-i', str(video),
+                '-map', '0:v:0', '-vf', f'fps={rate:.6f},scale=24:16:flags=area,format=gray',
+                '-frames:v', str(count), '-threads', '1', '-f', 'rawvideo', str(output)],
+               interrupted, 30):
+        return ()
+    raw = output.read_bytes()
+    if len(raw) != count * FRAME_BYTES:
+        return ()
+    return tuple(raw[i:i + FRAME_BYTES] for i in range(0, len(raw), FRAME_BYTES))
+
+
+def frame_distance(left, right):
+    return sum(abs(a - b) for a, b in zip(left, right)) / FRAME_BYTES
+
+
+def alignment(base, donor, video, donor_video, duration, donor_duration, trial, interrupted):
+    ratios = [1.0]
+    try:
+        ratio = float(Fraction(video['avg_frame_rate']) / Fraction(donor_video['avg_frame_rate']))
+        if .94 <= ratio <= 1.06 and abs(ratio - 1) > .005:
+            ratios.append(ratio)
+    except (ValueError, KeyError, ZeroDivisionError, TypeError):
+        pass
+    window = 16
+    edge = (window + OFFSET_STEPS) / MATCH_FPS + .5
+    positions = [min(duration - edge, duration * fraction)
+                 for fraction in (.12, .23, .36, .51, .64, .76, .86, .96)]
+    output = trial/'frames.raw'
+    references = [match_frames(base, pos, MATCH_FPS, window, output, interrupted) for pos in positions]
+    if not all(references):
+        return None
+    # Require multiple moving scenes so black frames and opening titles cannot
+    # establish a match on their own.
+    moving = sum(frame_distance(ref[0], ref[-1]) >= 12 for ref in references)
+    if moving < 3:
+        return None
+    for ratio in ratios:
+        if abs(donor_duration - duration * ratio) > 3:
+            continue
+        scores = []
+        for pos, ref in zip(positions, references):
+            start = (pos - OFFSET_STEPS / MATCH_FPS) * ratio
+            frames = match_frames(donor, start, MATCH_FPS / ratio, window + 2 * OFFSET_STEPS,
+                                  output, interrupted)
+            if not frames:
+                break
+            scores.append([
+                sum(frame_distance(left, right) for left, right in zip(ref, frames[i:i + window])) / window
+                for i in range(2 * OFFSET_STEPS + 1)
+            ])
+        if len(scores) != len(positions):
+            continue
+        errors = [sum(column) / len(scores) for column in zip(*scores)]
+        best = min(range(len(errors)), key=errors.__getitem__)
+        distant = [score for i, score in enumerate(errors) if abs(i - best) > 1]
+        if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
+                and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in scores)):
+            return ratio, (best - OFFSET_STEPS) * ratio / MATCH_FPS
+    return None
+
+
+def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
+    video, audio, _, duration = base_probe
+    donor_video, donor_audio, subtitles, donor_duration = probe(raw)
+    add_audio = missing not in {audio_language(track) for track in audio}
+    donor = next((track for track, code in audio_plan(donor_audio) if code == missing), None)
+    if not donor_video or (add_audio and not donor):
+        return None
+    timing = alignment(base, raw, video, donor_video, duration, donor_duration, trial, interrupted)
+    if timing is None:
+        return None
+    rate, offset = timing
+    staged = None
+    final_video, final_audio, end = video, audio, duration
+    if add_audio:
+        # Preserve the cached video and all existing audio, including its default.
+        staged = trial/'blend.mp4'
+        index = len(audio)
+        filters = [f'atrim=start={max(0, offset):.6f}', 'asetpts=PTS-STARTPTS', f'atempo={rate:.8f}']
+        if offset < 0:
+            filters.append(f'adelay={round(-offset / rate * 1000)}:all=1')
+        filters.extend(['apad', f'atrim=duration={duration:.6f}'])
+        cmd = [FFMPEG, '-nostdin', '-v', 'error', '-i', str(base), '-i', str(raw),
+               '-map', '0:v:0', '-map', '0:a', '-map', f"1:{donor['index']}", '-c', 'copy',
+               f'-c:a:{index}', 'aac', f'-filter:a:{index}', ','.join(filters),
+               f'-metadata:s:a:{index}', f'language={missing}', f'-disposition:a:{index}', '0',
+               '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
+        if not run(cmd, interrupted, 300):
+            return None
+        final_video, final_audio, _, end = probe(staged)
+        if (not final_video or final_video['codec_name'] != 'h264'
+                or abs(end - duration) > .5 or staged.stat().st_size >= SOURCE_LIMIT
+                or [audio_language(track) for track in final_audio] !=
+                   [audio_language(track) for track in audio] + [missing]
+                or not all(decode_sample(staged, p, interrupted) for p in (5, int(end) - 8))):
+            return None
+    execute = lambda args: run(args, interrupted, 30)
+    verify = cache_subtitles.sync_verifier(FFMPEG, staged or base, final_audio, end, execute)
+    if verify is None:
+        return None
+    def verify_donor_caption(path, code):
+        return cache_subtitles.retime(path, end, rate, offset) and verify(path, code)
+
+    captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, donor_duration,
+                                       execute, verify_donor_caption, codes=(missing,))
+    if missing not in captions:
+        captions = cache_subtitles.find_missing(FFMPEG, base, trial,
+                                               dict(item, preferred_language=missing),
+                                               final_video, end, {}, execute, verify)
+    return (staged, captions[missing], end) if missing in captions else None
+
+
+def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports, rates, failures):
+    if interrupted() or not os.environ.get('LETTO_CAPTION_MODEL'):
+        return False
+    current = probe(base)
+    video, audio, _, duration = current
+    languages = {audio_language(track) for track in audio}
+    if not video or not languages.intersection(cache_subtitles.CODES):
+        return False
+    missing = [code for code in cache_subtitles.CODES if code not in languages]
+    if not missing:
+        missing = [code for code in cache_subtitles.CODES
+                   if (caption := cache_subtitles.sidecar(base, code)).is_symlink()
+                   or not cache_subtitles.valid(caption, duration)]
+    if not missing:
+        return False
+    code = missing[0]
+    donor_item = dict(item, preferred_language=code)
+    choice = next((choice for choice in candidates(donor_item, addon, failures, donor=True)
+                   if choice[1:3] != primary[1:3]), None)
+    if choice is None:
+        return False
+    maxsize = min(SOURCE_LIMIT, choice[3] + 70_000_000)
+    if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
+        return False
+    with tempfile.TemporaryDirectory(prefix='blend-', dir=work) as directory:
+        trial = Path(directory)
+        raw = download_source(choice, trial, interrupted, budget, ports, rates)
+        try:
+            result = blend_tracks(base, raw, trial, item, code, interrupted, current) if raw else None
+        except (ValueError, KeyError, subprocess.CalledProcessError):
+            result = None
+        if result is None:
+            if not interrupted() and failures is not None:
+                failures.reject(item['id'], choice, 'donor:' + code if raw else '')
+            return False
+        return commit(result[0], code, result[1], result[2])
