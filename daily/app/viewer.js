@@ -9,6 +9,10 @@ window.createViewer = function (api) {
   var section = 'home', heroRow = -1, dialog, dialogOpener;
   var trakt=window.lettoTrakt, dialogBack;
   var youtubeShelf='From Your Subscriptions', youtubeApp='youtube.leanback.v4';
+  function youtubeDisplayText(text){
+    // Older TV fonts lack Mathematical Alphanumeric Symbols used as styled letters.
+    return text.replace(/\uD835[\uDC00-\uDFFF]/g,function(character){return character.normalize('NFKC');});
+  }
   function catalogue(){
     var titles=trakt.shelves(feed.library(),section==='library');
     var youtube=section==='home'&&window.lettoCache.subscriptions();
@@ -17,8 +21,8 @@ window.createViewer = function (api) {
       return video&&typeof video.id==='string'&&/^[A-Za-z0-9_-]{11}$/.test(video.id)&&
         typeof video.title==='string'&&typeof video.channel==='string';
     }).map(function(video){
-      return {youtubeID:video.id,collection:youtubeShelf,app:youtubeApp,name:video.title,source:'YouTube',
-        episode:video.channel,art:'https://i.ytimg.com/vi/'+video.id+'/mqdefault.jpg',
+      return {youtubeID:video.id,collection:youtubeShelf,app:youtubeApp,name:youtubeDisplayText(video.title),source:'YouTube',
+        episode:youtubeDisplayText(video.channel),art:'https://i.ytimg.com/vi/'+video.id+'/mqdefault.jpg',
         params:{contentTarget:'https://www.youtube.com/tv?v='+video.id}};
     });
     var message=youtube.status==='disconnected'?'Connect YouTube on your iPhone to see your subscriptions here.':
