@@ -52,8 +52,11 @@ struct MediaPanel<Actions: View, Content: View>: View {
       .frame(width: sheet.size.width, height: sheet.size.height, alignment: .top)
     }
     .ignoresSafeArea(.container, edges: space.sideRail ? .horizontal : [])
+    #if os(macOS)
+    // The geometry reader needs a minimum size when the Mac sheet fits its content.
+    .frame(minWidth: 460, minHeight: height)
+    #else
     .presentationDetents([.height(height), .large], selection: detent)
-    #if os(iOS)
     .presentationDragIndicator(.visible)
     #endif
   }

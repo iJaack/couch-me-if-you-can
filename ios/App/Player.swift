@@ -229,6 +229,18 @@ struct Player: View {
 
   private var actions: some View {
     HStack(spacing: 12) {
+      #if os(macOS)
+      if let next {
+        Button {
+          advance(next)
+        } label: {
+          Label("Next episode", systemImage: "forward.end.fill")
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+      }
+      #endif
       GlassIconButton("Picture in Picture", symbol: "pip.enter", size: 46) { picture.enter() }
         .opacity(picture.possible ? 1 : 0.6)
         .accessibilityHint(
@@ -238,8 +250,13 @@ struct Player: View {
   }
 
   private func scrubber(short: Bool) -> some View {
-    VStack(alignment: .leading, spacing: short ? 6 : 15) {
-      if stream.fraction >= 0.96, let next {
+    #if os(iOS)
+    let endShortcut = stream.fraction >= 0.96 ? next : nil
+    #else
+    let endShortcut: Title? = nil
+    #endif
+    return VStack(alignment: .leading, spacing: short ? 6 : 15) {
+      if let next = endShortcut {
         GlassIconButton("Next episode", symbol: "forward.end.fill", size: 46) { advance(next) }
           .frame(maxWidth: .infinity, alignment: .trailing)
       } else {
