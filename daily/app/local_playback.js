@@ -72,7 +72,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var tracks = [];
   var choice = null;
   var started = false, closed = false, fault = '', hideTimer;
-  var completionSent=false, movieEnded=false, seekedToEnd=false, nextEntry=null;
+  var completionSent=false, movieResumeCleared=false, seekedToEnd=false, nextEntry=null;
   var reporting=false, advanced=false, previousTime=0;
   function activity(op){
     if(!episodeActions||!episodeActions.activity||!started||completionSent||closed)return;
@@ -83,7 +83,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
   var resume = window.lettoResume;
   var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
-  var tracksKey = episodeIdentity ? episodeIdentity[1] : /^m-[1-9]\d*$/.test(cacheId||'') ? cacheId : '';
+  var movieIdentity = /^m-[1-9]\d*$/.test(cacheId||'');
+  var watchedSeconds = episodeIdentity ? 20 : 180;
+  var tracksKey = episodeIdentity ? episodeIdentity[1] : movieIdentity ? cacheId : '';
   var preferences = {}, restoredAudio = false;
   if(tracksKey){
     tracksKey='letto.tracks.v1.'+tracksKey;
@@ -110,6 +112,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (saved===undefined) saved=resume.read(cacheId);
     if (saved && Math.abs(saved.duration-video.duration)<=2 && saved.position<video.duration) {
       resumeTarget = saved.position;
+      previousTime = saved.position;
       try {video.currentTime = saved.position;} catch(ignore){}
     } else {
       resume.clear(cacheId);
@@ -120,10 +123,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (!cacheId) return;
     if (completionSent || video.ended) {
       resume.clear(cacheId);
-      if (!episodeIdentity && video.ended && episodeActions && !movieEnded) {
-        movieEnded=true;
-        episodeActions.checkpoint(null);
-      }
+      if (movieIdentity && video.ended) clearMovieResume();
       return;
     }
     if (!resumeLoaded || !isFinite(video.currentTime) || !isFinite(video.duration) || video.duration<=0) return;
@@ -400,11 +400,22 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     }
   }
 
-  function completeEpisode() {
-    if (!episodeIdentity || !episodeActions || !started || seekedToEnd || completionSent) return;
-    completionSent=true;
+  function recordWatched() {
+    if ((!episodeIdentity && !movieIdentity) || !episodeActions || !advanced || seekedToEnd || completionSent) return;
     resume.clear(cacheId);
-    episodeActions.complete();
+    if (episodeIdentity) {
+      episodeActions.complete();
+    } else {
+      clearMovieResume();
+      activity('finish');
+    }
+    completionSent=true;
+  }
+
+  function clearMovieResume() {
+    if (!episodeActions || movieResumeCleared) return;
+    movieResumeCleared=true;
+    episodeActions.checkpoint(null);
   }
 
   function onVisibility() {
@@ -460,7 +471,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
         advanced=true;activity('start');
       }
       previousTime=video.currentTime;
-      if (advanced && !video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=10) completeEpisode();
+      if (!video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=watchedSeconds) recordWatched();
       if (!completionSent && Date.now()-lastCheckpoint>=5000) savePosition();
     }
     display();
@@ -471,10 +482,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('ended',function () {
     if(closed)return;
     savePosition();display();showControls();
-    if(video.ended&&advanced&&!seekedToEnd){
-      if(episodeIdentity)completeEpisode();
-      else if(!completionSent){activity('finish');completionSent=true;}
-    }
+    if(video.ended)recordWatched();
     if(!next.disabled)next.focus();
   });
   video.addEventListener('error',failed);

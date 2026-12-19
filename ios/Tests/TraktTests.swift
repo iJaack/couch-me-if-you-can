@@ -156,14 +156,16 @@ final class TraktTests: XCTestCase {
 
   func testPlaybackThresholds() async {
     XCTAssertFalse(
-      Playback.reachedEnd(movie, seconds: 99.99, duration: 100, ended: false, advanced: true))
+      Playback.reachedWatchedCutoff(movie, seconds: 1019.99, duration: 1200, advanced: true))
     XCTAssertTrue(
-      Playback.reachedEnd(movie, seconds: 100, duration: 100, ended: true, advanced: true))
+      Playback.reachedWatchedCutoff(movie, seconds: 1020, duration: 1200, advanced: true))
     XCTAssertFalse(
-      Playback.reachedEnd(episode, seconds: 90, duration: 100, ended: false, advanced: false))
+      Playback.reachedWatchedCutoff(movie, seconds: 1200, duration: 1200, advanced: false))
     XCTAssertFalse(
-      Playback.reachedEnd(episode, seconds: 89, duration: 100, ended: false, advanced: true))
+      Playback.reachedWatchedCutoff(episode, seconds: 79.99, duration: 100, advanced: true))
     XCTAssertTrue(
-      Playback.reachedEnd(episode, seconds: 90, duration: 100, ended: false, advanced: true))
+      Playback.reachedWatchedCutoff(episode, seconds: 80, duration: 100, advanced: true))
+    XCTAssertFalse(
+      Playback.reachedWatchedCutoff(episode, seconds: 100, duration: 100, advanced: false))
   }
 }

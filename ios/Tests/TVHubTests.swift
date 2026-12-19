@@ -169,13 +169,13 @@ final class TVHubTests: XCTestCase {
       let first = try await connect()
       model.client = first
       await model.refresh()
-      let title = try XCTUnwrap(model.shelves.featured)
+      let title = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
       let saved = ProgressMark(seconds: 12, duration: 42, date: Date())
       model.snapshot.progress[title.id] = saved
       try await first.disconnect()
       await model.refresh()
       XCTAssertNotNil(model.notice)
-      XCTAssertEqual(model.shelves.featured, title)
+      XCTAssertTrue(model.shelves.up.contains(title))
       let playback = Playback()
       await playback.run(title, model: model)
       XCTAssertNotNil(playback.error)
@@ -212,7 +212,8 @@ final class TVHubTests: XCTestCase {
       model.client = client
       await model.refresh()
       XCTAssertEqual(model.shelves.up.count, 4)
-      let video = try XCTUnwrap(model.shelves.featured)
+      // The short fixture movie is already inside the watched window at launch.
+      let video = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
       model.query = "slow"
       let oldSearch = Task { await model.search() }
       try await Task.sleep(for: .milliseconds(450))
@@ -238,23 +239,23 @@ final class TVHubTests: XCTestCase {
       XCTAssertGreaterThan(playback.seconds, 0.3)
       XCTAssertGreaterThan(playback.duration, 20)
       playback.setPlaying(false)
-      playback.seek(0.5)
+      playback.seek(0.25)
       try await Task.sleep(for: .seconds(1))
-      XCTAssertEqual(playback.player.currentTime().seconds, playback.duration / 2, accuracy: 0.6)
+      XCTAssertEqual(playback.player.currentTime().seconds, playback.duration / 4, accuracy: 0.6)
       playback.save(video, model: model)
-      XCTAssertEqual(model.position(video), 0.5, accuracy: 0.02)
+      XCTAssertEqual(model.position(video), 0.25, accuracy: 0.02)
       runner.cancel()
       await runner.value
       let resume = Playback()
       let again = Task { await resume.run(video, model: model) }
       for _ in 0..<70 {
-        if resume.player.currentTime().seconds > playback.duration * 0.49 || resume.error != nil {
+        if resume.player.currentTime().seconds > playback.duration * 0.24 || resume.error != nil {
           break
         }
         try await Task.sleep(for: .milliseconds(100))
       }
       XCTAssertNil(resume.error)
-      XCTAssertGreaterThan(resume.player.currentTime().seconds, playback.duration * 0.49)
+      XCTAssertGreaterThan(resume.player.currentTime().seconds, playback.duration * 0.24)
       again.cancel()
       await again.value
       try await client.disconnect()

@@ -123,7 +123,8 @@ import XCTest
     }
 
     func testRelaunchOfflineAfterRevocationSeekAndRemove() async throws {
-      let (model, title, base) = try await fixture()
+      let (model, _, base) = try await fixture()
+      let title = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
       let client = try XCTUnwrap(model.client)
       model.downloads.start(title)
       try await waitFor { model.downloads.ready(title) }
@@ -139,7 +140,8 @@ import XCTest
       let cold = Screening(downloads: dl)
       cold.client = client
       XCTAssertEqual(dl.available, [title])
-      cold.snapshot.progress[title.id] = ProgressMark(seconds: 9, duration: 45, date: Date())
+      let duration = try await AVURLAsset(url: url).load(.duration).seconds
+      cold.snapshot.progress[title.id] = ProgressMark(seconds: 9, duration: duration, date: Date())
       dl.unavailable(title)
       if title.captions?.contains("ita") == true {
         cold.snapshot.tracks = [title.trackKey: TrackPreferences(subtitles: "vtt-ita")]
@@ -157,16 +159,16 @@ import XCTest
       dl.update(.wifi)
       dl.update(.offline)
       playback.setPlaying(false)
-      playback.seek(0.65)
+      playback.seek(0.35)
       try await waitFor {
-        abs(playback.player.currentTime().seconds - 0.65 * playback.duration) < 0.4
+        abs(playback.player.currentTime().seconds - 0.35 * playback.duration) < 0.4
       }
       run.cancel()
       await run.value
       dl.remove(title)
       XCTAssertFalse(dl.ready(title))
       XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-      XCTAssertEqual(cold.position(title), 0.65, accuracy: 0.03)
+      XCTAssertEqual(cold.position(title), 0.35, accuracy: 0.03)
       XCTAssertTrue(dl.missing.contains(title.id))
       cold.playing = nil
       cold.start(title)
@@ -293,7 +295,8 @@ import XCTest
     }
 
     func testStreamBreakAndRetry() async throws {
-      let (model, title, _) = try await fixture()
+      let (model, _, _) = try await fixture()
+      let title = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
       let dl = model.downloads
       model.start(title)
       let stream = Playback()

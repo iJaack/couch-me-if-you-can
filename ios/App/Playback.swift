@@ -87,13 +87,13 @@ final class Playback {
   private var completed = false
   private var advanced = false
 
-  static func reachedEnd(
-    _ title: Title, seconds: Double, duration: Double,
-    ended: Bool, advanced: Bool
+  static func reachedWatchedCutoff(
+    _ title: Title, seconds: Double, duration: Double, advanced: Bool
   ) -> Bool {
     guard advanced, duration > 0, seconds > 0 else { return false }
-    if title.id.hasPrefix("e-") { return duration - seconds <= 10 }
-    return ended && title.id.hasPrefix("m-")
+    let remaining = duration - seconds
+    if title.id.hasPrefix("e-") { return remaining <= 20 }
+    return title.id.hasPrefix("m-") && remaining <= 180
   }
 
   var fraction: Double { duration > 0 ? min(max(seconds / duration, 0), 1) : 0 }
@@ -270,9 +270,8 @@ final class Playback {
             seconds = max(0, min(actual, duration))
             let ended = didEnd && seconds >= duration - 0.05
             if !completed,
-              Self.reachedEnd(
-                title, seconds: seconds, duration: duration,
-                ended: ended, advanced: advanced)
+              Self.reachedWatchedCutoff(
+                title, seconds: seconds, duration: duration, advanced: advanced)
             {
               completed = true
               reporting = false
