@@ -20,4 +20,4 @@ class Episodes(unittest.TestCase):
             row=dict(slug='lupin',season=3,episode=1,episodeTitle='Chapter 1',target=['old'])
             with patch.object(a,'fetch',side_effect=result):a.resolve([row])
             self.assertNotIn('target',row)
-            self.assertNotIn('episodeTitle',row)
+            self.assertEqual(row['episodeTitle'],'Chapter 1')

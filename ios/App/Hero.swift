@@ -171,7 +171,8 @@ struct Hero: View {
   }
 
   private var metadata: some View {
-    let detail = [title.episode, title.year, timeLabel].compactMap { $0 }.filter { !$0.isEmpty }
+    let detail = [title.episode, title.episodeTitle, title.year, timeLabel]
+      .compactMap { $0 }.filter { !$0.isEmpty }
       .joined(separator: "  ·  ")
     let catalogue = model.tab == .search || model.tab == .discover
     let line = catalogue ? title.metadata : detail.isEmpty ? title.availability : detail

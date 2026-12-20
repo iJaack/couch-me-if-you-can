@@ -55,6 +55,12 @@ def lookup(row):
     return '|'.join(str(row.get(k) or '') for k in ('slug','season','episode','name'))
 
 
+def episode_metadata(title):
+    if isinstance(title,str) and title.strip():
+        return {'episodeTitle':title.strip()[:120]}
+    return {}
+
+
 def episode(show, season, number):
     trakt = str(show['ids']['trakt'])
     slug = show['ids'].get('slug', '')
@@ -106,6 +112,7 @@ def episode_selection(rows, excluded, now, details):
         item = episode(show,row['season'],row['episode'])
         info = details(f"/shows/{item['trakt']}/seasons/{item['season']}/episodes/{item['episode']}?extended=full")
         item['aired'] = release(info.get('first_aired'), now)
+        item.update(episode_metadata(info.get('title')) or episode_metadata(row.get('episodeTitle')))
         links[lookup(row)] = item['id']
         items.append(item)
     return items,links
@@ -124,6 +131,7 @@ def next_episode(show, detail, now):
     ids = dict(trakt=show['trakt'],imdb=show['imdb'],slug=show['slug'])
     item = episode(dict(ids=ids,title=show['name']),after['season'],after['number'])
     item['aired'] = True
+    item.update(episode_metadata(after.get('title')))
     return item
 
 
@@ -631,11 +639,12 @@ class State:
     def public(self):
         with self.lock:
             statuses = {}
-            for identity in self.db['items']:
+            for identity, metadata in self.db['items'].items():
                 if self.is_dropped(identity):
                     continue
                 status = self.status(identity)
                 item = {'status':status,'pinned':identity in self.db['pins']}
+                item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
                     video = self.file(identity)
                     item['subtitles'] = [code for code in cache_subtitles.CODES

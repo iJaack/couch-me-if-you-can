@@ -40,7 +40,7 @@ def prime(page,e):
 
 def resolve(queue):
     for row in queue:
-        title=row.pop('episodeTitle',None)
+        title=row.get('episodeTitle')
         row.pop('target',None)
         slug=row.get('slug')
         if row.get('provider') or not row.get('episode'):continue

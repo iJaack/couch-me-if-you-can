@@ -280,7 +280,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 }
 #viewer .wall { height: 860px; background-size: cover, cover, cover; }
 #viewer .hero { top: 188px; width: 1080px; }
-#viewer .hero small { color: #d7dae3; letter-spacing: .085em; }
+#viewer .hero small { color: #d7dae3; letter-spacing: .085em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #viewer .hero h1 {
   height: auto;
   max-height: 184px;

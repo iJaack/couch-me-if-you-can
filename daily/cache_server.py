@@ -237,7 +237,7 @@ class Service:
                         continue
                     raise
                 if policy.release(detail.get('first_aired'),now):
-                    premieres.append(dict(item,aired=True))
+                    premieres.append(dict(item,aired=True,**policy.episode_metadata(detail.get('title'))))
             premiere_ids = {item['trakt'] for item in premieres}
             episodes = [item for item in episodes if item['trakt'] not in premiere_ids]
             films = [f for f in films if f['id'] not in watched]

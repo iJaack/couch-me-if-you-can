@@ -97,7 +97,10 @@ window.upNext = function (base, live) {
       t.slug=r.slug;
       t.cacheLookup=typeof r.cacheLookup==='string'&&r.cacheLookup.length<280?
         r.cacheLookup:[r.slug||'',r.season||'',r.episode||'',r.name].join('|');
-      if(r.episode)t.episode='S'+r.season+' · E'+r.episode;
+      if(r.episode){
+        t.episode='S'+r.season+' · E'+r.episode;
+        if(typeof r.episodeTitle==='string')t.episodeTitle=r.episodeTitle.trim().slice(0,120);
+      }
       t.description='Next on Trakt';
       if(release(r,t))t.description=t.badge+' · Aired '+r.fresh;
       if(stremio){

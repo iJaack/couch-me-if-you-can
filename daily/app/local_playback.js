@@ -51,6 +51,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     var episodeLabel = document.createElement('span');
     episodeLabel.className = 'playerEpisode';
     episodeLabel.textContent = 'S' + episodeIdentity[2] + ' E' + episodeIdentity[3];
+    if (episodeActions && episodeActions.episodeTitle) {
+      episodeLabel.textContent += ' · ' + episodeActions.episodeTitle;
+    }
     heading.appendChild(document.createTextNode(' '));
     heading.appendChild(episodeLabel);
   }

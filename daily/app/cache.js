@@ -69,7 +69,9 @@ window.lettoCache = (function () {
     var subtitles=Array.isArray(data.subtitles)?['ita','eng'].filter(function(code){
       return data.subtitles.indexOf(code)>=0;
     }):[];
-    return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,subtitles:subtitles};
+    var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';
+    return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
+      subtitles:subtitles,episodeTitle:episodeTitle};
   }
   function event(id,action,done,session){
     request('POST','event',{id:id,session:session,action:action},done||function(){});
@@ -177,6 +179,7 @@ window.lettoCache = (function () {
         return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
       }),data.id,{
         resume:reply.resume, future:future,
+        episodeTitle:item.episodeTitle||data.episodeTitle,
         activity:function(op,position,duration){
           if(!shared||!window.lettoTrakt||!window.lettoTrakt.enabled())return;
           if(op!=='finish'&&!(position>=0&&position<duration&&duration<=86400))return;
