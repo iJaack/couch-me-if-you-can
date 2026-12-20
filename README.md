@@ -95,6 +95,27 @@ A general-purpose companion setup guide for Trakt authorization, the cache direc
 
 On Apple silicon, the cache worker can verify subtitle timing against dialogue in the final MP4. Install MLX Whisper at `/opt/homebrew/bin/mlx_whisper` and set `LETTO_CAPTION_MODEL` in the worker's environment to the absolute path of a local Whisper model directory. With verification enabled, captions need enough matching dialogue at multiple points in the episode. The worker tries alternate captions when a candidate fails and keeps the video playable without captions if it cannot verify a match. Audio samples and transcripts are temporary and stay on the Mini.
 
+## Rolling out the household launcher
+
+Run each approved household install through the rollout wrapper. Use the root
+SSH alias for the TV with its pinned host key and the `appinfo.json` extracted
+from the verified `com.gathin.tvhome` candidate IPK. Pass the guarded installer
+and its usual arguments after the manifest.
+
+```sh
+webos/rollout-household.sh my-household-tv candidate/appinfo.json ./guarded-install.sh --apply
+```
+
+The wrapper checks the feed receiver before the installer runs. After the
+installer succeeds, it verifies the installed manifest and registers the
+version in both receiver checks. It reports the receiver backup directory if
+it made a change. The existing installer still verifies package contents and
+handles app rollback. The receiver retains previously registered versions for
+rollback. After rollout, use the Mini's normal feed publisher and verify the
+TV's acknowledgment. If registration fails after a successful install, verify
+the installed manifest and receiver before retrying with the guarded
+installer's verification-only command.
+
 ## Publishing a release
 
 GitHub Actions runs the backend checks and builds the public IPKs on pull requests and pushes to `main`. To publish a ready build, set the version in `daily/app/appinfo.json`, push the tested commit, and push a matching tag such as `v1.2.21`. The tag workflow verifies the version, rebuilds both public IPKs and publishes them with `SHA256SUMS.txt` as the latest GitHub release.
