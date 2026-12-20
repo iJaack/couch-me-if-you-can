@@ -1,7 +1,8 @@
 """Prepare one complete TV-compatible file with the mini's existing tools."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
+from http.client import HTTPException
 import json
 import math
 import os
@@ -15,17 +16,24 @@ import tempfile
 import threading
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
-from stremio_sources import episode_match, fetch
+from stremio_sources import TOASTFLIX, episode_match, episode_source_alias, fetch_listing, public_https
+from cache_hls import PlaylistRelay, playback_headers, public_address, public_target
 import cache_subtitles
+import cache_picture
 
 
 ENGINE = Path('/Applications/Stremio.app/Contents/MacOS')
 FFMPEG = '/opt/homebrew/bin/ffmpeg'
 FFPROBE = '/opt/homebrew/bin/ffprobe'
 SOURCE_LIMIT = 2_500_000_000
+TV_SOURCE_LIMIT = 10_000_000_000
 CACHE_RATE = 8 * 1024**2
 SOURCE_TRIALS = 6
+HLS_TIMEOUT = 45 * 60
+INCOMPLETE_TRANSFER_COOLDOWN = 30 * 60
+UNVERIFIED_CAPTIONS_COOLDOWN = 6 * 60 * 60
 TRIAL_MIN_SPEED = 128 * 1024
 TRIAL_SPEED_WINDOW = 35
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
@@ -94,15 +102,33 @@ class EngineBusy(Exception):
     pass
 
 
-class FailedSources:
-    """Persist failed file identities per episode or movie."""
+class CaptionsUnavailable(ValueError):
+    pass
 
-    def __init__(self, path):
+
+class CatalogUnavailable(Exception):
+    """No source catalog answered, so the absence of sources is unknown."""
+
+
+class FailedSources:
+    """Store incompatible sources and temporary failures per title."""
+
+    def __init__(self, path, *, clock=time.time):
         self.path = path
+        self.clock = clock
         with self.connect() as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS failed_sources (
                     content TEXT, source TEXT, file_index INTEGER, purpose TEXT,
+                    PRIMARY KEY (content, source, file_index, purpose)
+                )
+            """)
+
+            # A separate table keeps the previous worker's exclusion schema usable.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS source_cooldowns (
+                    content TEXT, source TEXT, file_index INTEGER, purpose TEXT,
+                    retry_at REAL NOT NULL,
                     PRIMARY KEY (content, source, file_index, purpose)
                 )
             """)
@@ -115,14 +141,27 @@ class FailedSources:
     def eligible(self, content, choices, purpose=''):
         with self.connect() as db:
             rejected = set(db.execute(
-                'SELECT source, file_index FROM failed_sources WHERE content = ? AND purpose IN (?, ?)',
-                (content, '', purpose)))
+                """SELECT source, file_index FROM failed_sources WHERE content = ? AND purpose IN ('', ?)
+                   UNION
+                   SELECT source, file_index FROM source_cooldowns
+                   WHERE content = ? AND purpose IN ('', ?) AND retry_at > ?""",
+                (content, purpose, content, purpose, self.clock())))
         return [choice for choice in choices if choice[1:3] not in rejected]
 
     def reject(self, content, choice, purpose=''):
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO failed_sources VALUES (?, ?, ?, ?)',
                        (content, *choice[1:3], purpose))
+
+    def defer(self, content, choice, seconds, purpose=''):
+        now = self.clock()
+        with self.connect() as db:
+            db.execute('DELETE FROM source_cooldowns WHERE retry_at <= ?', (now,))
+            db.execute("""
+                INSERT INTO source_cooldowns VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(content, source, file_index, purpose)
+                DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)
+                """, (content, *choice[1:3], purpose, now + seconds))
 
 
 class DownloadRates:
@@ -180,7 +219,10 @@ def matches_movie_runtime(runtime, duration):
     if not movie_runtime(runtime) or not math.isfinite(duration):
         return False
     expected = runtime * 60
-    return abs(duration-expected) <= max(90,expected*.015)
+    tolerance = max(90, expected * .015)
+    # Alternate releases can include extra logos or credits. Keep the existing
+    # minimum duration so a missing ending still fails the cache check.
+    return expected - tolerance <= duration <= expected + max(240, tolerance)
 
 
 def audio_hints(value):
@@ -193,13 +235,17 @@ def audio_hints(value):
 def audio_language(stream):
     tags = stream.get('tags') or {}
     raw = str(tags.get('language') or '').strip().lower()
-    code = re.split(r'[-_]',raw,1)[0]
-    if code in LANGUAGE_CODES:
-        return LANGUAGE_CODES[code]
+    code = re.split(r'[-_]',raw,maxsplit=1)[0]
+    if code in ('ja', 'jpn', 'japanese'):
+        return 'jpn'
+    if code in LANGUAGE_CODES or cache_subtitles.language(code) == 'spa':
+        return cache_subtitles.language(code)
+    if re.fullmatch(r'[a-z]{3}', code) and code not in UNKNOWN_AUDIO:
+        return code
     if code in UNKNOWN_AUDIO:
         tagged = audio_hints(str(tags.get('title','')))
         return next(iter(tagged)) if len(tagged)==1 else 'und'
-    return None
+    return 'und'
 
 
 def audio_plan(streams):
@@ -213,10 +259,12 @@ def audio_plan(streams):
         language=audio_language(stream)
         if language:
             found.setdefault(language,stream)
-    desired=[(track,language) for language,track in found.items() if language!='und']
+    desired=[(track,language) for language,track in found.items() if language in cache_subtitles.CODES]
     if desired:
         return desired
-    return [(found['und'],'und')] if 'und' in found else []
+    if 'jpn' in found:
+        return [(found['jpn'],'jpn')]
+    return [(track, code) for code, track in found.items()][:1]
 
 
 def mux_audio(tracks):
@@ -240,7 +288,7 @@ def mux_audio(tracks):
     return args
 
 
-def select(item, streams, *, donor=False):
+def select(item, streams, *, donor=False, tv_picture=True):
     choices = []
     preferred = item.get('preferred_language')
     for stream in streams:
@@ -260,13 +308,17 @@ def select(item, streams, *, donor=False):
             continue
         label = ' '.join(str(stream.get(k, '')) for k in ('name', 'title'))
         size = re.search(r'💾\s*(\d+(?:\.\d+)?)\s*(GB|MB)\b', label, re.I)
-        quality = re.search(r'\b(1080|720|576|540|480)p\b' if donor else
-                            r'\b(1080|720|480)p\b', label, re.I)
+        quality = re.search(r'\b(1080|720|576|540|480)p\b' if donor or not tv_picture else
+                            r'\b(2160|1080|720|576|540|480)p\b', label, re.I)
         peers = re.search(r'👤\s*(\d+)', label)
         if not size or not quality or not peers or not int(peers[1]):
             continue
         length = float(size[1]) * (1024**3 if size[2].lower() == 'gb' else 1024**2)
-        if length > SOURCE_LIMIT:
+        uhd = not donor and quality[1] == '2160'
+        if uhd and (not re.search(r'(?i)\b(?:x265|h[. ]?265|hevc)\b', label+' '+name)
+                    or re.search(r'(?i)\b(?:DV|DoVi|Dolby[ .-]?Vision)\b', label+' '+name)):
+            continue
+        if length > (TV_SOURCE_LIMIT if uhd else SOURCE_LIMIT):
             continue
         avc = bool(re.search(r'(?i)(?:x264|h[. ]?264|avc)', name))
         hints = audio_hints(label+' '+name)
@@ -281,9 +333,9 @@ def select(item, streams, *, donor=False):
             rank = (language_rank, int(peers[1]), -length)
         elif item['kind']=='movie':
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
-            rank = (language_rank,digital,avc,int(peers[1]),int(quality[1]),-length)
+            rank = (language_rank,digital,uhd,avc,int(peers[1]),int(quality[1]),-length)
         else:
-            rank = (language_rank,avc,int(quality[1]),int(peers[1]),-length)
+            rank = (language_rank,uhd,avc,int(quality[1]),int(peers[1]),-length)
         choices.append((rank,info_hash.lower(),index,int(length)))
     ranked=sorted(choices,reverse=True)
     sources=set()
@@ -317,7 +369,10 @@ def run(args, interrupted, timeout):
 def probe(path):
     raw = subprocess.check_output(
         [FFPROBE, '-v', 'error', '-show_entries',
-         'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,avg_frame_rate:stream_tags=language,title:stream_disposition=default,forced:format=duration',
+         'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,start_time,avg_frame_rate,'
+         'profile,codec_tag_string,level,r_frame_rate,nb_frames,field_order,sample_aspect_ratio,channel_layout,'
+         'color_range,color_space,color_transfer,color_primaries,bit_rate:stream_side_data:'
+         'stream_tags=language,title:stream_disposition=default,forced,attached_pic:format=duration',
          '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
@@ -365,7 +420,7 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     if caption.is_symlink() or not caption.is_file():
         return False
     try:
-        _, audio, _, duration = probe(video)
+        original, audio, _, duration = probe(video)
         tracks = [(track,lang) for track,lang in audio_plan(audio) if lang==code]
         if not tracks or not cache_subtitles.valid(caption,duration):
             return False
@@ -384,7 +439,7 @@ def reuse_language(video, code, work, commit, interrupted, budget):
             if not run(args,interrupted,300):
                 return False
             v, a, _, end = probe(staged)
-            if (not v or v['codec_name']!='h264' or abs(end-duration)>2
+            if (not copied_video(original, v) or abs(end-duration)>2
                     or [audio_language(track) for track in a]!=[code]
                     or not 0<staged.stat().st_size<=SOURCE_LIMIT
                     or not all(decode_sample(staged,p,interrupted) for p in (5,int(end)-8))):
@@ -397,9 +452,21 @@ def reuse_language(video, code, work, commit, interrupted, budget):
     return False
 
 
+def copied_video(original, result):
+    """Track-only remuxes must preserve the primary, including in-place 4K upgrades."""
+    return bool(original and result and original['codec_name'] in ('h264', 'hevc')
+                and all(original.get(key) == result.get(key)
+                        for key in ('codec_name', 'width', 'height'))
+                and (original['codec_name'] != 'hevc' or result.get('codec_tag_string') == 'hvc1'))
+
+
+def source_budget(length):
+    return min(TV_SOURCE_LIMIT if length > SOURCE_LIMIT else SOURCE_LIMIT, length + 70_000_000)
+
+
 def download_source(choice, trial, interrupted, budget, ports, rates):
     _, info_hash, index, length = choice
-    maxsize = min(SOURCE_LIMIT, length + 70_000_000)
+    maxsize = source_budget(length)
     try:
         for port in ports:
             with socket.socket() as test:
@@ -410,7 +477,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
     (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
     (trial/'data').mkdir(exist_ok=True)
     (trial/'server-settings.json').write_text(json.dumps({
-        'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, SOURCE_LIMIT),
+        'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, maxsize),
         'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
         'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
         'btDownloadSpeedHardLimit': CACHE_RATE // len(PORT_PAIRS),
@@ -458,32 +525,186 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
     return raw if good and raw.is_file() and raw.stat().st_size >= 20_000_000 else None
 
 
-def candidates(item, addon, failures, *, donor=False):
+def source_id(item):
     media_id = item['imdb']
     if item['kind'] == 'series':
         media_id += f":{item['season']}:{item['episode']}"
-    streams = fetch(addon, media_id, item['kind'])
-    choices = select(item, streams, donor=True) if donor else select(item, streams)
+    return media_id
+
+
+def source_ids(item):
+    """The canonical lookup and any known alternate catalog numbering."""
+    alias = episode_source_alias(item)
+    return [item] if alias is None else [item, alias]
+
+
+def interleave(groups):
+    """Alternate between catalog IDs so one ID's failures cannot hide the other."""
+    merged, seen = [], set()
+    for row in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if row < len(group) and group[row][1:3] not in seen:
+                seen.add(group[row][1:3])
+                merged.append(group[row])
+    return merged
+
+
+def toastflix_sources(item, unreachable=None):
+    streams = []
+    for source in source_ids(item):
+        listing = fetch_listing(TOASTFLIX, source_id(source), item['kind'])
+        if listing is None:
+            if unreachable is not None:
+                unreachable.append(('toastflix', source_id(source)))
+            continue
+        streams.extend((source, stream) for stream in listing)
+    choices = {}
+    for source, stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        url = stream.get('url')
+        if not public_https(url) or not urlsplit(url).path.lower().endswith(('.mp4', '.m3u8')):
+            continue
+        title = str(stream.get('title', ''))[:1000]
+        if item['kind'] == 'series' and not episode_match(
+                stream, source['season'], source['episode'], 'toastflix'):
+            # Some ToastFlix servers label the season-specific result "Show E01".
+            match = re.fullmatch(r'(.+?)\s+E0*([0-9]+)', title.partition('\n')[0], re.I)
+            if (not match or int(match[2]) != source['episode']
+                    or words(match[1]) != words(item['name'])):
+                continue
+        hints = stream.get('behaviorHints')
+        proxy = hints.get('proxyHeaders') if isinstance(hints, dict) else None
+        headers = proxy.get('request') if isinstance(proxy, dict) else None
+        choices.setdefault(url, (title, headers))
+    preferred = item.get('preferred_language')
+    return sorted(choices.items(), key=lambda entry: not bool(
+        audio_hints(entry[1][0]) & ({preferred} if preferred else set(cache_subtitles.PREFERRED_CODES))))
+
+
+def download_toastflix(url, headers, trial, interrupted, budget, *, preferred_language=None,
+                       byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None):
+    try:
+        parsed = public_target(url)
+        if parsed.path.lower().endswith('.m3u8'):
+            return download_hls(url, headers, trial, interrupted, budget, preferred_language,
+                                byte_limit=byte_limit, duration=duration, target_mbps=target_mbps)
+        host = parsed.hostname
+        address = public_address(host)
+    except (OSError, ValueError):
+        return None
+    raw = trial/'source.mp4'
+    response = trial/'headers'
+    timeout = 1800
+    command = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=https',
+               '--resolve', f'{host}:443:{address}', '--connect-timeout', '10',
+               '--max-time', str(timeout), '--speed-limit', str(TRIAL_MIN_SPEED),
+               '--speed-time', str(TRIAL_SPEED_WINDOW), '--limit-rate', str(CACHE_RATE),
+               '--max-filesize', str(SOURCE_LIMIT), '--dump-header', str(response)]
+    for key, value in playback_headers(headers).items():
+        command.extend(['--header', f'{key}: {value}'])
+    def check():
+        return interrupted() or not budget(0) or (
+            raw.exists() and raw.stat().st_size > SOURCE_LIMIT)
+    try:
+        good = run([*command, '-o', str(raw), '--', url], check, timeout + 10)
+    except Interrupted:
+        if interrupted():
+            raise
+        if not budget(0):
+            raise WaitingForSpace()
+        return None
+    if good and raw.is_file() and 0 < raw.stat().st_size <= SOURCE_LIMIT:
+        with response.open('rb') as reply, raw.open('rb') as video:
+            status = reply.readline(1024).split()
+            if status[1:2] == [b'200'] and video.read(8)[4:] == b'ftyp':
+                return raw
+    return None
+
+
+def download_hls(url, headers, trial, interrupted, budget, preferred_language=None, *,
+                 byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None):
+    raw = trial/'source.mkv'
+    def new_relay():
+        return PlaylistRelay(headers, byte_limit, LANGUAGE_CODES, preferred_language,
+                             duration=duration, target_mbps=target_mbps)
+
+    relay = new_relay()
+    deadline = time.monotonic() + HLS_TIMEOUT
+
+    def check():
+        return (interrupted() or not budget(0) or relay.failed.is_set()
+                or time.monotonic() >= deadline
+                or (raw.exists() and raw.stat().st_size > byte_limit))
+
+    complete = False
+    try:
+        with tempfile.TemporaryDirectory(prefix='hls-', dir=trial) as directory:
+            staged = relay.stage(url, Path(directory), check)
+            if staged is None:
+                # Byte ranges can point into an object larger than the cached feature.
+                relay = new_relay()
+                source = relay.listen(url)
+                protocols = ['-protocol_whitelist', 'http,tcp,crypto', '-http_proxy', '']
+            else:
+                source = nullcontext(str(staged))
+                protocols = ['-protocol_whitelist', 'file,crypto']
+            if not check():
+                with source as local:
+                    command = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-xerror', *protocols,
+                               '-f', 'hls', '-allowed_extensions', 'ALL', '-extension_picky', '0',
+                               '-max_reload', '2', '-i', local, '-map', '0:p:0:v:0', '-map', '0:p:0:a',
+                               '-c', 'copy', str(raw)]
+                    complete = run(command, check, max(0, deadline - time.monotonic()))
+    except (OSError, ValueError, HTTPException, Interrupted):
+        complete = False
+    if interrupted():
+        raise Interrupted()
+    if not budget(0):
+        raise WaitingForSpace()
+    if complete and not relay.failed.is_set() and raw.is_file() and 0 < raw.stat().st_size <= byte_limit:
+        return raw
+    return None
+
+
+def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachable=None):
+    """Rank sources from every known catalog ID, skipping excluded or cooling sources.
+
+    Listings under the canonical ID do not hide the alternate ID: when the
+    canonical transfers fail, the next attempt still reaches the alternate copy.
+    """
     purpose = ('donor:' if donor else 'primary:') + (item.get('preferred_language') or '')
-    return failures.eligible(item['id'], choices, purpose) if failures is not None else choices
+    groups = []
+    for source in source_ids(item):
+        streams = fetch_listing(addon, source_id(source), item['kind'])
+        if streams is None:
+            if unreachable is not None:
+                unreachable.append(('stremio', source_id(source)))
+            continue
+        groups.append(select(source, streams, donor=donor, tv_picture=tv_picture))
+    choices = interleave(groups)
+    if failures is not None:
+        choices = failures.eligible(item['id'], choices, purpose)
+    return choices
 
 
 def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
-            stage=lambda _status: None, failures=None):
+            stage=lambda _status: None, failures=None, tv_upgrade=None, target_mbps=None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
-    codes = (preferred,) if preferred else cache_subtitles.CODES
+    default_codes = cache_subtitles.PREFERRED_CODES if film else cache_subtitles.CODES
+    codes = (preferred,) if preferred else default_codes
     if film and not movie_runtime(runtime):
         raise Unavailable('Missing feature runtime')
-    choices = candidates(item, addon, failures)
-    if not choices:
-        raise Unavailable('No eligible matching source')
+    unreachable = []
+    choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None,
+                         unreachable=unreachable)
     attempted = False
     for choice in choices[:SOURCE_TRIALS]:
         if interrupted():
             raise Interrupted()
-        maxsize = min(SOURCE_LIMIT, choice[3] + 70_000_000)
+        maxsize = source_budget(choice[3])
         if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
             continue
         attempted = True
@@ -491,12 +712,20 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
         with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
             trial = Path(directory)
             raw = download_source(choice, trial, interrupted, budget, ports, rates)
-            result = None
-            if raw:
-                try:
-                    result = prepare(raw, trial, item, codes, interrupted, stage)
-                except (ValueError, KeyError, subprocess.CalledProcessError):
-                    pass
+            if raw is None:
+                if not interrupted() and failures is not None:
+                    failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
+                    print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
+                continue
+            try:
+                result = prepare(raw, trial, item, codes, interrupted, stage)
+            except CaptionsUnavailable:
+                if not interrupted() and failures is not None:
+                    failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, 'primary:' + preferred)
+                    print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
+                continue
+            except (ValueError, KeyError, subprocess.CalledProcessError):
+                result = None
             if result is False:
                 # The file could still supply tracks in another language.
                 if failures is not None and not interrupted():
@@ -507,10 +736,55 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                     failures.reject(item['id'], choice)
                 continue
             if commit(*result):
+                if tv_upgrade:
+                    tv_upgrade(raw, trial, result[2])
                 return choice
             raise Interrupted()
     if interrupted():
         raise Interrupted()
+    direct = toastflix_sources(item, unreachable)
+    for url, (title, headers) in direct[:3]:
+        if interrupted():
+            raise Interrupted()
+        options = {}
+        if target_mbps:
+            options['target_mbps'] = target_mbps
+        if (tv_upgrade and urlsplit(url).path.lower().endswith('.m3u8')
+                and budget(2 * TV_SOURCE_LIMIT + SOURCE_LIMIT + 100_000_000)):
+            options['byte_limit'] = TV_SOURCE_LIMIT
+        elif not budget(3 * SOURCE_LIMIT + 100_000_000):
+            break
+        if film:
+            options['duration'] = runtime * 60
+        attempted = True
+        stage('Downloading')
+        with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
+            trial = Path(directory)
+            languages = audio_hints(title)
+            advertised = next(iter(languages)) if len(languages) == 1 else None
+            language = item.get('preferred_language') or advertised
+            raw = download_toastflix(url, headers, trial, interrupted, budget,
+                                     preferred_language=language, **options)
+            if raw is None:
+                continue
+            try:
+                result = prepare(raw, trial, item, codes, interrupted, stage)
+            except (ValueError, KeyError, subprocess.SubprocessError):
+                continue
+            if result:
+                if commit(*result):
+                    if tv_upgrade:
+                        tv_upgrade(raw, trial, result[2])
+                    return (), 'toastflix', 0, SOURCE_LIMIT
+                raise Interrupted()
+    if interrupted():
+        raise Interrupted()
+    if not choices and not direct:
+        if unreachable:
+            # A timeout says nothing about availability. Retry soon instead of
+            # waiting out the long "no source" delay.
+            raise CatalogUnavailable(', '.join(f'{name} {video}' for name, video in unreachable))
+        raise Unavailable('No eligible matching source')
     if not attempted:
         raise WaitingForSpace()
     raise Unavailable('No complete playable file within the cache limit')
@@ -531,19 +805,27 @@ def prepare(raw, trial, item, codes, interrupted, stage):
         if not tracks:
             return False
     compatible = (video['codec_name'] == 'h264' and video.get('height', 0) <= 1080
-                  and video.get('pix_fmt') == 'yuv420p')
-    video_args = ['-c:v', 'copy'] if compatible else [
-        '-c:v', 'h264_videotoolbox', '-vf', r'scale=-2:min(1080\,ih)',
-        '-pix_fmt', 'yuv420p', '-g', '48', '-b:v', '3000k']
+                  and video.get('width', 0) <= 1920 and cache_picture.frame_rate(video) <= 60
+                  and video.get('color_transfer') not in ('smpte2084', 'arib-std-b67')
+                  and video.get('pix_fmt') == 'yuv420p' and raw.stat().st_size <= SOURCE_LIMIT)
+    video_args = (['-c:v', 'copy'] if compatible else
+                  cache_picture.mobile_video_args(video, duration, SOURCE_LIMIT, len(tracks),
+                                                  hdr_lut=trial/'pq-linear.cube', source=raw))
+    if not video_args:
+        return None
     stage('Converting')
     staged = trial/'ready.mp4'
     cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
            '-map', '0:v:0', *video_args, *mux_audio(tracks),
            '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
-    if not run(cmd, interrupted, 1800):
+    if not run(cmd, interrupted, 1800 if compatible else max(1800, int(duration * 8))):
         return None
     v, a, _, end = probe(staged)
-    if (not v or v['codec_name'] != 'h264' or not a or abs(end-duration) > 2
+    if (not v or v['codec_name'] != 'h264' or not a or not abs(end-duration) <= 2
+            or v.get('width', 0) > 1920 or v.get('height', 0) > 1080
+            or v.get('pix_fmt') != 'yuv420p' or cache_picture.frame_rate(v) > 60.01
+            or v.get('color_transfer') in ('smpte2084', 'arib-std-b67')
+            or not abs(float(v.get('duration', end))-duration) <= 2
             or any(x['codec_name'] != 'aac' for x in a)
             or [audio_language(x) for x in a] != [lang for _, lang in tracks]
             or (film and not movie_video_matches(runtime, v, a, end))
@@ -562,7 +844,7 @@ def prepare(raw, trial, item, codes, interrupted, stage):
                 FFMPEG, staged, a, trial, preferred, end,
                 lambda args, timeout: run(args, interrupted, timeout), verify)
         if caption is None:
-            return False
+            raise CaptionsUnavailable
         captions[preferred] = caption
     return staged, captions, end
 
@@ -664,7 +946,7 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
         if not run(cmd, interrupted, 300):
             return None
         final_video, final_audio, _, end = probe(staged)
-        if (not final_video or final_video['codec_name'] != 'h264'
+        if (not copied_video(video, final_video)
                 or abs(end - duration) > .5 or staged.stat().st_size >= SOURCE_LIMIT
                 or [audio_language(track) for track in final_audio] !=
                    [audio_language(track) for track in audio] + [missing]
@@ -692,11 +974,11 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
     current = probe(base)
     video, audio, _, duration = current
     languages = {audio_language(track) for track in audio}
-    if not video or not languages.intersection(cache_subtitles.CODES):
+    if not video or not languages.intersection(cache_subtitles.PREFERRED_CODES):
         return False
-    missing = [code for code in cache_subtitles.CODES if code not in languages]
+    missing = [code for code in cache_subtitles.PREFERRED_CODES if code not in languages]
     if not missing:
-        missing = [code for code in cache_subtitles.CODES
+        missing = [code for code in cache_subtitles.PREFERRED_CODES
                    if (caption := cache_subtitles.sidecar(base, code)).is_symlink()
                    or not cache_subtitles.valid(caption, duration)]
     if not missing:
@@ -719,6 +1001,9 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
             result = None
         if result is None:
             if not interrupted() and failures is not None:
-                failures.reject(item['id'], choice, 'donor:' + code if raw else '')
+                if raw is None:
+                    failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
+                else:
+                    failures.reject(item['id'], choice, 'donor:' + code)
             return False
         return commit(result[0], code, result[1], result[2])

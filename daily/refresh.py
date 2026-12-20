@@ -166,7 +166,8 @@ def event_refresh(force=False):
             if (old.get('slug'),old.get('season'),old.get('episode'))==(row.get('slug'),row.get('season'),row.get('episode')):
                 for field in ('target','fresh','watchSource'):
                     if field in old:row[field]=old[field]
-                row.pop('episodeTitle',None)
+                if not row.get('episodeTitle') and old.get('episodeTitle'):
+                    row['episodeTitle']=old['episodeTitle']
             else:changed.append(row)
         resolve(changed)
         for row in queue:

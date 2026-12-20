@@ -50,12 +50,13 @@ class Tests(unittest.TestCase):
   (self.root/'trakt-api.enabled').touch()
   (self.root/'enabled').touch()
   (self.root/'delivery').touch()
-  old=dict(name='Example',slug='example',season=1,episode=1,target=['example',1,1,'98765432'])
+  old=dict(name='Example',slug='example',season=1,episode=1,episodeTitle='First chapter',
+           target=['example',1,1,'98765432'])
   picks=[{'name':'Other','netflix':'12345678'}]
   provider=dict(name='Provider series',slug='provider-max',provider='max')
   r.save('daily.json',dict(date='2026-12-14',up=[provider,old],picks=picks))
   r.save('resume.json',[provider])
-  next_episode=dict(old,episode=2)
+  next_episode=dict(old,episode=2,episodeTitle='Second chapter')
   reader=lambda path:{'episodes':{'watched_at':'new'},'movies':{}}
   with patch.object(tr,'reader',return_value=reader),patch.object(tr,'exclusions',return_value={}),patch.object(tr,'collect',return_value=([next_episode],{})) as collect,patch.object(r,'deliver') as deliver,patch.object(r,'refresh') as rank:
    self.assertTrue(r.event_refresh())
@@ -67,6 +68,7 @@ class Tests(unittest.TestCase):
   self.assertEqual(len(feed['up']),1)
   self.assertEqual(feed['upSource'],'trakt')
   self.assertEqual(feed['up'][0]['episode'],2)
+  self.assertEqual(feed['up'][0]['episodeTitle'],'Second chapter')
   self.assertNotIn('target',feed['up'][0])
   self.assertEqual(feed['picks'],picks)
  def test_delivery(self):
