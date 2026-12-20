@@ -155,7 +155,13 @@ class State:
         except FileNotFoundError:
             pass
 
+    def is_dropped(self, identity):
+        return (identity.startswith('e-') and
+                int(identity.split('-',2)[1]) in self.db.get('dropped_shows',()))
+
     def ready(self, identity):
+        if self.is_dropped(identity):
+            return False
         signature = self.file_signature(identity)
         if not signature:
             return False
@@ -174,20 +180,31 @@ class State:
         save(self.path,self.db)
 
     def update(self, episodes, links, movies, hot, watched, audits=(), successors=None, *,
-               watchlist_shows=(), complete_feed=True):
+               watchlist_shows=(), complete_feed=True, dropped_shows=()):
         """Only call after a complete, successful Trakt snapshot."""
         with self.lock:
+            self.db['dropped_shows']=sorted(dropped_shows)
+            episodes=[item for item in episodes if not self.is_dropped(item['id'])]
+            hot=[item for item in hot if not self.is_dropped(item['id'])]
+            watchlist_shows=[item for item in watchlist_shows if not self.is_dropped(item['id'])]
+            links={key:identity for key,identity in links.items() if not self.is_dropped(identity)}
             self.db['items'].update({x['id']:x for x in (*episodes,*movies,*hot,*watchlist_shows)})
             self.db.update(links=links,up=[x['id'] for x in episodes],films=[x['id'] for x in movies],
                            watchlist_shows=[x['id'] for x in watchlist_shows],
                            hot=[x['id'] for x in hot],watched=sorted(watched))
             if successors is not None:
                 self.db['successors']=successors
+            if 'successors' in self.db:
+                self.db['successors']={head:next_item for head,next_item in self.db['successors'].items()
+                                       if not self.is_dropped(head) and not self.is_dropped(next_item['id'])}
+            self.db['pins']=[identity for identity in self.db['pins'] if not self.is_dropped(identity)]
             live,pins=self.live(),set(self.db['pins'])
             keep=set(self.db['up']+self.db['films']+self.db['watchlist_shows']+self.db['hot'])|pins|live
             with cache_subtitles.media_lock(self.media):
+                self.evict_dropped(live | self.downloads.keys())
                 for identity in watched-pins-live:
-                    if identity in self.db['items'] and self.file_signature(identity):
+                    if (not self.is_dropped(identity) and identity in self.db['items']
+                            and self.file_signature(identity)):
                         self.remove_media(identity)
                 for identity,signature,runtime,valid,duration in audits:
                     if identity not in self.db['items'] or self.file_signature(identity)!=signature:
@@ -210,9 +227,24 @@ class State:
                     self.db['retry'].pop(identity,None)
             self.persist()
 
+    def evict_dropped(self, busy):
+        if not self.db['dropped_shows']:
+            return
+        for identity in tuple(self.db['retry']):
+            if self.is_dropped(identity):
+                del self.db['retry'][identity]
+        suffixes={'.mp4', *('.'+code+'.vtt' for code in cache_subtitles.CODES)}
+        identities=set()
+        for path in self.media.glob('e-*'):
+            identity, _, extension=path.name.partition('.')
+            if '.'+extension in suffixes and ID.fullmatch(identity) and self.is_dropped(identity):
+                identities.add(identity)
+        for identity in identities-busy:
+            self.remove_media(identity)
+
     def remove_media(self, identity):
         video = self.file(identity)
-        video.unlink()
+        video.unlink(missing_ok=True)
         for code in cache_subtitles.CODES:
             cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
         self.movie_checks.pop(identity,None)
@@ -464,6 +496,8 @@ class State:
             if identity not in self.db['items']:
                 return False
             if action=='pin':
+                if self.is_dropped(identity):
+                    return False
                 if identity in self.db['pins']:
                     self.db['pins'].remove(identity)
                 else:
@@ -577,7 +611,8 @@ class State:
         with self.lock:
             self.downloads.pop(identity,None)
             self.episode_started.pop(identity,None)
-            if retry and identity in self.db['items'] and self.future_language(identity)==language:
+            if (retry and identity in self.db['items'] and not self.is_dropped(identity)
+                    and self.future_language(identity)==language):
                 self.db['retry'][identity]=(self.now()+abs(retry))*(1 if retry>0 else -1)
             else:
                 self.db['retry'].pop(identity,None)
@@ -597,6 +632,8 @@ class State:
         with self.lock:
             statuses = {}
             for identity in self.db['items']:
+                if self.is_dropped(identity):
+                    continue
                 status = self.status(identity)
                 item = {'status':status,'pinned':identity in self.db['pins']}
                 if status=='Ready':

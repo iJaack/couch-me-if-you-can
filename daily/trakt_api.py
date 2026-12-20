@@ -136,20 +136,35 @@ def stamp(value):
 
 def number(ep):return (int(ep['season']),int(ep['number']))
 
-def exclusions(get):
-    shows={}
+def exclusion_sections(get):
+    sections={}
     for section in ('progress_watched','dropped'):
+        shows={}
         for page in range(1,11):
             entries=get(f'/users/hidden/{section}?type=show&limit=100&page={page}')
+            if not isinstance(entries,list) or len(entries)>100:
+                raise Unavailable('Invalid show exclusions page')
             for entry in entries:
-                show=entry.get('show')
-                if show:
-                    shows[int(show['ids']['trakt'])]=show
+                try:
+                    show=entry['show']
+                    identity=show['ids']['trakt']
+                except (KeyError,TypeError) as error:
+                    raise Unavailable('Invalid show exclusion') from error
+                if type(identity) is not int or identity<=0 or identity in shows:
+                    raise Unavailable('Invalid or repeated show exclusion')
+                shows[identity]=show
             if len(entries)<100:
                 break
         else:
             raise Unavailable('Incomplete show exclusions')
-    return shows
+        sections[section]=shows
+    return sections
+
+
+def exclusions(get):
+    sections=exclusion_sections(get)
+    return sections['progress_watched'] | sections['dropped']
+
 
 def completed(progress,episode):
     season,number_=number(episode)

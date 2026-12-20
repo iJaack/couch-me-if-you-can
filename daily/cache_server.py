@@ -140,7 +140,9 @@ class Service:
         try:
             get = self.reader()
             now = time.time()
-            excluded = trakt_api.exclusions(get)
+            sections = trakt_api.exclusion_sections(get)
+            dropped = sections['dropped']
+            excluded = sections['progress_watched'].keys() | dropped.keys()
             feed = policy.load(self.base/'daily.json',{})
             episodes,links = policy.episode_selection(
                 feed.get('up',[]), excluded, now, lambda p:self.details_for(get,p))
@@ -247,7 +249,11 @@ class Service:
             audits = self.audit_movies({**before,**{f['id']:f for f in films}},get)
             with self.state.wake:
                 self.state.update(episodes,links,films,hot,watched,audits,successors,
-                                  watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list))
+                                  watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list),
+                                  dropped_shows=dropped)
+                for identity in tuple(self.pending_blends):
+                    if self.state.is_dropped(identity):
+                        del self.pending_blends[identity]
                 self.trakt_ok.set()
                 self.state.wake.notify_all()
             print('Cache sync',len(episodes),'episodes',len(films),'movies',flush=True)
@@ -430,7 +436,8 @@ class Service:
                 print('Cache ready',identity,flush=True)
                 if primary and committed_signature:
                     with self.state.wake:
-                        self.pending_blends[identity] = item, primary, committed_signature
+                        if not self.state.is_dropped(identity):
+                            self.pending_blends[identity] = item, primary, committed_signature
             finally:
                 self.dashboard.finish(identity,retry,language=language,message=outcome)
 
@@ -490,7 +497,7 @@ class Service:
             with self.state.wake:
                 self.state.blends.discard(identity)
                 self.state.downloads.pop(identity, None)
-                if preempted:
+                if preempted and not self.state.is_dropped(identity):
                     self.pending_blends[identity] = item, primary, signature
                 self.state.wake.notify_all()
 

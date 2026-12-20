@@ -1133,6 +1133,118 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(media.audio_plan([unknown]),[(unknown,'und')])
         self.assertEqual(media.audio_plan([dict(unknown,tags={'language':'spa'})]),[])
 
+    def test_sync_evicts_only_confirmed_dropped_shows(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state=self.cache
+        hidden=dict(title='Hidden',ids=dict(trakt=13,imdb='tt7654321',slug='hidden'))
+        hidden_item=dict(policy.episode(hidden,1,1),aired=True)
+        self.cache.update([CURRENT,NEXT,hidden_item],{},[FILM_ITEM],[],set())
+        for item in (CURRENT,NEXT,hidden_item,FILM_ITEM):
+            self.complete(item)
+        idle,active=CURRENT['id'],NEXT['id']
+        orphan=subtitles.sidecar(self.cache.file('e-12-5-3'),'ita')
+        sidecar=subtitles.sidecar(self.cache.file(idle),'eng')
+        for path in (orphan,sidecar):
+            path.write_text('caption')
+        self.assertTrue(self.cache.claim(idle,'pin','pin'))
+        self.assertTrue(self.cache.claim(active,'tv','start',resume=True))
+        point=dict(position=180,duration=1280)
+        self.assertTrue(self.cache.checkpoint(active,'tv',1,point))
+        self.cache.db['retry'][active]=NOW+3600
+        self.cache.db['retry']['e-12-5-3']=NOW+3600
+        svc.pending_blends[idle]=(CURRENT,None,self.cache.file_signature(idle))
+
+        def get(path):
+            route=path.split('?')[0]
+            if route=='/users/hidden/progress_watched':
+                return [dict(show=hidden)]
+            if route=='/users/hidden/dropped':
+                return [dict(show=SHOW)]
+            if route.endswith('/progress/watched'):
+                return {}
+            if route.startswith('/sync/'):
+                return []
+            self.fail(path)
+
+        reader=Mock(side_effect=get)
+        with patch.object(svc,'reader',return_value=reader), patch.object(svc,'audit_movies',return_value=[]):
+            svc.sync()
+            self.assertTrue(svc.trakt_ok.is_set())
+            hidden_calls=[call.args[0] for call in reader.call_args_list if call.args[0].startswith('/users/hidden/')]
+            self.assertEqual(hidden_calls,[f'/users/hidden/{section}?type=show&limit=100&page=1'
+                                           for section in ('progress_watched','dropped')])
+            self.assertFalse(self.cache.file(idle).exists())
+            self.assertFalse(orphan.exists())
+            self.assertFalse(sidecar.exists())
+            self.assertEqual(self.cache.db['retry'],{})
+            self.assertEqual(self.cache.db['pins'],[])
+            self.assertEqual(svc.pending_blends,{})
+            self.assertTrue(self.cache.file(active).exists())
+            self.assertNotIn(active,self.cache.public()['items'])
+            self.assertFalse(self.cache.claim(active,'other','start'))
+            self.assertFalse(self.cache.claim(active,'pin','pin'))
+            self.assertTrue(self.cache.claim(active,'tv','heartbeat'))
+            self.assertTrue(self.cache.checkpoint(active,'tv',2,point))
+            self.assertTrue(self.cache.claim(active,'tv','stop'))
+            svc.sync()
+            self.assertFalse(self.cache.file(active).exists())
+            self.assertEqual(self.cache.resume(active),{'resume':point})
+            self.assertTrue(self.cache.complete(active,'tv'))
+            self.assertEqual(self.cache.pending_completions()[0][1]['id'],active)
+            self.assertTrue(self.cache.ready(hidden_item['id']))
+            self.assertTrue(self.cache.ready(FILM_ITEM['id']))
+
+    def test_dropped_download_cannot_publish_or_restore_a_retry(self):
+        self.sync()
+        self.assertEqual(self.cache.take()['id'],CURRENT['id'])
+        identity=CURRENT['id']
+        video=self.cache.file(identity)
+        video.write_bytes(b'old cut')
+        staged=self.root/'staged.mp4'
+        staged.write_bytes(b'new cut')
+        self.cache.update([CURRENT],{'card':identity},[],[],{identity},
+                          successors={identity:NEXT},dropped_shows={12})
+        self.assertEqual(self.cache.public()['up'],{})
+        self.assertEqual(self.cache.public()['next'],{})
+        self.assertTrue(video.exists())
+        self.assertTrue(self.cache.should_stop(identity))
+        self.assertFalse(self.cache.commit(identity,staged))
+        self.cache.finish(identity,3600)
+        self.assertNotIn(identity,self.cache.db['retry'])
+        self.cache.update([],{},[],[],set(),dropped_shows={12})
+        self.assertFalse(video.exists())
+        self.sync()
+        self.assertEqual(self.cache.take()['id'],identity)
+
+    def test_unverifiable_drop_snapshot_leaves_cache_intact(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state=self.cache
+        self.sync()
+        self.complete(CURRENT)
+        full_page=[dict(show=dict(ids=dict(trakt=identity))) for identity in range(1,101)]
+        failures=(
+            ({},),
+            ([dict(show=SHOW),{}],),
+            (trakt_api.Unavailable('offline'),),
+            (full_page,trakt_api.Unavailable('second page offline')),
+        )
+        for pages in failures:
+            with self.subTest(pages=len(pages), initial_type=type(pages[0]).__name__):
+                responses=Mock(side_effect=pages)
+
+                def get(path):
+                    return responses() if path.startswith('/users/hidden/dropped') else []
+
+                with patch.object(svc,'reader',return_value=get):
+                    svc.sync()
+                self.assertEqual(responses.call_count,len(pages))
+                self.assertFalse(svc.trakt_ok.is_set())
+                self.assertTrue(self.cache.ready(CURRENT['id']))
+
     def test_failed_trakt_sync_leaves_cache_intact(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         config=dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48)
