@@ -149,6 +149,15 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(self.send("media/m-1",headers=headers)[0],404)
         self.assertEqual(self.lease("stop"),200)
 
+    def test_spanish_caption_requires_a_pairing(self):
+        subtitle = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nBuenos días.\n"
+        (self.root/"m-1.spa.vtt").write_text(subtitle)
+        query = "captions?id=m-1&language=spa"
+        self.assertEqual(self.send(query)[0], 401)
+        self.pair()
+        self.assertEqual(self.send(query)[:2], (200, {"text": subtitle}))
+        self.assertEqual(self.send("captions?id=m-1&language=fra")[0], 400)
+
     def test_lease_denial_distinguishes_eviction_from_busy(self):
         self.pair()
         with patch.object(self.backend,"event",return_value=False):

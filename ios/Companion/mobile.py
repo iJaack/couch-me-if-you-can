@@ -217,7 +217,7 @@ class Companion:
             if type(state.get("pinned")) is bool:
                 result["pinned"]=state["pinned"]
             if state.get("subtitles"):
-                result["captions"]=[k for k in ("ita","eng") if k in state["subtitles"]]
+                result["captions"]=[k for k in ("ita","eng","spa") if k in state["subtitles"]]
             return result
         up=[]
         for item in feed.get("up",[])[:40]:
@@ -522,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
             args=parse_qs(u.query)
             identity=args.get("id",[""])[0]
             code=args.get("language",[""])[0]
-            if not MEDIA.fullmatch(identity) or code not in ("ita","eng"):
+            if not MEDIA.fullmatch(identity) or code not in ("ita","eng","spa"):
                 return self.reply(400)
             media=self.server.backend.media
             video=media/(identity+".mp4")
