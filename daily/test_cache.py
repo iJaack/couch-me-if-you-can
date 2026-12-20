@@ -1011,6 +1011,11 @@ class MediaCache(unittest.TestCase):
         self.assertIsNone(policy.next_episode(CURRENT,detail,NOW))
         detail[0]['episodes'][0]['first_aired']='2026-12-14T11:00:00Z'
         self.assertEqual(policy.next_episode(CURRENT,detail,NOW),NEXT)
+        detail[0]['episodes'][0]['title']='  Second chapter  '
+        following=policy.next_episode(CURRENT,detail,NOW)
+        self.assertEqual(following,dict(NEXT,episodeTitle='Second chapter'))
+        self.cache.update([following],{},[],[],set())
+        self.assertEqual(self.cache.public()['items'][following['id']]['episodeTitle'],'Second chapter')
 
     def test_video_selection_rejects_bad_episode_wrong_movie_and_oversize(self):
         def entry(name,title='👤 20 💾 412 MB'):

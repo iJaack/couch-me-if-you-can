@@ -214,13 +214,16 @@ window.createViewer = function (api) {
     }
     if(!wallItem)artwork();
     else if(wallItem!==item)artTimer=setTimeout(artwork,185);
-    setText(hero.source,item.progress?(item.episode||'Movie'):
-      item.episode?item.source+'  ·  '+item.episode:item.number?'Live TV  ·  Channel '+item.number:item.source);
+    var cached=window.lettoCache.info(item);
+    var from=item.progress&&trakt.point(trakt.key(item));
+    var episodeTitle=item.episodeTitle||(cached&&cached.episodeTitle);
+    var source=item.progress?item.episode||'Movie':
+      item.episode?item.source+'  ·  '+item.episode:item.number?'Live TV  ·  Channel '+item.number:item.source;
+    setText(hero.source,[source,episodeTitle,from&&from.source].filter(Boolean).join(' · '));
     var name=hero.title;
     var heading=event?event.name:item.name;
     setText(name,heading);
     name.style.fontSize=(heading.length>35?52:heading.length>25?64:76)+'px';
-    var cached=window.lettoCache.info(item);
     var mark=host.querySelector('.saveAction');
     if(mark){
       mark.hidden=!trakt.key(item);
@@ -238,8 +241,6 @@ window.createViewer = function (api) {
     setText(hero.action,event?item.name+'  ·  '+time(event.start)+' – '+time(event.end):item.meta||'');
     hero.action.hidden=!hero.action.textContent||!!item.progress;
     setText(hero.summary,item.next?'Next · '+time(item.next.start)+'  '+item.next.name:event?'Press OK to tune in.':item.description||'');
-    var from=trakt.point(trakt.key(item));
-    if(item.progress&&from&&from.source)setText(hero.source,(item.episode||'Movie')+' · '+from.source);
     if(item.traktOnly){setText(hero.remaining,'Details');hero.resume.setAttribute('aria-label','Details for '+item.name);}
     var pin=host.querySelector('.cachePin');
     if(pin){
@@ -602,7 +603,7 @@ window.createViewer = function (api) {
       var previous=library[i];
       return t.historyId===previous.historyId&&t.activityId===previous.activityId&&t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
         t.up===previous.up&&sameProgress(t.progress,previous.progress)&&
-        t.collection===previous.collection&&t.episode===previous.episode&&t.art===previous.art&&
+        t.collection===previous.collection&&t.episode===previous.episode&&t.episodeTitle===previous.episodeTitle&&t.art===previous.art&&
         t.description===previous.description&&t.badge===previous.badge&&
         (!t.up||JSON.stringify(t.params)===JSON.stringify(previous.params));
     });

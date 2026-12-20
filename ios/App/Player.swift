@@ -256,10 +256,7 @@ struct Player: View {
     let endShortcut: Title? = nil
     #endif
     return VStack(alignment: .leading, spacing: short ? 6 : 15) {
-      if let next = endShortcut {
-        GlassIconButton("Next episode", symbol: "forward.end.fill", size: 46) { advance(next) }
-          .frame(maxWidth: .infinity, alignment: .trailing)
-      } else {
+      HStack(alignment: .bottom, spacing: 8) {
         VStack(alignment: .leading, spacing: 5) {
           HStack(spacing: 8) {
             Text(title.name).font(short ? .headline : .title.bold()).lineLimit(short ? 1 : 2)
@@ -268,7 +265,12 @@ struct Player: View {
                 .foregroundStyle(.white.opacity(0.86)).fixedSize()
             }
           }
-          if !short {
+          if short {
+            if let episodeTitle = title.episodeTitle, !episodeTitle.isEmpty {
+              Text(episodeTitle).font(.subheadline.weight(.medium))
+                .foregroundStyle(.white.opacity(0.86)).lineLimit(1)
+            }
+          } else {
             HStack(spacing: 7) {
               if model.playbackFile != nil {
                 Image(systemName: "arrow.down.circle.fill").accessibilityLabel("On this iPhone")
@@ -283,6 +285,10 @@ struct Player: View {
           }
         }.shadow(color: .black.opacity(0.75), radius: 5).padding(.horizontal, 6)
           .allowsHitTesting(false)
+        if let next = endShortcut {
+          Spacer(minLength: 0)
+          GlassIconButton("Next episode", symbol: "forward.end.fill", size: 46) { advance(next) }
+        }
       }
       controls.timeline.disabled(stream.loading || stream.error != nil)
     }.frame(maxWidth: .infinity)
