@@ -30,21 +30,31 @@ def torrentio_endpoint(config, languages=None):
     return TORRENTIO + '/' + quote(filters, safe='=,')
 
 
-def fetch(endpoint, video, kind='series'):
+def fetch_listing(endpoint, video, kind='series', attempts=2):
+    """Return the catalog's streams, or None when the catalog did not answer validly.
+
+    An empty list means the catalog answered and has no streams. A transient
+    failure is retried once so a single timeout does not look like no source.
+    """
     seconds = 9 if endpoint == TOASTFLIX else 6
-    try:
-        raw = subprocess.check_output(
-            ['/usr/bin/curl', '-q', '-fsS', '--proto', '=https',
-             '--max-time', str(seconds), '--max-filesize', '4000000',
-             endpoint + '/stream/' + kind + '/' + video + '.json'],
-            timeout=seconds+1, stderr=subprocess.DEVNULL,
-        )
-        data = json.loads(raw)
-        if isinstance(data, dict) and isinstance(data.get('streams'), list):
-            return data['streams']
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return []
+    for _ in range(attempts):
+        try:
+            raw = subprocess.check_output(
+                ['/usr/bin/curl', '-q', '-fsS', '--proto', '=https',
+                 '--max-time', str(seconds), '--max-filesize', '4000000',
+                 endpoint + '/stream/' + kind + '/' + video + '.json'],
+                timeout=seconds+1, stderr=subprocess.DEVNULL,
+            )
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get('streams'), list):
+                return data['streams']
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def fetch(endpoint, video, kind='series'):
+    return fetch_listing(endpoint, video, kind, attempts=1) or []
 
 
 def public_https(value):
@@ -69,7 +79,7 @@ def episode_match(stream, season, episode, source):
     hints = stream.get('behaviorHints')
     hints = hints if isinstance(hints, dict) else {}
     pattern = re.compile(
-        rf'(?i)(?<![a-z0-9])(?:s0*{season}[ ._-]*e0*{episode}|0*{season}x0*{episode})(?![0-9])'
+        rf'(?i)(?<![a-z0-9])(?:s0*{season}[ ._-]*ep?0*{episode}|0*{season}x0*{episode})(?![0-9])'
     )
     labels = [hints.get('filename'), stream.get('title'), stream.get('description')]
     if not any(pattern.search(label[:1000]) for label in labels if isinstance(label, str)):
@@ -82,6 +92,21 @@ def episode_match(stream, season, episode, source):
     index = stream.get('fileIdx')
     return (isinstance(info_hash, str) and bool(re.fullmatch(r'[a-f0-9]{40}', info_hash, re.I))
             and type(index) is int and index >= 0)
+
+
+def episode_source_alias(item):
+    """Translate known catalog numbering differences for cache source lookup."""
+    if item['kind'] != 'series':
+        return None
+    imdb, season, episode = (item[key] for key in ('imdb', 'season', 'episode'))
+    if imdb == 'tt32766897' and season == 1 and 13 <= episode <= 36:
+        # Ranma counts continuously in Trakt and resets after each 12-episode season.
+        source_season, offset = divmod(episode - 1, 12)
+        return dict(item, season=source_season + 1, episode=offset + 1)
+    if imdb == 'tt6150576' and season == 3 and 1 <= episode <= 10:
+        # Tokyo Stories S3 is S6 of the original Midnight Diner catalog.
+        return dict(item, imdb='tt1882928', season=6)
+    return None
 
 
 def lookup(row, torrentio):

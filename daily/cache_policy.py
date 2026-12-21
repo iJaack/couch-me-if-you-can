@@ -19,7 +19,7 @@ import cache_subtitles
 from cache_media import SOURCE_LIMIT, matches_movie_runtime, movie_runtime
 
 
-CAP = 30_000_000_000
+CAP = 50_000_000_000
 FREE = 30_000_000_000
 RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
@@ -111,6 +111,7 @@ def episode_selection(rows, excluded, now, details):
             continue
         item = episode(show,row['season'],row['episode'])
         info = details(f"/shows/{item['trakt']}/seasons/{item['season']}/episodes/{item['episode']}?extended=full")
+        item.update(episode_metadata(info.get('title')) or episode_metadata(row.get('episodeTitle')))
         item['aired'] = release(info.get('first_aired'), now)
         item.update(episode_metadata(info.get('title')) or episode_metadata(row.get('episodeTitle')))
         links[lookup(row)] = item['id']
@@ -130,6 +131,7 @@ def next_episode(show, detail, now):
         return None
     ids = dict(trakt=show['trakt'],imdb=show['imdb'],slug=show['slug'])
     item = episode(dict(ids=ids,title=show['name']),after['season'],after['number'])
+    item.update(episode_metadata(after.get('title')))
     item['aired'] = True
     item.update(episode_metadata(after.get('title')))
     return item
@@ -141,6 +143,8 @@ class State:
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.downloads = {}
+        self.picture_reservations = {}
+        self.pending_blends = {}
         self.blends = set()
         self.episode_started = {}
         self.movie_checks = {}
@@ -154,7 +158,10 @@ class State:
         return self.media/(identity+'.mp4')
 
     def file_signature(self, identity):
-        path=self.file(identity)
+        return self.signature(self.file(identity))
+
+    @staticmethod
+    def signature(path):
         try:
             if not path.is_symlink() and path.is_file():
                 info = path.stat()
@@ -166,6 +173,59 @@ class State:
     def is_dropped(self, identity):
         return (identity.startswith('e-') and
                 int(identity.split('-',2)[1]) in self.db.get('dropped_shows',()))
+
+    def picture_file(self, identity):
+        return self.file(identity).with_suffix('.tv.mp4')
+
+    def picture(self, identity):
+        with self.lock:
+            row = self.db.get('pictures', {}).get(identity)
+            if (row and self.ready(identity)
+                    and self.file_signature(identity) == tuple(row['base'])
+                    and self.signature(self.picture_file(identity)) == tuple(row['file'])):
+                return row['kind']
+
+    def discard_picture(self, identity):
+        self.db.get('pictures', {}).pop(identity, None)
+        try:
+            self.picture_file(identity).unlink(missing_ok=True)
+        except OSError as error:
+            print('Cache TV copy cleanup deferred', identity, type(error).__name__, flush=True)
+
+    def commit_picture(self, identity, staged, kind, signature):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            output = self.signature(staged)
+            if (not signature or self.file_signature(identity) != signature or not self.ready(identity)
+                    or identity not in self.ordered() or identity in self.live() or not output
+                    or output[1] > self.picture_reservations.get(identity, 0)
+                    or kind not in ('uhd', 'hdr', 'upscaled')):
+                return False
+            os.replace(staged, self.picture_file(identity))
+            self.db.setdefault('pictures', {})[identity] = dict(base=signature, file=output, kind=kind)
+            self.picture_reservations.pop(identity, None)
+            self.downloads[identity] = 0
+            self.persist()
+            return True
+
+    def replace_uhd(self, identity, original, staged, verified):
+        """Publish a verified, single-copy upgrade without changing the title or its sidecars."""
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (not verified or self.signature(staged) != verified
+                    or self.file_signature(identity) != original or not self.ready(identity)
+                    or identity not in self.db['items'] or identity in self.live()
+                    or identity in self.blends or self.picture_file(identity).exists()
+                    or verified[1] > self.picture_reservations.get(identity, 0)
+                    or not self.download_budget(identity, 0, staged.parent)):
+                return False
+            os.replace(staged, self.file(identity))
+            self.db.get('auto_uhd', {}).pop(identity, None)
+            if identity.startswith('m-'):
+                self.movie_checks[identity] = verified, self.db['items'][identity]['runtime']
+            language = self.db.get('language_versions', {}).get(identity)
+            if language and language[0] == list(original):
+                self.record_language(identity, verified, language[1])
+            self.persist()
+            return True
 
     def ready(self, identity):
         if self.is_dropped(identity):
@@ -252,11 +312,13 @@ class State:
 
     def remove_media(self, identity):
         video = self.file(identity)
+        self.discard_picture(identity)
         video.unlink(missing_ok=True)
         for code in cache_subtitles.CODES:
             cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
         self.movie_checks.pop(identity,None)
         self.db.get('language_versions',{}).pop(identity,None)
+        self.db.get('auto_uhd', {}).pop(identity, None)
 
     def expire_off_queue(self, keep, now):
         previous=self.db.get('off_queue_since',{})
@@ -314,7 +376,7 @@ class State:
         return None
 
     def set_future_language(self, identity, code):
-        if code not in cache_subtitles.CODES:
+        if code not in cache_subtitles.PREFERRED_CODES:
             return False
         with self.wake:
             item = self.db['items'].get(identity,{})
@@ -387,9 +449,12 @@ class State:
                        if i.startswith('e-') and deadline > 0}
             return {i for i in delayed | retries if not self.ready(i)}
 
-    def should_stop(self, identity, prioritize_next=True, *, language=None, signature=None):
+    def should_stop(self, identity, prioritize_next=True, *, language=None, signature=None,
+                    fallback_for=None):
+        """fallback_for names the saved preference a fallback copy stands in for."""
         with self.lock:
-            if (identity not in self.ordered() or self.future_language(identity)!=language
+            expected = language if fallback_for is None else fallback_for
+            if (identity not in self.ordered() or self.future_language(identity)!=expected
                     or self.file_signature(identity)!=signature
                     or (signature and not self.replacement(identity,signature,language))):
                 return True
@@ -399,11 +464,15 @@ class State:
             return bool(todo and todo['id']!=identity and todo['id'] in self.db['hot'])
 
     def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None, *,
-               language=None, signature=None):
+               language=None, signature=None, fallback_for=None):
         with self.lock, cache_subtitles.media_lock(self.media):
             film = identity.startswith('m-')
             runtime = self.db['items'].get(identity,{}).get('runtime')
-            if self.should_stop(identity,prioritize_next,language=language,signature=signature):
+            if fallback_for is not None and (signature or self.file_signature(identity)):
+                # A fallback only fills an empty slot. It never replaces a playable copy.
+                return False
+            if self.should_stop(identity,prioritize_next,language=language,signature=signature,
+                                fallback_for=fallback_for):
                 return False
             if language and (not captions or language not in captions):
                 return False
@@ -433,9 +502,11 @@ class State:
                         for saved,old in moved:
                             os.replace(saved,old)
                         raise
+                self.discard_picture(identity)
                 self.record_language(identity,self.file_signature(identity),language)
                 return True
             os.replace(staged,video)
+            self.discard_picture(identity)
             if film:
                 self.movie_checks[identity] = self.file_signature(identity),runtime
                 self.movie_repairs.discard(identity)
@@ -446,6 +517,13 @@ class State:
                     except OSError:
                         print('Cache subtitle deferred',identity,code,flush=True)
             return True
+
+    def follow_uhd_remux(self, identity, signature):
+        """Under the publication lock, follow a verified video copy only if it was queued."""
+        job = self.db.get('auto_uhd', {}).get(identity)
+        if signature and job and job.get('source') == list(signature):
+            self.db['auto_uhd'][identity] = dict(job, source=list(self.file_signature(identity)))
+            self.persist()
 
     def commit_blend(self, identity, staged, code, caption, duration, *, language, signature):
         with self.lock, cache_subtitles.media_lock(self.media):
@@ -474,10 +552,14 @@ class State:
                     else:
                         target.unlink(missing_ok=True)
                     raise
+            if staged is not None:
+                self.discard_picture(identity)
             if language:
                 self.record_language(identity, self.file_signature(identity), language)
             if film:
                 self.movie_checks[identity] = self.file_signature(identity), runtime
+            if staged is not None:
+                self.follow_uhd_remux(identity, signature)
             return True
 
     def quarantine_movie(self, identity, duration):
@@ -488,6 +570,8 @@ class State:
         target = Path(tempfile.mkdtemp(prefix=identity+'-',dir=directory))
         video = self.file(identity)
         video.replace(target/video.name)
+        self.db.get('auto_uhd', {}).pop(identity, None)
+        self.discard_picture(identity)
         for code in cache_subtitles.CODES:
             sidecar = cache_subtitles.sidecar(video,code)
             if sidecar.exists():
@@ -618,6 +702,7 @@ class State:
     def finish(self, identity, retry=0, *, language=None):
         with self.lock:
             self.downloads.pop(identity,None)
+            self.picture_reservations.pop(identity,None)
             self.episode_started.pop(identity,None)
             if (retry and identity in self.db['items'] and not self.is_dropped(identity)
                     and self.future_language(identity)==language):
@@ -679,11 +764,12 @@ class State:
                         futureLanguages={show:saved['language'] for show,saved
                                          in self.db.get('future_languages',{}).items()})
 
-    def budget(self, temporary_bytes, outputs, work, extra=0):
+    def budget(self, temporary_bytes, outputs, work, extra=0, *, reclaimable=0):
         cached=sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())
-        return cached+outputs*SOURCE_LIMIT+extra<=CAP and shutil.disk_usage(work).free-temporary_bytes>=FREE
+        return (cached + outputs * SOURCE_LIMIT + extra - reclaimable <= CAP
+                and shutil.disk_usage(work).free + reclaimable - temporary_bytes >= FREE)
 
-    def download_budget(self, identity, incoming, work):
+    def download_budget(self, identity, incoming, work, *, picture=False):
         with self.lock:
             reservations={key:size for key,size in self.downloads.items() if size}
             if incoming:
@@ -696,8 +782,34 @@ class State:
                     outputs += 1
                 elif key in self.blends or self.replacement(key,signature,self.future_language(key)):
                     growth += max(0,SOURCE_LIMIT-signature[1])
-            if not self.budget(sum(reservations.values()),outputs,work,extra=growth):
-                return False
+            growth += sum(size for key, size in self.picture_reservations.items()
+                          if not picture or key != identity)
+            if picture:
+                if not incoming or not self.ready(identity) or identity in self.live():
+                    return False
+                growth += incoming
+            needed = sum(reservations.values())
+            if not self.budget(needed,outputs,work,extra=growth):
+                if picture or not incoming or self.ready(identity):
+                    return False
+                # Make room for a primary only by retiring known, idle TV copies.
+                protected = self.live() | self.downloads.keys() | set(self.db['pins'])
+                candidates = {key: row['file'][1] for key, row in self.db.get('pictures', {}).items()
+                              if key not in protected
+                              and self.signature(self.picture_file(key)) == tuple(row['file'])}
+                # Large source probes can fall back to a smaller download.
+                # Leave every copy intact if even a full eviction cannot fit.
+                if not candidates or not self.budget(needed, outputs, work, extra=growth,
+                                                     reclaimable=sum(candidates.values())):
+                    return False
+                for key in candidates:
+                    self.discard_picture(key)
+                    if self.budget(needed,outputs,work,extra=growth):
+                        break
+                else:
+                    return False
             if incoming:
                 self.downloads[identity] = incoming
+                if picture:
+                    self.picture_reservations[identity] = incoming
             return True

@@ -263,7 +263,9 @@ final class Screening {
   var saved: [Title] { snapshot.saved }
   var shelves: Shelves { snapshot.shelves }
   // Keep the side-by-side selection visible when the feature becomes a shelf header.
-  var homeFeature: Title? { selection[.home] ?? shelves.featured ?? downloads.titles.first }
+  var homeFeature: Title? {
+    selection[.home] ?? shelves.up.first ?? shelves.featured ?? downloads.titles.first
+  }
   var continuing: [Title] {
     (downloads.available + shelves.all).unique.filter {
       $0.ready && position($0) > 0 && position($0) < 1

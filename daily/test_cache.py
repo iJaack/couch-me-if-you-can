@@ -47,6 +47,8 @@ class MediaCache(unittest.TestCase):
             (CURRENT, RuntimeError, 3600),
             (CURRENT, media.WaitingForSpace, -900),
             (CURRENT, media.EngineBusy, -60),
+            (CURRENT, media.CatalogUnavailable, -120),
+            (FILM_ITEM, media.CatalogUnavailable, -120),
         )
         for item, failure, delay in cases:
             with self.subTest(kind=item['kind'], failure=failure.__name__):
@@ -184,7 +186,7 @@ class MediaCache(unittest.TestCase):
                 output.truncate(received)
             return info_hash == faster
         with ExitStack() as stack:
-            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'fetch_listing',return_value=[]))
             stack.enter_context(patch.object(media,'select',return_value=[
                 ((1,),slow,0,50_000_000),((1,),faster,0,50_000_000)]))
             stack.enter_context(patch.object(media.socket,'socket'))
@@ -200,12 +202,85 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(attempted,[(slow,media.TRIAL_MIN_SPEED),(faster,media.TRIAL_MIN_SPEED)])
         commit.assert_called_once()
 
-    def test_failed_sources_stay_excluded_for_one_episode_across_restarts(self):
+    def test_toastflix_runs_after_torrent_attempt_and_ignores_external_or_wrong_episode(self):
+        url = 'https://cdn.example.com/episode.mp4'
+        streams = [
+            dict(title='Example S02E11', externalUrl='https://example.com/watch'),
+            dict(title='Example S02E12', url='https://cdn.example.com/next.mp4'),
+            dict(title='Example S01E11', url='https://cdn.example.com/playlist.m3u8'),
+            dict(title='📁 Example E11\n🗣️ 🇮🇹', url=url),
+        ]
+        timeline = []
+        choice = ((), 'a'*40, 0, 40_000_000)
+
+        def fetch(endpoint, video, kind):
+            self.assertEqual((video, kind), (CURRENT['imdb']+':2:11', 'series'))
+            timeline.append(endpoint)
+            return streams if endpoint == media.TOASTFLIX else []
+
+        def torrent(*_args):
+            timeline.append('torrent')
+
+        def direct(url, headers, trial, *_args, preferred_language):
+            self.assertEqual(preferred_language, 'ita')
+            timeline.append(url)
+            return trial/'source.mp4'
+
+        ready = (self.root/'ready.mp4', {}, 1200)
+        commit = Mock(return_value=True)
+        with (patch.object(media, 'fetch_listing', side_effect=fetch),
+              patch.object(media, 'select', return_value=[choice]),
+              patch.object(media, 'download_source', side_effect=torrent),
+              patch.object(media, 'download_toastflix', side_effect=direct),
+              patch.object(media, 'prepare', return_value=ready)):
+            primary = media.acquire(CURRENT, 'fixture', self.root, commit, lambda: False,
+                                    lambda _: True, media.PORT_PAIRS[0], None)
+        self.assertEqual(timeline, ['fixture', 'torrent', media.TOASTFLIX, url])
+        self.assertEqual(primary[1], 'toastflix')
+        commit.assert_called_once_with(*ready)
+
+    def test_acquire_separates_unreachable_catalogs_from_missing_sources(self):
+        def run(listing):
+            with patch.object(media, 'fetch_listing', side_effect=listing):
+                media.acquire(CURRENT, 'fixture', self.root, Mock(), lambda: False,
+                              lambda _: True, media.PORT_PAIRS[0], None)
+        with self.assertRaisesRegex(media.CatalogUnavailable, 'stremio .*toastflix'):
+            run(lambda *_: None)
+        with self.assertRaisesRegex(media.Unavailable, 'No eligible'):
+            run(lambda *_: [])
+
+    def test_toastflix_transfer_checks_public_dns_and_rejects_partial_responses(self):
+        url = 'https://cdn.example.com/episode.mp4'
+        headers = {'Referer': 'https://example.com/', 'Cookie': 'ignore',
+                   'User-Agent': 'invalid\r\nInjected: true'}
+        records = [(None, None, None, '', ('127.0.0.1', 443))]
+        with (patch.object(media.socket, 'getaddrinfo', return_value=records),
+              patch.object(media, 'run') as run):
+            self.assertIsNone(media.download_toastflix(url, headers, self.root,
+                                                       lambda: False, lambda _: True))
+            run.assert_not_called()
+
+        def transfer(command, *_args):
+            self.assertIn('cdn.example.com:443:1.1.1.1', command)
+            self.assertNotIn('--location', command)
+            self.assertEqual(command.count('--header'), 1)
+            self.assertIn('Referer: https://example.com/', command)
+            (self.root/'source.mp4').write_bytes(b'\x00\x00\x00\x18ftypisom')
+            (self.root/'headers').write_bytes(b'HTTP/1.1 206 Partial Content\r\n\r\n')
+            return True
+
+        records.append((None, None, None, '', ('1.1.1.1', 443)))
+        with (patch.object(media.socket, 'getaddrinfo', return_value=records),
+              patch.object(media, 'run', side_effect=transfer)):
+            self.assertIsNone(media.download_toastflix(url, headers, self.root,
+                                                       lambda: False, lambda _: True))
+
+    def test_incomplete_sources_cool_down_per_episode_across_restarts(self):
         choices = [((4,), letter * 40, 0, 40_000_000) for letter in 'abcdefg']
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
         ledger = self.root/'failed-sources.sqlite3'
-        failures = media.FailedSources(ledger)
+        failures = media.FailedSources(ledger, clock=lambda: self.now)
         attempted = []
 
         def stalled(args, interrupted, timeout):
@@ -218,7 +293,7 @@ class MediaCache(unittest.TestCase):
                           failures=failures)
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(media, 'fetch', return_value=[]))
+            stack.enter_context(patch.object(media, 'fetch_listing', return_value=[]))
             stack.enter_context(patch.object(media, 'select', return_value=choices))
             stack.enter_context(patch.object(media.socket, 'socket'))
             stack.enter_context(patch.object(media.subprocess, 'Popen', return_value=engine))
@@ -236,7 +311,7 @@ class MediaCache(unittest.TestCase):
                 acquire(lambda size: True)
             self.assertEqual(attempted, [choice[1] for choice in choices])
 
-            failures = media.FailedSources(ledger)
+            failures = media.FailedSources(ledger, clock=lambda: self.now)
             with self.assertRaisesRegex(media.Unavailable, 'No eligible'):
                 acquire(lambda size: True)
             self.assertEqual(len(attempted), len(choices))
@@ -248,6 +323,9 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(attempted, [choice[1] for choice in choices])
             with self.assertRaisesRegex(media.Unavailable, 'No eligible'):
                 acquire(lambda size: True)
+
+            self.now += media.INCOMPLETE_TRANSFER_COOLDOWN
+            self.assertEqual(failures.eligible(CURRENT['id'], choices), choices)
 
     def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
         engine = MagicMock()
@@ -268,10 +346,11 @@ class MediaCache(unittest.TestCase):
             return True
 
         item = dict(CURRENT,preferred_language='ita')
+        choices = [((4,),letter*40,0,50_000_000) for letter in 'abcd']
+        failures = media.FailedSources(self.root/'failed-sources.sqlite3', clock=lambda: self.now)
         with ExitStack() as stack:
-            stack.enter_context(patch.object(media,'fetch',return_value=[]))
-            stack.enter_context(patch.object(media,'select',return_value=[
-                ((4,),letter*40,0,50_000_000) for letter in 'abcd']))
+            stack.enter_context(patch.object(media,'fetch_listing',return_value=[]))
+            stack.enter_context(patch.object(media,'select',return_value=choices))
             stack.enter_context(patch.object(media.socket,'socket'))
             stack.enter_context(patch.object(media.subprocess,'Popen',return_value=engine))
             stack.enter_context(patch.object(media,'engine_ready'))
@@ -281,14 +360,21 @@ class MediaCache(unittest.TestCase):
             stack.enter_context(patch.object(media,'decode_sample',return_value=True))
             extract = stack.enter_context(patch.object(subtitles,'extract',side_effect=[{},{},{'ita':self.root/'ita.vtt'}]))
             stack.enter_context(patch.object(subtitles,'find_missing',return_value={}))
-            media.acquire(item,'fixture',self.root,commit,lambda:False,
-                          lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'))
+            stack.enter_context(patch.object(subtitles,'transcribe_episode',return_value=None))
+            result = media.acquire(item,'fixture',self.root,commit,lambda:False,
+                                   lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'),
+                                   failures=failures)
         self.assertEqual(len(ffmpeg),3)
         self.assertIn('0:2',ffmpeg[0])
         self.assertNotIn('0:1',ffmpeg[0])
         self.assertEqual(extract.call_args.kwargs['codes'],('ita',))
         commit.assert_called_once()
         self.assertEqual(set(commit.call_args.args[1]),{'ita'})
+        self.assertEqual(result, choices[3])
+        self.assertEqual(failures.eligible(item['id'], choices, 'primary:ita'), choices[3:])
+        self.assertEqual(failures.eligible(item['id'], choices, 'primary:eng'), choices)
+        self.now += media.UNVERIFIED_CAPTIONS_COOLDOWN
+        self.assertEqual(failures.eligible(item['id'], choices, 'primary:ita'), choices[1:])
 
     def test_acquire_commits_the_first_playable_copy_without_trying_a_donor(self):
         first, alternative = 'a'*40, 'b'*40
@@ -312,7 +398,7 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(path.read_bytes(),b'validated fixture')
             return True
         with ExitStack() as stack:
-            stack.enter_context(patch.object(media,'fetch',return_value=[]))
+            stack.enter_context(patch.object(media,'fetch_listing',return_value=[]))
             stack.enter_context(patch.object(media,'select',return_value=[
                 ((3,),first,0,50_000_000),((2,),alternative,0,50_000_000)]))
             stack.enter_context(patch.object(media.socket,'socket'))
@@ -421,6 +507,71 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.task(),CURRENT)
         self.complete(CURRENT)
         self.assertEqual(self.cache.task(),FILM_ITEM)
+
+    def test_language_fallback_tries_other_preferred_language_then_original_audio(self):
+        tried = []
+
+        def attempt(target, save):
+            code = target.get('preferred_language')
+            tried.append(code)
+            self.assertNotIn('cache_signature', target)
+            if code is not None:
+                raise media.Unavailable('none')
+            self.assertEqual(save.keywords, dict(fallback=True, code=None))
+            return 'choice'
+
+        item = dict(NEXT, preferred_language='eng', cache_signature=None)
+        result = Service.language_fallback(item, 'eng', attempt, Mock(), lambda: False)
+        self.assertEqual(result, ('choice', None))
+        self.assertEqual(tried, ['ita', None])
+        tried.clear()
+        self.assertEqual(Service.language_fallback(dict(item, preferred_language='ita'), 'ita',
+                                                   attempt, Mock(), lambda: False), ('choice', None))
+        self.assertEqual(tried, ['eng', None])
+        with self.assertRaisesRegex(media.Unavailable, 'fallback'):
+            Service.language_fallback(item, 'eng', Mock(side_effect=media.Unavailable('x')),
+                                      Mock(), lambda: False)
+
+    def test_worker_publishes_fallback_audio_when_preferred_language_has_no_source(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            base = Path(directory)
+            (base/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+            svc = Service(base, dict(lan='10.77.0.21', clients=['10.77.0.22'], token='a'*48))
+            svc.state.now = lambda: NOW
+            svc.state.update([CURRENT], {'card':CURRENT['id']}, [], [], set())
+            self.assertTrue(svc.state.set_future_language(CURRENT['id'], 'eng'))
+            svc.state.update([NEXT], {'card':NEXT['id']}, [], [], set())
+            svc.trakt_ok.set()
+            staged = base/'fallback.mp4'
+            staged.write_bytes(b'verified japanese copy')
+            tried = []
+
+            def acquire(target, _addon, _work, commit, *_args, **_kwargs):
+                code = target.get('preferred_language')
+                tried.append(code)
+                if code is not None:
+                    raise media.Unavailable('No eligible matching source')
+                svc.stop.set()
+                self.assertTrue(commit(staged, {}, 1200))
+                return ((), 'b'*40, 2, 1)
+
+            with svc.search_pool, patch.object(media, 'acquire', side_effect=acquire):
+                with patch.object(svc.state.wake, 'wait', side_effect=lambda _: svc.stop.set()):
+                    svc.download(media.PORT_PAIRS[0])
+            self.assertEqual(tried, ['eng', 'ita', None])
+            self.assertTrue(svc.state.ready(NEXT['id']))
+            self.assertEqual(svc.state.db['retry'][NEXT['id']], -(NOW + 6*3600))
+            signature = svc.state.file_signature(NEXT['id'])
+            # The preferred language is still wanted, without dropping the fallback copy.
+            self.assertTrue(svc.state.replacement(NEXT['id'], signature, 'eng'))
+
+    def test_fallback_commit_never_replaces_an_existing_copy(self):
+        self.sync()
+        self.complete(CURRENT)
+        staged = self.root/'fallback.mp4'
+        staged.write_bytes(b'fallback')
+        self.assertFalse(self.cache.commit(CURRENT['id'], staged, fallback_for='eng'))
+        self.assertTrue(staged.exists())
 
     def test_future_language_persists_and_only_replaces_idle_upcoming_episodes(self):
         second = dict(policy.episode(SHOW,2,13),aired=True)
@@ -856,7 +1007,8 @@ class MediaCache(unittest.TestCase):
         settled = threading.Barrier(slot_count,timeout=4)
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
-        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failures):
+        def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failures,
+                    tv_upgrade=None, target_mbps=None):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
@@ -923,6 +1075,9 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(media.matches_movie_runtime(140,8401))
         self.assertFalse(media.matches_movie_runtime(140,4212))
         self.assertFalse(media.matches_movie_runtime(None,8401))
+        self.assertTrue(media.matches_movie_runtime(173, 10607))
+        self.assertFalse(media.matches_movie_runtime(173, 10621))
+        self.assertFalse(media.matches_movie_runtime(173, 10153))
         self.assertFalse(media.movie_video_matches(140,{'duration':'4200'},[{}],8401))
         item = dict(name='Movie Name',kind='movie',year=2020)
         clean = dict(name='Torrentio 1080p',title='Movie.Name.2020.1080p.WEBRip.1600MB.x264\n👤 60 💾 1.61 GB',
@@ -1074,6 +1229,34 @@ class MediaCache(unittest.TestCase):
         self.assertIn(f'/subtitles/series/{CURRENT["imdb"]}:2:11/videoHash=0000000000020000',fetch.call_args_list[0].args[1])
         self.assertEqual(fetch.call_args_list[1].args,(subtitles.CAPTION_HOST,'/verified.srt'))
 
+    def test_transcribed_episode_captions_must_pass_dialogue_verification(self):
+        track = dict(index=2, tags={'language':'eng'})
+        output = self.root/'eng.vtt'
+        cue = 'WEBVTT\n\n00:00:10.000 --> 00:00:13.000\nA complete line of dialogue.\n'
+        def execute(args, timeout):
+            if args[0] == media.FFMPEG:
+                self.assertIn('0:2', args)
+                self.assertTrue(args[-1].endswith('.flac'))
+            else:
+                self.assertEqual(args[args.index('--language')+1], 'en')
+                self.assertEqual(timeout, 600)
+                Path(args[1]).with_suffix('.vtt').write_text(cue)
+            return True
+
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL': str(self.root)}), \
+                patch.object(subtitles, 'WHISPER', __file__):
+            for matches in (False, True):
+                with self.subTest(matches=matches):
+                    verify = Mock(return_value=matches)
+                    result = subtitles.transcribe_episode(
+                        media.FFMPEG, self.root/'video.mp4', [track], self.root,
+                        'eng', 1200, execute, verify)
+                    verify.assert_called_once()
+                    self.assertEqual(result, output if matches else None)
+                    self.assertEqual(output.exists(), matches)
+                    self.assertEqual(list(self.root.glob('.caption-recovery-*')), [])
+        self.assertEqual(output.read_text(), cue)
+
     def test_caption_sync_needs_dialogue_across_the_video_and_rejects_cut_drift(self):
         caption = self.root/'checked.vtt'
         dialogue = [
@@ -1136,7 +1319,8 @@ class MediaCache(unittest.TestCase):
     def test_audio_unknown_is_labeled_and_explicit_foreign_only_is_skipped(self):
         unknown=dict(index=1,codec_name='aac',tags={'language':'und'})
         self.assertEqual(media.audio_plan([unknown]),[(unknown,'und')])
-        self.assertEqual(media.audio_plan([dict(unknown,tags={'language':'spa'})]),[])
+        spanish = dict(unknown, tags={'language':'spa'})
+        self.assertEqual(media.audio_plan([spanish]), [(spanish, 'spa')])
 
     def test_sync_evicts_only_confirmed_dropped_shows(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))

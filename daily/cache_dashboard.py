@@ -67,11 +67,15 @@ class Dashboard:
         with state.lock:
             ordered = state.ordered()
             local_files = {}
+            picture_bytes = 0
             for file in state.media.glob("*.mp4"):
                 with suppress(FileNotFoundError):
                     metadata = file.lstat()
                     if stat.S_ISREG(metadata.st_mode) and policy.ID.fullmatch(file.stem):
                         local_files[file.stem] = metadata
+                    elif (stat.S_ISREG(metadata.st_mode) and file.stem.endswith('.tv')
+                          and policy.ID.fullmatch(file.stem[:-3])):
+                        picture_bytes += metadata.st_size
             recent = sorted(local_files, key=lambda key: local_files[key].st_mtime, reverse=True)
             identities = dict.fromkeys([*state.downloads, *ordered, *recent])
             rows = []
@@ -83,7 +87,8 @@ class Dashboard:
                 deadline = abs(state.db["retry"].get(identity, 0))
                 scheduled = identity in ordered and self.can_retry(identity)
                 worker_stage = self.stages.get(identity, "Downloading")
-                if identity in state.blends and state.ready(identity):
+                if identity in state.downloads and state.ready(identity) and (
+                        identity in state.blends or identity in state.picture_reservations):
                     status = "Ready"
                 elif identity in state.downloads:
                     status = worker_stage
@@ -101,7 +106,7 @@ class Dashboard:
                                  attempts=state.db.get("dashboard_history", {}).get(identity, [])))
                 if len(rows) == 128:
                     break
-            return dict(bytes=sum(meta.st_size for meta in local_files.values()),
+            return dict(bytes=picture_bytes + sum(meta.st_size for meta in local_files.values()),
                         limit=policy.CAP, workerReady=self.worker_ready(), items=rows)
 
 
