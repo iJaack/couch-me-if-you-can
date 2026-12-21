@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import Network
+#endif
 import Security
 
 enum HubError: Error, LocalizedError, Equatable {
@@ -60,6 +63,13 @@ enum HubError: Error, LocalizedError, Equatable {
   var retryable: Bool {
     switch self {
     case .lookup, .offline, .timeout, .refused, .service, .network, .identity, .secure: true
+    default: false
+    }
+  }
+
+  var isTransientConnectionFailure: Bool {
+    switch self {
+    case .lookup, .offline, .timeout, .refused, .network: true
     default: false
     }
   }
@@ -184,14 +194,68 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 
 struct Companion: Sendable {
   let pairing: Pairing
-  private static let http: URLSession = {
+  private static let http = session()
+  private static let libraryHTTP = session(resourceTimeout: 25)
+
+  private enum Traffic: Hashable {
+    case regular, library, unmeteredDownload
+  }
+
+  #if os(iOS)
+  private actor DirectSessions {
+    private struct Route {
+      let listener: NWListener
+      let session: URLSession
+    }
+
+    private var routes: [Traffic: Task<Route, Error>] = [:]
+
+    func session(for traffic: Traffic) async throws -> URLSession {
+      if let route = routes[traffic] { return try await route.value.session }
+      let route = Task {
+        let (listener, proxy) = try await DirectMiniRoute.start(
+          restrictData: traffic == .unmeteredDownload)
+        let config = Companion.configuration(resourceTimeout: traffic == .library ? 25 : nil)
+        config.proxyConfigurations = [proxy]
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        return Route(listener: listener, session: session)
+      }
+      routes[traffic] = route
+      do {
+        return try await route.value.session
+      } catch {
+        routes[traffic] = nil
+        throw error
+      }
+    }
+  }
+
+  private static let directSessions = DirectSessions()
+  #endif
+
+  private static func configuration(resourceTimeout: TimeInterval?) -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
     config.httpShouldSetCookies = false
     config.urlCache = nil
     config.allowsCellularAccess = true
     config.timeoutIntervalForRequest = 20
-    return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-  }()
+    if let resourceTimeout { config.timeoutIntervalForResource = resourceTimeout }
+    return config
+  }
+
+  private static func session(resourceTimeout: TimeInterval? = nil) -> URLSession {
+    URLSession(configuration: configuration(resourceTimeout: resourceTimeout),
+      delegate: NoRedirect(), delegateQueue: nil)
+  }
+
+  private func session(for traffic: Traffic = .regular) async throws -> URLSession {
+    #if os(iOS)
+    if DirectMiniRoute.applies(to: pairing.origin) {
+      return try await Self.directSessions.session(for: traffic)
+    }
+    #endif
+    return traffic == .library ? Self.libraryHTTP : Self.http
+  }
 
   static func pair(address: String, code: String) async throws -> Pairing {
     let invite = try PairInvite(address: address, code: code)
@@ -203,12 +267,15 @@ struct Companion: Sendable {
     return Pairing(origin: url, token: response.token)
   }
 
-  private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+  private func send(
+    _ request: URLRequest, traffic: Traffic = .regular
+  ) async throws -> (Data, HTTPURLResponse) {
     var req = request
     if !pairing.token.isEmpty {
       req.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
     }
-    let (data, response) = try await Self.http.data(for: req)
+    let session = try await session(for: traffic)
+    let (data, response) = try await session.data(for: req)
     guard let http = response as? HTTPURLResponse else { throw HubError.network }
     switch http.statusCode {
     case 200, 206: return (data, http)
@@ -223,7 +290,7 @@ struct Companion: Sendable {
 
   private func request<Value: Decodable>(
     _ path: String, query: [URLQueryItem] = [],
-    body: [String: Any]? = nil
+    body: [String: Any]? = nil, traffic: Traffic = .regular
   ) async throws -> Value {
     var url = pairing.origin.appending(path: "v1/\(path)")
     if !query.isEmpty {
@@ -241,7 +308,7 @@ struct Companion: Sendable {
       req.httpBody = try JSONSerialization.data(withJSONObject: body)
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
-    let (data, _) = try await send(req)
+    let (data, _) = try await send(req, traffic: traffic)
     guard let value = try? JSONDecoder().decode(Value.self, from: data) else {
       throw HubError.invalid
     }
@@ -301,6 +368,10 @@ struct Companion: Sendable {
     guard result.ok else { throw HubError.invalid }
   }
 
+  func youtube(_ action: String? = nil) async throws -> YouTubeResponse {
+    try await request("youtube", body: action.map { ["action": $0] })
+  }
+
   func activity() async throws -> TraktActivity { try await request("trakt") }
 
   func submit(_ event: TraktEvent) async throws -> TraktReply {
@@ -311,7 +382,7 @@ struct Companion: Sendable {
     return try await request("trakt", body: payload)
   }
 
-  func library() async throws -> Shelves { try await request("library") }
+  func library() async throws -> Shelves { try await request("library", traffic: .library) }
 
   struct Results: Decodable, Sendable {
     let titles: [Title]
@@ -383,13 +454,13 @@ struct Companion: Sendable {
 // responses. The Mini can replace a cached file without changing its length.
 extension Companion {
   private static func transfer(
-    _ request: URLRequest, size: Int64, destination: URL,
+    _ request: URLRequest, session: URLSession, size: Int64, destination: URL,
     progress: @escaping @Sendable (Int64) -> Void
   ) async throws {
     // Use the owning task's counters. A completion-based download can bypass
     // URLSessionDownloadDelegate progress callbacks on the Duo runtime.
     let (events, completion) = AsyncThrowingStream<Void, Error>.makeStream()
-    let task = http.downloadTask(with: request) { file, response, error in
+    let task = session.downloadTask(with: request) { file, response, error in
       do {
         if let error { throw error }
         guard let file, let response, try length(response) == size else { throw HubError.changed }
@@ -461,7 +532,8 @@ extension Companion {
     // Only the metadata probe may use a metered connection before confirmation.
     var probe = try mediaRequest(title, session: session, cellular: true)
     probe.httpMethod = "HEAD"
-    let (_, info) = try await Self.http.data(for: probe)
+    let metadataSession = try await self.session()
+    let (_, info) = try await metadataSession.data(for: probe)
     let size = try Self.length(info)
     try await prepare(size)
     try Task.checkCancellation()
@@ -473,7 +545,9 @@ extension Companion {
         }
       }
       group.addTask {
-        try await Self.transfer(request, size: size, destination: destination, progress: progress)
+        let downloadSession = try await self.session(for: cellular ? .regular : .unmeteredDownload)
+        try await Self.transfer(request, session: downloadSession, size: size,
+          destination: destination, progress: progress)
       }
       defer { group.cancelAll() }
       try await group.next()

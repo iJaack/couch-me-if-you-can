@@ -36,6 +36,14 @@ TV controls are optional. No targets are configured by default. To enable them, 
 
 The user selects a room and action. The companion checks reachability before the phone asks for confirmation. A confirmation lasts 30 seconds, belongs to one paired client and can be used once. A successful response means the launcher accepted the request. It cannot verify the picture on the TV. Remove the configuration to withdraw all room actions.
 
+## Watch YouTube subscriptions
+
+Enable YouTube Data API v3 and create an OAuth client of type **TVs and Limited Input devices** for the household installation. Configure access for the intended Google test account before running the flow. Place `youtube-client.json` in the companion data directory (beside `daily.json` on the Mini) with the `client_id` and `client_secret` fields from that client. Keep permissions at `0600`. Add `youtube` to each supported room’s `apps` in `mobile-rooms.json`. This feature requires the updated mobile companion, cache server and clients.
+
+On a paired iPhone, choose **Connection → YouTube** or **Connect YouTube** on Home. Choose **Continue with Google**, enter the displayed code on Google, and allow read-only access. Return to the app to finish. Home on the phone and TVs shows recent uploads from subscriptions. Select a video to open YouTube on the device or send it to a configured TV. Each TV’s **YouTube Home** button opens YouTube’s own Home.
+
+The Mini stores the Google grant and recent video titles, channel names and IDs for the shelf. It refreshes the shelf periodically and hides expired feed data. No YouTube video is downloaded or added to viewing history. In YouTube settings, **Disconnect** removes the local grant and shelf data and requests revocation from Google. If revocation cannot reach Google, remove access in your Google Account. The [YouTube terms](https://www.youtube.com/t/terms) and [Google Privacy Policy](https://policies.google.com/privacy) apply.
+
 ## Watch with Trakt
 
 Use the bookmark for the shared Watchlist. In Library, open History to remove a single dated play or Ratings to review a score. A series and an episode can have separate ratings. Downloaded files remain on this phone until you remove them or disconnect.
@@ -65,9 +73,32 @@ The credential stays in this device’s Keychain and expires after 180 days. The
 
 ## Companion on the Mini
 
-The companion runs as a per-user LaunchAgent named `me.jaack.tvhub.mobile`. It reads the existing Letto configuration on the Mini and forwards selected operations to the local TV service. Tailscale Serve proxies just the mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding and use Serve only. No public Funnel or changes to the household listener are required.
+The companion reads the existing Letto configuration and forwards selected operations to the local TV service. Tailscale Serve proxies the private mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding and use Serve only. Keep Funnel off and preserve the household listener.
 
-For a **new** installation only, place [mobile.py](Companion/mobile.py), [catalogue.py](Companion/catalogue.py), [living_room.py](Companion/living_room.py) and [install.sh](Companion/install.sh) in the Mini owner’s private `~/Library/Application Support/TV Hub Mobile` directory. Run `./install.sh` there once after the TV service and Tailscale are running. The installer refuses an occupied port or a previous setup. Check `tailscale serve status` and `launchctl print "gui/$(id -u)/me.jaack.tvhub.mobile"` on the Mini.
+### Adopt an existing Mini into the Mac app
+
+The app registers one per-user LaunchAgent, `me.jaack.tvhub.server`. It runs the cache, companion, daily job, and configured feed copies and TV watchers from the app bundle. The old cache and pairing data stay under `~/Library/Application Support/Letto` and `TV Hub Mobile`. The app keeps its private configuration, interpreter, watcher keys, status and backups under `~/Library/Application Support/Couch Me If You Can`. Keep that directory private. The Mac pairing command reads the configured companion root and uses the bundled script after adoption.
+
+**Prerequisites.** Use the Mini owner’s logged-in session on macOS 26 or later. Stage the signed Mac app separately from the installed copy. Keep the standalone cache, daily and companion agents installed and loaded. Wait until playback and transfers are idle. Back up household data separately. The migration backup covers code and configuration, and does not snapshot media or later database writes.
+
+**Runtime dependencies.** Keep Homebrew Python 3.14 and Pillow available. Adoption creates a Python environment with system packages and installs `aiowebostv==1.1.1`. The cache still uses Caddy, FFmpeg, FFprobe and the installed Stremio engine. Caption generation can also require Swift, MLX Whisper and the configured model. Keep Tailscale Serve, the Mac’s SSH alias, paired TV keys, feed delivery SSH keys and existing service credentials. Verify the app’s background activity and any screen capture or automation permissions used by the readers.
+
+Run from this directory on the authorized Mini. Set `app` to the staged bundle. If household settings need additions, append `--settings /path/to/private.json` to **both** commands. The patch is a JSON object and cannot replace conflicting values. An active second-TV feed requires `feed_copies`.
+
+```sh
+app="/path/to/Couch Me If You Can.app"
+python3 -B Server/adopt-server.py check "$app"
+```
+
+Review the job summary. The check leaves launch agents untouched. When authorized to switch, run `python3 -B Server/adopt-server.py apply "$app"`. This installs the app under `~/Applications`, registers the server and checks the continuous services and the companion’s unauthenticated response. Scheduled jobs can start immediately. Verify the server dashboard, existing phone access, playback, daily refresh, feed delivery and each enabled watcher. Confirm the services return after a fresh login before retiring old code.
+
+**Retirement and recovery.** Run `python3 -B Server/adopt-server.py retire` only after those checks pass. This moves the old Letto scripts, standalone helper apps and watcher directory into the backup. Keep the backup and `adoption.json` for recovery. On a failed switch the installer attempts recovery. For an interrupted switch or a later rollback, wait for idle playback and run `python3 -B Server/adopt-server.py rollback`. This restores the saved app, files and previously loaded agents. If a restore conflict or agent startup fails, retain the record, resolve the reported problem and retry **rollback**. Check the original companion and cache before resuming playback. The prepared Python environment and copied keys remain private on disk.
+
+### Standalone companion only
+
+The following installation and removal steps apply to the legacy `me.jaack.tvhub.mobile` agent. On an adopted Mini, use the app’s server and recovery steps above.
+
+For a **new** installation only, place [mobile.py](Companion/mobile.py), [catalogue.py](Companion/catalogue.py), [living_room.py](Companion/living_room.py), [youtube.py](Companion/youtube.py) and [install.sh](Companion/install.sh) in the Mini owner’s private `~/Library/Application Support/TV Hub Mobile` directory. Run `./install.sh` there once after the TV service and Tailscale are running. The installer refuses an occupied port or a previous setup. Check `tailscale serve status` and `launchctl print "gui/$(id -u)/me.jaack.tvhub.mobile"` on the Mini.
 
 If a phone is lost or disconnected while offline, the operator can invalidate **all** mobile pairings and any outstanding code by running `/opt/homebrew/bin/python3 mobile.py revoke-all` in the companion directory. All phones must pair again. To retire mobile access, remove only the mobile listener with `tailscale serve --https=10443 off`, unload the mobile agent with `launchctl bootout "gui/$(id -u)/me.jaack.tvhub.mobile"`, and move its plist out of LaunchAgents. Verify the other listeners remain active. Preserve the shared TV configuration and cache.
 
@@ -77,7 +108,7 @@ The included companion adds optional byte counts for ready videos and distinguis
 
 Open the Mac app on the cache host and choose **Open Server Dashboard** in Settings. It shows the live queue, current download or conversion, recent cached items, and the media-cache space in use. A waiting item with a scheduled retry can be sent back to the worker queue with **Retry now**.
 
-The dashboard uses an owner-only Unix socket beside the cache state. Install `daily/cache_server.py`, `daily/cache_media.py`, and `daily/cache_dashboard.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
+The dashboard uses an owner-only Unix socket beside the cache state. The unified Mac app includes the worker and companion. For standalone installations only, install `daily/cache_server.py`, `daily/cache_media.py`, `daily/cache_dashboard.py`, and `daily/youtube_discovery.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
 
 ## Search and Discover
 
@@ -107,7 +138,7 @@ On the authorized host, run the following in the private companion directory wit
 
 The importer replaces the previous database atomically after reading both gzip streams and checking the text index. Repeat to refresh. Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 
-For an authorized upgrade of an existing installation, retain the previous companion source, replace all three Python modules together and restart only the mobile agent. Keep the existing pairing state, owner, listener and TV service. Check the original library and search, then a paged search with a known ID. To roll back, restore the previous companion source and app build and restart the mobile agent. The database is independent of pairing and playback state. No installer rerun or TV changes are needed.
+For an authorized standalone mobile companion upgrade, retain the previous companion source, replace the four companion Python modules together and restart the mobile agent. Keep the existing pairing state, owner and listener. Check the original library and search, then a paged search with a known ID. The YouTube shelf on TV also requires the matching cache server and TV clients. To roll back the mobile companion, restore the previous source and app build and restart the mobile agent. The database is independent of pairing and playback state. No installer rerun is needed.
 
 ## Build and test
 
@@ -116,6 +147,7 @@ Use Xcode 27.3 with the iOS 27 SDK, XcodeGen, Python 3 and FFmpeg. Run from this
 ```sh
 xcodegen generate
 python3 -m unittest discover -s Companion
+python3 -B -m unittest discover -s Server
 work="$(mktemp -d)"
 ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=24 -t 42 -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$work/test.mp4"
 python3 Fixtures/fixture.py "$work/test.mp4" --downloads

@@ -3,13 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import fcntl
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,25 +20,37 @@ import threading
 import time
 
 import cache_dashboard
+import paths
 import cache_media
+import cache_picture
 import cache_policy as policy
+import cache_subtitles
+import cache_uhd
 from corner_feed import CornerFeed
 import discover
 import trakt_api
 import trakt_sync
 from stremio_sources import torrentio_endpoint
+from youtube_discovery import Discovery, TopicPreferences, TOPICS
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = paths.DATA
 RECHECK = 300
 EPISODE_SOURCE_RETRY = 5 * 60
 DOWNLOAD_FAILURE_RETRY = 60 * 60
+# Catalog timeouts are transient and say nothing about whether a source exists.
+CATALOG_RETRY = 2 * 60
+# A playable copy already exists, so searching again for the preferred
+# language can wait instead of polling the catalogs every few minutes.
+PREFERRED_UPGRADE_RETRY = 6 * 60 * 60
 SLOW_PREFETCH_DEPTH = 5
+AUTO_UHD_BYTES_PER_SECOND = 770_000  # Combined video, copied audio and container budget.
 
 
 class Service:
     def __init__(self, base, config):
         self.base = base
+        self.youtube_discovery = Discovery(base)
         self.lan = config['lan']
         self.clients = config['clients']
         self.token = config['token']
@@ -49,6 +64,14 @@ class Service:
                       and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 -]{0,30}', name)
                       and name not in ('Trakt','iPhone')} if isinstance(rooms,dict) else {}
         self.prefix = '/'+self.token
+        self.tv_picture = config.get('tv_picture', True) is True
+        self.auto_4k = self.tv_picture and config.get('tv_auto_4k') is True
+        self.upscale = not self.auto_4k and config.get('tv_upscale') is True
+        self.target_mbps = config.get('tv_target_mbps', 20)
+        if self.target_mbps is not None and (
+                type(self.target_mbps) is not int or not 12 <= self.target_mbps <= 40):
+            raise ValueError('Invalid TV bitrate target')
+        self.picture_worker = threading.Lock()
         self.directory = base/'media-cache'
         self.media = self.directory/'media'
         self.work = self.directory/'work'
@@ -56,10 +79,10 @@ class Service:
             if path.is_symlink():
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
+        self.youtube_topics = TopicPreferences(self.directory/'youtube-topics.json')
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
         self.failed_sources = cache_media.FailedSources(self.directory/'failed-sources.sqlite3')
         self.state = policy.State(self.directory/'state.json',self.media)
-        self.pending_blends = {}
         config = policy.load(base/'stremio-up.json',{})
         self.addon = torrentio_endpoint(config,('italian','english'))
         if not self.addon:
@@ -251,9 +274,9 @@ class Service:
                 self.state.update(episodes,links,films,hot,watched,audits,successors,
                                   watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list),
                                   dropped_shows=dropped)
-                for identity in tuple(self.pending_blends):
+                for identity in tuple(self.state.pending_blends):
                     if self.state.is_dropped(identity):
-                        del self.pending_blends[identity]
+                        del self.state.pending_blends[identity]
                 self.trakt_ok.set()
                 self.state.wake.notify_all()
             print('Cache sync',len(episodes),'episodes',len(films),'movies',flush=True)
@@ -368,6 +391,49 @@ class Service:
             self.sync()
             self.condition.wait(RECHECK)
 
+    def upgrade_picture(self, item, raw, trial, duration, signature):
+        identity = item['id']
+
+        def stopped():
+            with self.state.lock:
+                return (self.stop.is_set() or not self.trakt_ok.is_set()
+                        or self.state.file_signature(identity) != signature
+                        or identity not in self.state.ordered() or identity in self.state.live()
+                        or not self.state.download_budget(identity, 0, self.work))
+
+        # The primary is already published. A picture failure must never
+        # penalize its source, revoke Ready or block track upgrades.
+        try:
+            video, audio, _, _ = cache_media.probe(raw)
+            if not video or (not self.upscale and video['codec_name'] != 'hevc'):
+                return
+            tracks = cache_media.audio_plan(audio)
+            if item.get('preferred_language'):
+                tracks = [t for t in tracks if t[1] == item['preferred_language']]
+            if not tracks:
+                return
+            size = raw.stat().st_size
+            if self.upscale and video.get('height', 0) < 1080:
+                size = max(size, int(duration * 1_000_000))
+            limit = min(cache_media.TV_SOURCE_LIMIT, size + int(duration * 64_000 * len(tracks))
+                        + max(1_000_000, size // 50))
+            # Serialize x265 work. A queued primary always takes priority.
+            while not self.picture_worker.acquire(timeout=1):
+                if stopped() or self.state.task():
+                    return
+            try:
+                if not self.state.download_budget(identity, limit, self.work, picture=True) or stopped():
+                    return
+                staged = trial/'picture.mp4'
+                kind = cache_picture.make_tv_copy(raw, staged, tracks, duration, limit, stopped,
+                                                  upscale=self.upscale, target_mbps=self.target_mbps)
+                if kind and not stopped() and self.state.commit_picture(identity, staged, kind, signature):
+                    print('Cache TV copy ready', identity, kind, flush=True)
+            finally:
+                self.picture_worker.release()
+        except Exception as error:
+            print('Cache TV copy deferred', identity, type(error).__name__, flush=True)
+
     def download(self, ports, prefer_movies=False, prioritize_next=True):
         while not self.stop.is_set():
             blend = None
@@ -391,12 +457,22 @@ class Service:
                 return (self.stop.is_set() or not self.trakt_ok.is_set() or
                         self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
 
-            def commit(path,captions,duration):
+            def commit(path,captions,duration,*,reuse=False,fallback=False,code=None):
                 nonlocal committed_signature
                 with self.state.lock:
                     if self.state.commit(identity,path,prioritize_next,captions,duration,
-                                         language=language,signature=signature):
+                                         language=code if fallback else language,signature=signature,
+                                         fallback_for=language if fallback else None):
                         committed_signature = self.state.file_signature(identity)
+                        if reuse:
+                            self.state.follow_uhd_remux(identity, signature)
+                        elif self.auto_4k and committed_signature:
+                            # Save before trying the native TV copy. The download reservation
+                            # keeps the background encoder off this title until we finish.
+                            limit = min(cache_media.TV_SOURCE_LIMIT, int(duration * AUTO_UHD_BYTES_PER_SECOND))
+                            self.state.db.setdefault('auto_uhd', {})[identity] = dict(
+                                source=list(committed_signature), max_bytes=limit)
+                            self.state.persist()
                         return True
                     return False
 
@@ -405,17 +481,30 @@ class Service:
 
             retry = 0
             primary = None
+            fallback_code = False
             outcome = 'Attempt interrupted'
             self.dashboard.start(identity)
             try:
                 print('Cache download',identity,'port',ports[0],flush=True)
                 reused = signature and cache_media.reuse_language(
-                    self.state.file(identity),language,self.work,commit,interrupted,budget)
+                    self.state.file(identity),language,self.work,partial(commit, reuse=True),interrupted,budget)
                 if not reused:
-                    primary = cache_media.acquire(
-                        item,self.addon,self.work,commit,interrupted,budget,ports,self.download_rates,
-                        stage=lambda status: self.dashboard.stage(identity, status),
-                        failures=self.failed_sources)
+                    def attempt(target, save):
+                        def target_picture(raw, trial, duration):
+                            self.upgrade_picture(target, raw, trial, duration, committed_signature)
+                        return cache_media.acquire(
+                            target,self.addon,self.work,save,interrupted,budget,ports,self.download_rates,
+                            stage=lambda status: self.dashboard.stage(identity, status),
+                            failures=self.failed_sources,
+                            tv_upgrade=target_picture if self.tv_picture else None,
+                            target_mbps=self.target_mbps if self.tv_picture else None)
+                    try:
+                        primary = attempt(item, commit)
+                    except cache_media.Unavailable:
+                        if not language or signature:
+                            raise
+                        primary, fallback_code = self.language_fallback(
+                            item, language, attempt, commit, interrupted)
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
@@ -424,35 +513,70 @@ class Service:
             except cache_media.EngineBusy:
                 retry = -60
                 outcome = 'Download worker busy'
+            except cache_media.CatalogUnavailable as error:
+                retry = -CATALOG_RETRY
+                outcome = 'Source catalogs did not respond'
+                print('Cache catalogs unreachable',identity,error,flush=True)
             except Exception as error:
                 source_unavailable = isinstance(error, cache_media.Unavailable)
                 retry = (EPISODE_SOURCE_RETRY if source_unavailable and item['kind'] == 'series'
                          else DOWNLOAD_FAILURE_RETRY)
+                if source_unavailable and signature:
+                    # The current copy stays playable while the preferred one is missing.
+                    retry = -PREFERRED_UPGRADE_RETRY
                 outcome = 'No complete playable source was available'
                 reason = str(error) if source_unavailable else type(error).__name__
                 print('Cache source deferred',identity,reason,flush=True)
             else:
                 outcome = 'Ready to play'
                 print('Cache ready',identity,flush=True)
-                if primary and committed_signature:
+                if fallback_code is not False:
+                    # Keep looking for the preferred language later, without
+                    # replacing the playable fallback until that copy is verified.
+                    retry = -PREFERRED_UPGRADE_RETRY
+                    outcome = f"Ready with {fallback_code or 'original'} audio; {language} not found yet"
+                elif primary and committed_signature:
                     with self.state.wake:
                         if not self.state.is_dropped(identity):
-                            self.pending_blends[identity] = item, primary, committed_signature
+                            self.state.pending_blends[identity] = item, primary, committed_signature
             finally:
                 self.dashboard.finish(identity,retry,language=language,message=outcome)
+
+    @staticmethod
+    def language_fallback(item, language, attempt, commit, interrupted):
+        """Try the other preferred languages in order, then the original audio.
+
+        Only used when no copy exists yet, so an episode is never left
+        unplayable just because the saved audio language has no source.
+        """
+        order = [code for code in cache_subtitles.PREFERRED_CODES if code != language] + [None]
+        for code in order:
+            if interrupted():
+                raise cache_media.Interrupted()
+            target = {key: value for key, value in item.items()
+                      if key not in ('preferred_language', 'cache_signature')}
+            if code:
+                target['preferred_language'] = code
+            try:
+                primary = attempt(target, partial(commit, fallback=True, code=code))
+            except (cache_media.Unavailable, cache_media.CatalogUnavailable):
+                continue
+            print('Cache language fallback', item['id'], language, '->', code or 'original', flush=True)
+            return primary, code
+        raise cache_media.Unavailable(f'No source in {language} or any fallback language')
 
     def take_blend(self):
         if self.state.blends:
             return None
         queued = set(self.state.ordered())
         live = self.state.live()
-        for identity, entry in tuple(self.pending_blends.items()):
+        for identity, entry in tuple(self.state.pending_blends.items()):
             item, _, signature = entry
             if (identity not in queued or self.state.file_signature(identity) != signature
                     or self.state.future_language(identity) != item.get('preferred_language')):
-                del self.pending_blends[identity]
+                del self.state.pending_blends[identity]
             elif identity not in live and identity not in self.state.downloads:
-                del self.pending_blends[identity]
+                del self.state.pending_blends[identity]
                 self.state.downloads[identity] = 0
                 self.state.blends.add(identity)
                 return entry
@@ -498,7 +622,7 @@ class Service:
                 self.state.blends.discard(identity)
                 self.state.downloads.pop(identity, None)
                 if preempted and not self.state.is_dropped(identity):
-                    self.pending_blends[identity] = item, primary, signature
+                    self.state.pending_blends[identity] = item, primary, signature
                 self.state.wake.notify_all()
 
     def handler(self):
@@ -530,11 +654,17 @@ class Service:
 
             def do_GET(self):
                 if self.path==service.prefix+'/api/state':
-                    data=service.state.public()
+                    data=service.state.public(tv_picture=service.tv_picture, upscale=service.upscale)
                     if hasattr(service, 'activity'):
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
                     data['corner']=True
+                    data['youtubeTopics']=service.youtube_topics.snapshot()
+                    subscriptions=policy.load(service.base/'youtube-feed.json',{})
+                    if subscriptions.get('status') not in (None,'unconfigured'):
+                        if subscriptions.get('videos') and subscriptions.get('updated',0)<time.time()-86400:
+                            subscriptions={'status':'unavailable','videos':[]}
+                        data['youtube']=subscriptions
                     self.reply(200,data)
                 elif self.path==service.prefix+'/api/trakt':
                     self.reply(200,service.activity.snapshot())
@@ -544,6 +674,13 @@ class Service:
                         self.reply(200,frame,'image/jpeg')
                     else:
                         self.reply(503)
+                elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/youtube/for-you':
+                    queries=parse_qs(urlsplit(self.path).query).get('topics',[])
+                    topics=queries[0].split(',') if len(queries)==1 else []
+                    if not topics or len(topics)!=len(set(topics)) or any(topic not in TOPICS for topic in topics):
+                        self.reply(400)
+                        return
+                    self.reply(200,service.youtube_discovery.feed(topics))
                 elif len(self.path)<=2048 and urlsplit(self.path).path==service.prefix+'/api/search':
                     params=parse_qs(urlsplit(self.path).query)
                     query=' '.join(params.get('q',[''])[0].split())
@@ -560,7 +697,8 @@ class Service:
                     service.home()
                     self.reply(200,{'ok':True})
                     return
-                if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt'):
+                if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt',
+                                     service.prefix+'/api/youtube/topics'):
                     self.reply(404)
                     return
                 try:
@@ -569,6 +707,14 @@ class Service:
                         raise ValueError('Invalid payload')
                     self.connection.settimeout(4)
                     event=json.loads(self.rfile.read(size))
+                    if self.path==service.prefix+'/api/youtube/topics':
+                        try:
+                            topics=service.youtube_topics.save(event)
+                        except OSError:
+                            self.reply(503)
+                        else:
+                            self.reply(200,topics)
+                        return
                     if self.path==service.prefix+'/api/trakt':
                         self.reply(200,service.activity.accept(event))
                         return
@@ -578,6 +724,10 @@ class Service:
                         event['source']=service.rooms.get(peer,'TV')
                     ok=service.event(event)
                     reply={'ok':ok}
+                    if (ok and event['action']=='start' and service.tv_picture
+                            and event.get('tvPicture') is True):
+                        if kind := service.state.playback_picture(event['id'], service.upscale):
+                            reply['picture']=kind
                     if ok and event['action']=='start' and event.get('sharedResume') is True:
                         reply.update(service.state.resume(event['id']))
                         if hasattr(service, 'activity'):
@@ -628,6 +778,77 @@ class Service:
                 print('Cache operator controls unavailable',flush=True)
             self.run_workers(http)
 
+    def caption_episode(self, identity, signature):
+        if self.state.file_signature(identity) != signature:
+            return False
+        video = self.state.file(identity)
+        _, audio, _, duration = cache_media.probe(video)
+        if not math.isfinite(duration) or duration <= 0:
+            return False
+        # The mono 16 kHz, 16-bit intermediate is at most 32 kB/s before compression.
+        if shutil.disk_usage(self.work).free < policy.FREE + duration * 32_000 + 10_000_000:
+            return False
+
+        def interrupted():
+            return self.stop.is_set() or self.state.file_signature(identity) != signature
+
+        def publish(code, caption):
+            with self.state.lock, cache_subtitles.media_lock(self.media):
+                if interrupted() or not self.state.ready(identity):
+                    return False
+                target = cache_subtitles.sidecar(video, code)
+                if not target.exists() and not target.is_symlink():
+                    os.replace(caption, target)
+                    print('Cache subtitles generated', identity, code, flush=True)
+                return True
+
+        return cache_subtitles.generate_missing(
+            cache_media.FFMPEG, video, audio, self.work, duration,
+            lambda args, timeout: cache_media.run(args, interrupted, timeout), publish)
+
+    def inspect_pictures(self):
+        """Probe each published file once so clients can show what they really play."""
+        checked = {}
+        while not self.stop.is_set():
+            for identity, kind, path, signature in self.state.unchecked_quality():
+                if self.stop.is_set():
+                    return
+                # Retry an unreadable file only after it changes.
+                if checked.get((identity, kind)) == signature:
+                    continue
+                checked[identity, kind] = signature
+                try:
+                    video, _, _, _ = cache_media.probe(path)
+                    self.state.record_quality(identity, kind, signature, cache_picture.describe(video))
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+                    print('Cache quality check deferred', identity, type(error).__name__, flush=True)
+            self.stop.wait(60)
+
+    def backfill_captions(self):
+        next_check = {}
+        while not self.stop.is_set():
+            with self.state.lock:
+                episodes = {identity: self.state.file_signature(identity)
+                            for identity in self.state.db['items'] if identity.startswith('e-')}
+            next_check = {identity: record for identity, record in next_check.items()
+                          if episodes.get(identity) == record[0]}
+            for identity, signature in episodes.items():
+                if self.stop.is_set():
+                    return
+                if not signature or next_check.get(identity, (None, 0))[1] > time.monotonic():
+                    continue
+                try:
+                    if shutil.disk_usage(self.work).free < policy.FREE:
+                        break
+                    okay = self.caption_episode(identity, signature)
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
+                        cache_media.Interrupted):
+                    okay = False
+                if not okay and not self.stop.is_set():
+                    print('Cache subtitles deferred', identity, flush=True)
+                next_check[identity] = (signature, time.monotonic() + (600 if okay else 3600))
+            self.stop.wait(60)
+
     def run_workers(self, http):
         cfg=self.directory/'Caddyfile'
         cfg.write_text(self.caddyfile())
@@ -638,8 +859,22 @@ class Service:
         for index,ports in enumerate(cache_media.PORT_PAIRS):
             movies_first = index >= len(cache_media.PORT_PAIRS)//2
             background.append(threading.Thread(target=self.download,args=(ports,movies_first,index==0),daemon=True))
+        if cache_subtitles.auto_model():
+            background.append(threading.Thread(target=self.backfill_captions, daemon=True))
         for thread in background:
             thread.start()
+        # Optional picture work must never take down the playback service.
+        upgrades = []
+        if (self.directory/'uhd-plan.json').is_file():
+            upgrades.append(cache_uhd.migrate)
+        if self.auto_4k:
+            upgrades.append(cache_uhd.automatic)
+        workers = [threading.Thread(target=upgrade, daemon=True,
+                                    args=(self.state, self.work, self.stop, self.picture_worker))
+                   for upgrade in upgrades]
+        workers.append(threading.Thread(target=self.inspect_pictures, daemon=True))
+        for worker in workers:
+            worker.start()
         with subprocess.Popen(['/opt/homebrew/bin/caddy','run','--config',str(cfg),'--adapter','caddyfile'],
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as caddy:
             try:
@@ -660,6 +895,8 @@ class Service:
                     caddy.terminate()
                 for thread in background:
                     thread.join(timeout=10)
+                for worker in workers:
+                    worker.join(timeout=10)
                 self.search_pool.shutdown(wait=False)
 
 

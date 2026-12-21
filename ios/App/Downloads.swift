@@ -302,7 +302,7 @@ final class Downloads {
         try Task.checkCancellation()
         guard jobs[id]?.attempt == attempt else { return }
         // Caption availability never changes the validity of the movie itself.
-        for code in Set(title.captions ?? []).intersection(["ita", "eng"]) {
+        for code in Set(title.captions ?? []).intersection(Caption.languages.map(\.code)) {
           if let file = try? await client.captions(title, language: code) {
             try? Data(file.utf8).write(
               to: stage.appending(path: "video." + code + ".vtt"), options: .atomic)

@@ -4,6 +4,7 @@ import json,re,time
 from local_settings import setting
 import temporary
 from urllib.parse import urlparse
+import paths
 sites={'max':'https://play.hbomax.com/home','netflix':'https://www.netflix.com/browse','disney':'https://www.disneyplus.com/it-it/home','prime':'https://www.primevideo.com/','apple':'https://tv.apple.com/it','now':'https://www.nowtv.it/','rai':'https://www.raiplay.it/','mediaset':'https://mediasetinfinity.mediaset.it/','dazn':'https://www.dazn.com/it-IT/home','stremio':'https://web.stremio.com/','youtube':'https://www.youtube.com/','twitch':'https://www.twitch.tv/'}
 def scan(site):
     url=sites[site]
@@ -29,7 +30,7 @@ def scan(site):
 def extract(site,url,tab):
     try:
         browse('tab',tab['id'])
-        script=(ROOT/'rows.js').read_text()
+        script=(paths.CODE/'rows.js').read_text()
         profiles={'LETTO_EXPECTED_VIEWER':setting('streaming_profile'),'LETTO_BLOCKED_VIEWER':setting('blocked_streaming_profile')}
         script=re.sub(r'LETTO_(?:EXPECTED|BLOCKED)_VIEWER',
                       lambda marker:re.escape(profiles[marker[0]]).replace('/','\\/') or '(?!)',script)

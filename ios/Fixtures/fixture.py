@@ -10,12 +10,15 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"Companion"))
 from mobile import Access, Handler, Mobile, digest, store
 import catalogue
 from living_room import Rooms
+from youtube import YouTube
 
 
 class FixtureRooms(Rooms):
     def targets(self):
         choices={"channel-1":("Rai 1","tuner",None),"netflix":("Netflix","app",None),
                  "hdmi-1":("HDMI 1","input",None)}
+        if self.subscriptions:
+            choices["youtube"]=("YouTube","youtube.leanback.v4",None)
         return {"study":("Study",["fake"],choices),"lounge":("Lounge",["offline"],choices)}
 
     @staticmethod
@@ -63,6 +66,26 @@ class FixtureAccess(Access):
         return super().pair(code)
 
 
+class YouTubeFixture(YouTube):
+    """Sample consent stays in the fixture. The app still exercises the same routes."""
+    def command(self, owner, action):
+        if action=="start":
+            self.pending=owner
+            return dict(status="authorizing", userCode="TEST-CODE",
+                        verificationURL="https://www.google.com/device", retryAfter=5)
+        if action=="poll" and self.pending==owner:
+            self.pending=None
+            return self.publish("connected", [
+                dict(id="aqz-KE-bpKQ", title="Big Buck Bunny", channel="Blender"),
+                dict(id="wE4gWB1yF3A", title="Inside the workshop", channel="Fixture Studio"),
+            ], time.time(), linked=True)
+        if action=="cancel":
+            if self.pending==owner:
+                self.pending=None
+            return self.snapshot()
+        return super().command(owner, action)
+
+
 class Fixture:
     def __init__(self,media):
         self.media=media
@@ -108,6 +131,7 @@ class Fixture:
              extra("Slow Horses","5875444",2022,kind="show"),self.dune[1],extra("Heat","0113277",1995)])]
         self.index=None
         self.parity=False
+        self.youtube=YouTube(media)
         self.rooms=FixtureRooms(None)
         self.now=int(time.time())
     def keep(self,identity,desired):
@@ -129,6 +153,9 @@ class Fixture:
         for row in self.titles:
             if row.get("captions") and row["id"]!="m-1":
                 (self.media/(row["id"]+".ita.vtt")).write_bytes((self.media/"m-1.ita.vtt").read_bytes())
+        episode = self.titles[1]
+        episode["captions"] = ["ita", "spa"]
+        (self.media/(episode["id"]+".spa.vtt")).write_text("WEBVTT\n\n00:00:00.000 --> 00:00:41.000\nEl viaje continúa\n")
     def library(self):
         result=dict(up=self.titles[:4],library=self.titles[4:8],ready=self.titles[9:],
                     discover=[item for _,items in self.groups for item in items],
@@ -213,6 +240,7 @@ if __name__=="__main__":
     parser.add_argument("video",type=Path)
     parser.add_argument("--catalogue",type=Path)
     parser.add_argument("--downloads",action="store_true",help="Pace full GETs and inject missing, expired session and denied media")
+    parser.add_argument("--youtube",action="store_true",help="Serve sample YouTube consent and videos")
     parser.add_argument("--trakt",action="store_true",help="Use synthetic, memory-only Trakt activity")
     parser.add_argument("--parity",action="store_true",help="Serve local track, storage and television examples")
     args=parser.parse_args()
@@ -221,6 +249,10 @@ if __name__=="__main__":
         store(root/"owner.json",{"owner":digest("fixture")})
         backend=Fixture(root)
         if args.parity:backend.add_controls()
+        if args.youtube:
+            backend.youtube=YouTubeFixture(root)
+            backend.youtube.publish("disconnected")
+            backend.rooms=FixtureRooms(None,backend.youtube.snapshot)
         backend.activity(args.trakt)
         backend.index=args.catalogue
         (root/"video.mp4").write_bytes(args.video.read_bytes())

@@ -4,7 +4,8 @@ from pathlib import Path
 from local_settings import setting
 from urllib.parse import urlencode,parse_qs,urlsplit
 from http.server import BaseHTTPRequestHandler,HTTPServer
-ROOT=Path(__file__).resolve().parent
+import paths
+ROOT=paths.DATA
 REDIRECT='http://127.0.0.1:43827/callback'
 SESSION=ROOT/'trakt-session.json'
 class Unavailable(Exception):pass

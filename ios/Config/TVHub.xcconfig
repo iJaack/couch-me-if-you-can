@@ -1,0 +1,5 @@
+// Shared build settings for the iPhone app. Household values live in Local.xcconfig,
+// which git ignores. Copy Local.example.xcconfig to create it.
+TVHUB_DIRECT_HOST =
+TVHUB_DIRECT_ADDRESS =
+#include? "Local.xcconfig"

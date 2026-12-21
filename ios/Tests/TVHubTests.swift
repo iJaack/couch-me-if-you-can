@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftData
+import Network
 import XCTest
 
 @testable import TVHub
@@ -76,6 +77,24 @@ final class TVHubTests: XCTestCase {
     }
   }
 
+  func testDirectRouteAppliesOnlyToTheConfiguredMiniOrigin() throws {
+    let host = "mini.example.ts.net", address = IPv4Address("100.64.0.1")
+    let origin = "https://\(host):10443"
+    func applies(_ url: URL) -> Bool { DirectMiniRoute.applies(to: url, hostname: host, address: address) }
+    XCTAssertTrue(applies(try Pairing.address(origin)))
+    XCTAssertTrue(applies(try Pairing.address(origin + "/")))
+    for other in [
+      "https://other.example.ts.net:10443", "http://127.0.0.1:19190",
+      "https://\(host):443", "https://100.64.0.1:10443",
+    ] {
+      XCTAssertFalse(applies(try XCTUnwrap(URL(string: other))))
+    }
+    // Without the local build setting every pairing keeps using ordinary DNS.
+    XCTAssertFalse(DirectMiniRoute.applies(to: try Pairing.address(origin), hostname: nil, address: address))
+    XCTAssertFalse(DirectMiniRoute.applies(to: try Pairing.address(origin), hostname: host, address: nil))
+  }
+
+
   func testIdentityAndOrdering() throws {
     let raw =
       #"{"up":[{"id":"e-1-2-9","name":"First","season":2,"episode":9,"status":"Queued","synopsis":""}],"library":[{"id":"m-2","name":"Second","status":"Ready","synopsis":""}],"ready":[],"discover":[]}"#
@@ -85,6 +104,27 @@ final class TVHubTests: XCTestCase {
     XCTAssertEqual(feed.up[0].episode, "S2 E9")
     XCTAssertEqual(feed.featured, feed.library[0])
     XCTAssertEqual((feed.up + feed.up).unique.count, 1)
+  }
+
+  @MainActor
+  func testHomeFeaturesFirstUpNextTitleBeforeReadyTitles() {
+    let queued = Title(id: "e-1-2-9", name: "First", status: "Queued", synopsis: "")
+    let ready = Title(id: "e-2-1-1", name: "Second", status: "Ready", synopsis: "")
+    let other = Title(id: "e-3-1-1", name: "Outside Up Next", status: "Ready", synopsis: "")
+    let model = Screening()
+    model.snapshot.shelves.up = [queued]
+    model.snapshot.shelves.ready = [other]
+
+    XCTAssertEqual(model.homeFeature, queued)
+    model.snapshot.shelves.up.append(ready)
+    XCTAssertEqual(model.homeFeature, queued)
+
+    model.selection[.home] = other
+    XCTAssertEqual(model.homeFeature, other)
+
+    model.selection[.home] = nil
+    model.snapshot.shelves.up = []
+    XCTAssertEqual(model.homeFeature, other)
   }
 
   @MainActor
@@ -125,6 +165,30 @@ final class TVHubTests: XCTestCase {
   }
 
   #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testForegroundMaintenanceRecoversLibraryAfterTimeout() async throws {
+      let pairing = try await Companion.pair(
+        address: "http://127.0.0.1:19190", code: "012345ABCDEF")
+      let model = Screening(downloads: Downloads(watch: false))
+      model.client = Companion(pairing: pairing)
+      model.loaded = true
+
+      model.connectionError = .expired
+      await model.maintainConnection()
+      XCTAssertEqual(model.route, .disconnected)
+      XCTAssertEqual(model.connectionError, .expired)
+      XCTAssertNil(model.snapshot.updated)
+
+      model.connectionError = .timeout
+      await model.maintainConnection()
+      XCTAssertEqual(model.route, .privateNetwork)
+      XCTAssertNil(model.connectionError)
+      XCTAssertFalse(model.busy)
+      XCTAssertNotNil(model.snapshot.updated)
+      XCTAssertEqual(model.client?.pairing, pairing)
+      try await model.client?.disconnect()
+    }
+
     @MainActor
     func testCataloguePagesAndFilters() async throws {
       let pairing = try await Companion.pair(

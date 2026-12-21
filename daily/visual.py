@@ -2,7 +2,8 @@
 import json,re,subprocess
 from pathlib import Path
 from local_settings import setting
-APP=Path.home()/'Applications/Letto Vision.app/Contents/MacOS/LettoVision'
+import paths
+APP=paths.helper('LettoVision',Path.home()/'Applications/Letto Vision.app/Contents/MacOS/LettoVision')
 HEADING=re.compile(r'^(?:continue watching|keep watching|resume watching|continua a guardare|continua la visione|riprendi a guardare|riprendi la visione|continua a vedere|prosegui la visione)(?: (?:for|per) (.+))?$',re.I)
 BLOCK=re.compile(r"^(?:accedi|sign in|log in|chi guarda|chi sta guardando|who.s watching|seleziona (?:un |il )?profilo|choose a profile)[?!. ]*$",re.I)
 MARK=re.compile(r'\b(?:S(?:eason|tagione)?\s*\d{1,3}[\s.:,·•-]*E(?:pisode|pisodio|p)?\s*\d{1,4}|\d+\s*(?:min(?:utes?)?|minuti)\s+(?:remaining|rimanenti))\b',re.I)

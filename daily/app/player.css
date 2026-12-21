@@ -79,7 +79,7 @@
 #lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #92f2d3; color: #92f2d3; }
 .playerMenu p:empty { display: none; }
 .playerMenu p { color: #c6d3db; font-size: 28px; }
-#lettoLocalPlayer [hidden] { display: none; }
+#lettoLocalPlayer [hidden], #lettoLocalPlayer .playerActions button[hidden] { display: none; }
 
 .playerBrand {
   padding: 12px 20px;

@@ -252,8 +252,16 @@ final class Screening {
   var busy = false
   var loaded = false
   private var restoring = false
+  #if os(iOS)
+  let youtube = YouTubeLibrary()
+  #endif
   var client: Companion? {
-    didSet { if let client { downloads.attach(client) } }
+    didSet {
+      if let client { downloads.attach(client) }
+      #if os(iOS)
+      youtube.attach(client)
+      #endif
+    }
   }
   var snapshot = Snapshot()
   private var context: ModelContext?
@@ -263,7 +271,9 @@ final class Screening {
   var saved: [Title] { snapshot.saved }
   var shelves: Shelves { snapshot.shelves }
   // Keep the side-by-side selection visible when the feature becomes a shelf header.
-  var homeFeature: Title? { selection[.home] ?? shelves.featured ?? downloads.titles.first }
+  var homeFeature: Title? {
+    selection[.home] ?? shelves.up.first ?? shelves.featured ?? downloads.titles.first
+  }
   var continuing: [Title] {
     (downloads.available + shelves.all).unique.filter {
       $0.ready && position($0) > 0 && position($0) < 1
@@ -352,8 +362,8 @@ final class Screening {
       return
     }
     busy = true
-    defer { busy = false }
     do {
+      defer { busy = false }
       var fresh = try await client.library()
       guard client.pairing == self.client?.pairing else { return }
       fresh.personalized = shelves.personalized
@@ -372,13 +382,24 @@ final class Screening {
       selection = selection.mapValues { old in cards.first { $0.id == old.id } ?? old }
       route = .privateNetwork
       persist()
-      await syncActivity()
     } catch {
       if !Task.isCancelled {
         route = .disconnected
         connectionError = HubError.connection(error)
         notice = message(error)
       }
+      return
+    }
+    await syncActivity()
+  }
+
+  func maintainConnection() async {
+    guard loaded, playing == nil, !busy else { return }
+    if route == .disconnected {
+      guard connectionError?.isTransientConnectionFailure == true else { return }
+      await refresh()
+    } else {
+      await syncActivity()
     }
   }
 

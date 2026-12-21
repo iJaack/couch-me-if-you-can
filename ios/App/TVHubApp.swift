@@ -6,6 +6,10 @@ import TVHubGlass
 struct TVHubApp: App {
   #if os(macOS)
   @State private var model = Screening()
+
+  init() {
+    MacServer.handleCommandLine()
+  }
   #endif
 
   var body: some Scene {
@@ -96,8 +100,9 @@ struct RootView: View {
     .task { await model.restore(using: context) }
     .task(id: phase) {
       while phase == .active && !Task.isCancelled {
-        do { try await Task.sleep(for: .seconds(model.syncStatus == nil ? 30 : 6)) } catch { break }
-        if model.loaded && model.playing == nil && !model.busy { await model.syncActivity() }
+        let delay = model.route == .disconnected || model.syncStatus == nil ? 30 : 6
+        do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+        await model.maintainConnection()
       }
     }
     .onChange(of: model.syncStatus) { _, value in
@@ -368,6 +373,9 @@ private struct Browser: View {
             .padding(.horizontal, 18)
             .padding(.trailing, aligned ? 126 : 0)
         }
+        if tab == .home && !model.shelves.up.isEmpty {
+          shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
+        }
         if (tab == .library || tab == .home)
           && model.shelves.capabilities?.contains("guide") == true
         {
@@ -449,9 +457,6 @@ private struct Browser: View {
           if !model.continuing.isEmpty {
             shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)
           }
-          if !model.shelves.up.isEmpty {
-            shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
-          }
           if let releases = model.shelves.releases, !releases.isEmpty {
             shelf("New episodes", titles: releases.unique, compact: compact)
           }
@@ -464,6 +469,9 @@ private struct Browser: View {
           if !model.shelves.discover.isEmpty {
             shelf("For You", titles: model.shelves.discover.unique, compact: compact)
           }
+          #if os(iOS)
+          YouTubeShelf()
+          #endif
         } else if tab == .discover {
           let rows = model.shelves.recommendedRows
           ForEach(rows) { row in

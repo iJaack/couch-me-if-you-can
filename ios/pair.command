@@ -3,12 +3,36 @@ set -euo pipefail
 umask 077
 
 issue() {
-  ssh mac-mini 'set -e
-cd "$HOME/Library/Application Support/TV Hub Mobile"
-tailscale status --json | /opt/homebrew/bin/python3 -c "import json,sys; print(\"TV Hub address    https://\"+json.load(sys.stdin)[\"Self\"][\"DNSName\"].rstrip(\".\")+\":10443\")"
-printf "One-time code     "
-/opt/homebrew/bin/python3 mobile.py issue
-echo "Open TV Hub with Tailscale connected. Enter this code within 10 minutes."'
+  ssh mac-mini '/opt/homebrew/bin/python3 -IB -' <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+home = Path.home()
+support = home / "Library/Application Support"
+config = support / "Couch Me If You Can/server.json"
+root = support / "TV Hub Mobile"
+if config.exists():
+    server = json.loads(config.read_text())
+    companion, = [s for s in server["services"] if s["name"] == "companion" and s.get("enabled", True)]
+    run = companion["run"]
+    if len(run) != 4 or run[:3] != ["Server/mobile.py", "serve", "--root"]:
+        raise SystemExit("Check the Mini companion configuration.")
+    root = Path(run[3]).expanduser()
+    python = Path(server["python"]).expanduser()
+    script = home / "Applications/Couch Me If You Can.app/Contents/Resources/Server/mobile.py"
+    command = [python, "-B", script, "issue", "--root", root]
+else:
+    command = [sys.executable, "-B", "mobile.py", "issue"]
+
+status = json.loads(subprocess.check_output(["tailscale", "status", "--json"]))
+host = status["Self"]["DNSName"].rstrip(".")
+print(f"TV Hub address    https://{host}:10443")
+print("One-time code     ", end="", flush=True)
+subprocess.run(command, cwd=root, check=True)
+print("Open TV Hub with Tailscale connected. Enter this code within 10 minutes.")
+PY
 }
 
 case "$*" in

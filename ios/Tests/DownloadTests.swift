@@ -155,6 +155,13 @@ import XCTest
       if title.captions?.contains("ita") == true {
         try await waitFor { playback.tracks.caption(at: 10) == "Il viaggio continua" }
       }
+      if title.captions?.contains("spa") == true {
+        try await waitFor { playback.tracks.options[.subtitles]?.contains { $0.id == "vtt-spa" } == true }
+        let spanish = try XCTUnwrap(playback.tracks.options[.subtitles]?.first { $0.id == "vtt-spa" })
+        XCTAssertEqual(spanish.name, "Español")
+        playback.tracks.select(spanish, kind: .subtitles, title: title, model: cold)
+        XCTAssertEqual(playback.tracks.caption(at: 10), "El viaje continúa")
+      }
       XCTAssertNil(playback.error)
       dl.update(.wifi)
       dl.update(.offline)

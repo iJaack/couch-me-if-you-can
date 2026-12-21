@@ -7,6 +7,8 @@ import subprocess
 import threading
 import time
 
+from youtube import VIDEO_ID
+
 # Only these services and input types can be published by the local config.
 APPS = {
     "netflix": ("Netflix", "netflix"), "prime": ("Prime Video", "amazon"),
@@ -55,8 +57,9 @@ def destinations(room):
 
 
 class Rooms:
-    def __init__(self, path):
+    def __init__(self, path, subscriptions=None):
         self.path = path
+        self.subscriptions = subscriptions
         self.lock = threading.Lock()
         self.pending = {}
 
@@ -93,7 +96,16 @@ class Rooms:
         if set(data) not in ({"room", "action"}, {"room", "action", "confirm"}):
             return None
         name, command, actions = self.targets()[data["room"]]
-        label, app, params = actions[data["action"]]
+        action = data["action"]
+        if isinstance(action, str) and action.startswith("youtube-"):
+            identity = action.removeprefix("youtube-")
+            if ("youtube" not in actions or not VIDEO_ID.fullmatch(identity) or not self.subscriptions
+                    or not any(video["id"] == identity for video in self.subscriptions()["videos"])):
+                return None
+            label, app, _ = actions["youtube"]
+            params = {"contentTarget": "https://www.youtube.com/tv?v=" + identity}
+        else:
+            label, app, params = actions[action]
         target = (key, name, command, label, app, params)
         with self.lock:
             self.pending = {k: v for k, v in self.pending.items() if v[0] > time.monotonic()}

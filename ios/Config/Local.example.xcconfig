@@ -1,0 +1,3 @@
+// Copy to Local.xcconfig. Use when the Mini's Tailscale name does not resolve on the phone.
+// TVHUB_DIRECT_HOST = mini.example.ts.net
+// TVHUB_DIRECT_ADDRESS = 100.64.0.1

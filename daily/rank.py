@@ -9,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 from trakt_api import stamp
+import paths
 
 
-USAGE_FILE = Path(__file__).resolve().with_name('ranking-usage.jsonl')
+USAGE_FILE = paths.DATA/'ranking-usage.jsonl'
 CACHE_FILE = USAGE_FILE.with_name('ranking-cache.json')
 MODEL = 'gpt-6-luna'
 REASONING = 'low'
