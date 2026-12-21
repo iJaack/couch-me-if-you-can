@@ -43,7 +43,10 @@ final class DuoTests: XCTestCase {
       tap(app.buttons["Watch Fixture News"].firstMatch)
       let close = app.buttons["Close"].firstMatch
       XCTAssertTrue(app.staticTexts["Fixture now"].waitForExistence(timeout: 8))
+      XCTAssertFalse(app.buttons["Watch Fixture News"].firstMatch.exists)
       XCTAssertTrue(close.waitForNonExistence(timeout: 10))
+      XCTAssertFalse(app.buttons["Watch Fixture News"].firstMatch.exists)
+      XCTAssertFalse(app.buttons["Refresh"].firstMatch.exists)
       let video = app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.3))
       video.tap()
       XCTAssertTrue(close.waitForExistence(timeout: 2))

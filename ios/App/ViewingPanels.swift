@@ -151,9 +151,6 @@ struct LiveGuide: View {
   @State private var loading = true
   @State private var retry = 0
   @State private var sport = false
-  #if os(iOS)
-    @State private var liveSelection: LiveChannel?
-  #endif
   let space: DisplaySpace
   let close: () -> Void
 
@@ -262,11 +259,7 @@ struct LiveGuide: View {
                 if filtered.isEmpty { Text("No channels available.").foregroundStyle(.secondary) }
                 ForEach(filtered) { channel in
                   Button {
-                    #if os(macOS)
                     model.livePlayback = (channel, availableChannels(at: .now))
-                    #else
-                    liveSelection = channel
-                    #endif
                   } label: {
                     let guide = channel.programmes(at: tick.date.timeIntervalSince1970)
                     HStack(spacing: 13) {
@@ -307,13 +300,6 @@ struct LiveGuide: View {
         endPoint: .center
       ).ignoresSafeArea()
     )
-    #if os(iOS)
-      .accessibilityHidden(liveSelection != nil)
-      .fullScreenCover(item: $liveSelection) { channel in
-        LiveStreamPlayer(initial: channel, channels: availableChannels(at: .now))
-          .accessibilityAddTraits(.isModal)
-      }
-    #endif
     .sheet(isPresented: $picking) {
       MediaPanel(space: space, title: "Choose a TV", height: 254) {
       } content: {
@@ -419,13 +405,11 @@ private struct LiveChannelLogo: View {
 }
 
 struct LiveStreamPlayer: View {
-  #if os(macOS)
   @Environment(Screening.self) private var model
+  #if os(macOS)
   @State private var expandedWindow: NSWindow?
-  private func dismiss() { model.livePlayback = nil }
-  #else
-  @Environment(\.dismiss) private var dismiss
   #endif
+  private func dismiss() { model.livePlayback = nil }
   @Environment(\.scenePhase) private var phase
   @State private var player = AVPlayer()
   @State private var picture = PictureSession()
@@ -466,7 +450,8 @@ struct LiveStreamPlayer: View {
               GlassIconButton("Picture in Picture", symbol: "pip.enter", size: 46) { picture.enter() }
                 .opacity(picture.possible ? 1 : 0.6)
               routePicker.frame(width: 46, height: 46)
-                .background(.black.opacity(0.65), in: .circle).accessibilityLabel("AirPlay")
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("AirPlay")
             }.padding(.horizontal, 18).padding(.top, 8)
             Spacer(minLength: 0)
             if !failed {

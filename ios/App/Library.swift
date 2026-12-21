@@ -199,9 +199,7 @@ final class Screening {
   var inPicture = false
   var restartOnReturn: Bool?
   var showGuide = false
-  #if os(macOS)
   var livePlayback: (initial: LiveChannel, channels: [LiveChannel])?
-  #endif
   var pinChanges = Set<String>()
   var pinErrors = [String: String]()
   var confirmedPins = [String: Bool]()
@@ -535,9 +533,7 @@ final class Screening {
     pinErrors.removeAll()
     pinChanges.removeAll()
     showGuide = false
-    #if os(macOS)
     livePlayback = nil
-    #endif
     var localOnly = false
     do { try await client.disconnect() } catch HubError.expired {} catch { localOnly = true }
     do {
