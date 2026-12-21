@@ -13,7 +13,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.2"
-    CURRENT_PROJECT_VERSION: "11"
+    CURRENT_PROJECT_VERSION: "15"
     TARGETED_DEVICE_FAMILY: "1,2"
     GENERATE_INFOPLIST_FILE: YES
 targets:
@@ -59,15 +59,24 @@ targets:
       - path: App
         excludes: [Info.plist, PairScanner.swift]
       - path: Mac
-      - path: Companion/mobile.py
-        buildPhase: resources
-      - path: Companion/catalogue.py
-        buildPhase: resources
-      - path: Companion/living_room.py
-        buildPhase: resources
-      - path: Companion/youtube.py
-        buildPhase: resources
+      - path: Server/me.jaack.tvhub.server.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
     dependencies:
+      - target: TVHubServer
+        copy:
+          destination: executables
+      - target: LettoReader
+        copy:
+          destination: executables
+      - target: LettoStreamingReader
+        copy:
+          destination: executables
+      - target: LettoVision
+        copy:
+          destination: executables
       - package: TVHubGlass
       - package: Nuke
         product: NukeUI
@@ -77,10 +86,69 @@ targets:
       base:
         PRODUCT_NAME: Couch Me If You Can
         PRODUCT_BUNDLE_IDENTIFIER: me.jaack.tvhub.mac
-        CURRENT_PROJECT_VERSION: "9"
+        MARKETING_VERSION: "0.3"
+        CURRENT_PROJECT_VERSION: "13"
         INFOPLIST_FILE: ""
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Couch Me If You Can reaches the TVs in your home to deliver the daily feed and follow what they are playing.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    postCompileScripts:
+      - name: Bundle server runtime
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        script: |
+          set -euo pipefail
+          # The daily job, cache worker and companion run from Contents/Resources/Server.
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Server"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          for file in "$SRCROOT"/../daily/*.py; do
+            case "$(basename "$file")" in test_*) ;; *) cp "$file" "$dest/" ;; esac
+          done
+          cp "$SRCROOT"/../daily/{history.js,progress.js,rows.js,caption_sounds.swift} "$dest/"
+          cp "$SRCROOT"/Companion/{mobile.py,catalogue.py,living_room.py,youtube.py} "$dest/"
+  TVHubServer:
+    type: tool
+    platform: macOS
+    sources: [Server/TVHubServer]
+    settings:
+      base:
+        PRODUCT_NAME: TVHubServer
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        ENABLE_HARDENED_RUNTIME: YES
+  LettoReader:
+    type: tool
+    platform: macOS
+    sources: [Server/Helpers/LettoReader]
+    settings:
+      base:
+        PRODUCT_NAME: LettoReader
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        ENABLE_HARDENED_RUNTIME: YES
+  LettoStreamingReader:
+    type: tool
+    platform: macOS
+    sources: [Server/Helpers/LettoStreamingReader]
+    settings:
+      base:
+        PRODUCT_NAME: LettoStreamingReader
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        ENABLE_HARDENED_RUNTIME: YES
+  LettoVision:
+    type: tool
+    platform: macOS
+    sources: [Server/Helpers/LettoVision]
+    settings:
+      base:
+        PRODUCT_NAME: LettoVision
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        OTHER_SWIFT_FLAGS: -parse-as-library
   TVHubTests:
     type: bundle.unit-test
     platform: iOS

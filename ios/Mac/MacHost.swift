@@ -1,4 +1,5 @@
 import CoreImage.CIFilterBuiltins
+import ServiceManagement
 import SwiftUI
 
 enum MacHost {
@@ -10,7 +11,7 @@ enum MacHost {
   private static let skipAutomaticPairing = "skipAutomaticHostPairing"
 
   static var detected: Bool {
-    FileManager.default.fileExists(atPath: agent.path)
+    (MacServer.configured || FileManager.default.fileExists(atPath: agent.path))
       && FileManager.default.fileExists(atPath: state.appending(path: "owner.json").path)
   }
 
@@ -129,14 +130,21 @@ enum MacHost {
   }
 
   private static func runCompanion(_ arguments: [String]) throws -> Data {
-    guard detected,
-      let worker = Bundle.main.url(forResource: "mobile", withExtension: "py"),
-      let plist = try PropertyListSerialization.propertyList(
-        from: Data(contentsOf: agent), format: nil) as? [String: Any],
-      let executable = (plist["ProgramArguments"] as? [String])?.first,
-      executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
+    guard detected, let worker = MacServer.scripts?.appending(path: "mobile.py"),
+      FileManager.default.isReadableFile(atPath: worker.path),
+      let executable = MacServer.python ?? legacyPython()
     else { throw HubError.service }
     return try run(URL(filePath: executable), ["-B", worker.path] + arguments)
+  }
+
+  // Before the unified server, the companion had its own launch agent.
+  private static func legacyPython() -> String? {
+    guard let data = try? Data(contentsOf: agent),
+      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+      let executable = (plist["ProgramArguments"] as? [String])?.first,
+      executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable)
+    else { return nil }
+    return executable
   }
 
   static func cacheDashboard() async throws -> CacheDashboardSnapshot {
@@ -171,10 +179,16 @@ enum MacHost {
 struct MacHostSections: View {
   @Environment(\.openWindow) private var openWindow
   @State private var status: MacHost.Status?
+  @State private var server: MacServer.Status?
   @State private var invite: MacHost.Invitation?
   @State private var devicesExpanded = false
   @State private var busy = false
   @State private var message: String?
+
+  private func refresh() async {
+    server = MacServer.status()
+    status = await MacHost.status()
+  }
 
   private var deviceCount: String { status?.devices.map(String.init) ?? "Unavailable" }
 
@@ -187,7 +201,23 @@ struct MacHostSections: View {
       }
       LabeledContent("Private connection", value: status?.origin == nil ? "Unavailable" : "Tailscale")
       Text("Keeps running when you close this window.").foregroundStyle(.secondary)
-      Button("Check server") { Task { status = await MacHost.status() } }
+      Button("Check server") { Task { await refresh() } }
+    }
+    if let services = server?.services, !services.isEmpty {
+      Section("Services") {
+        ForEach(services) { service in
+          LabeledContent(service.title) {
+            Label(service.state.capitalized,
+                  systemImage: service.healthy ? "checkmark.circle.fill" : "exclamationmark.circle")
+              .foregroundStyle(service.healthy ? Color.mint : Color.orange)
+          }
+        }
+        if MacServer.agent.status == .requiresApproval {
+          Text("Allow Couch Me If You Can in System Settings › General › Login Items.")
+            .foregroundStyle(.orange)
+          Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+        }
+      }
     }
     Section("Server") {
       Button {
@@ -223,7 +253,7 @@ struct MacHostSections: View {
         if let message { Text(message).foregroundStyle(.orange) }
       }
     }
-    .task { status = await MacHost.status() }
+    .task { await refresh() }
     .sheet(isPresented: Binding(get: { invite != nil }, set: { if !$0 { invite = nil } })) {
       if let invite {
         VStack(spacing: 14) {

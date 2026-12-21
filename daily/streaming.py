@@ -3,7 +3,8 @@ import json,re,subprocess,time
 from pathlib import Path
 import temporary,visual
 from source import key
-READER=Path.home()/'Applications/Letto Streaming Reader.app/Contents/MacOS/LettoStreamingReader'
+import paths
+READER=paths.helper('LettoStreamingReader',Path.home()/'Applications/Letto Streaming Reader.app/Contents/MacOS/LettoStreamingReader')
 EPISODE=re.compile(r'\bS(?:eason|tagione)?\s*(\d{1,3})[\s.:,·•-]*E(?:pisode|pisodio|p)?\s*(\d{1,4})\b',re.I)
 def cards(site,items,native=False):
     found={}

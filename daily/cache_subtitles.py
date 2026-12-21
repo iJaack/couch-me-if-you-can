@@ -20,6 +20,7 @@ import tempfile
 import textwrap
 import unicodedata
 from urllib.parse import urlencode, urlsplit
+import paths
 
 
 LANGUAGES = {'it':'ita','ita':'ita','italian':'ita','italiano':'ita',
@@ -540,7 +541,7 @@ if __name__ == '__main__':
     parser.add_argument('file',type=Path)
     args = parser.parse_args()
     try:
-        attach(Path(__file__).resolve().parent,args.id,args.language,args.file)
+        attach(paths.DATA,args.id,args.language,args.file)
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         parser.exit(1,f'{error}\n')
     print(f'Attached {args.language} subtitles to {args.id}')

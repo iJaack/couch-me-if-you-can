@@ -3,7 +3,8 @@ from urllib.parse import quote
 from local_settings import setting
 import subprocess,json,re,io,base64,unicodedata,concurrent.futures,hashlib
 from PIL import Image,ImageOps
-ROOT=Path(__file__).resolve().parent
+import paths
+ROOT=paths.DATA
 def browse(*args,code=None):
     return subprocess.run(['ardia','browse',*args],cwd=ROOT,input=code,check=True,text=True,capture_output=True,timeout=105).stdout
 def read_trakt():
@@ -20,7 +21,7 @@ def read_browser():
     prefix='const lettoTraktProfile='+json.dumps(dict(path='/'+progress,display=display))+';\n'
     def read(path,script,prefix=''):
         browse('open','https://app.trakt.tv/'+path,'--read')
-        result=browse('script',code=prefix+(ROOT/script).read_text())
+        result=browse('script',code=prefix+(paths.CODE/script).read_text())
         return json.loads(next(l for l in result.splitlines() if l.startswith(('[{','{'))))
     try:
         queue=read(progress,'progress.js',prefix)
@@ -62,7 +63,7 @@ def discovery():
                 if '"isAvailable":true' not in target or not ids:continue
                 name=(video.get('parentShow') or video)['title']
                 if not name or len(name)>85:continue
-                image=re.findall('"url":"(https://dnm.nflximg.net/[^"]+?\.jpg[^"]*)"',part.split('"top10Video":')[0])
+                image=re.findall(r'"url":"(https://dnm.nflximg.net/[^"]+?\.jpg[^"]*)"',part.split('"top10Video":')[0])
                 found[key(name)]={'name':name,'netflix':ids[-1],'year':video.get('releaseYear'),'week':meta['weekEndDate'],'img':image[-1] if image else None}
             except (TypeError,KeyError,ValueError,IndexError):continue
     return list(found.values())

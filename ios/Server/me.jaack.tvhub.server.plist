@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>me.jaack.tvhub.server</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/TVHubServer</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>me.jaack.tvhub.mac</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>15</integer>
+	<key>ProcessType</key>
+	<string>Standard</string>
+</dict>
+</plist>

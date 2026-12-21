@@ -2,9 +2,10 @@
 
 import json
 from pathlib import Path
+import paths
 
 
-LOCAL_SETTINGS = Path(__file__).with_name('settings.local.json')
+LOCAL_SETTINGS = paths.DATA/'settings.local.json'
 
 
 def setting(name):

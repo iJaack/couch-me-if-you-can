@@ -626,7 +626,8 @@ def main():
                 (args.root/name).unlink(missing_ok=True)
     else:
         import sys
-        sys.path.insert(0,str(args.base.resolve()))
+        # Bundled scripts come first. A standalone companion finds them in the cache folder.
+        sys.path.append(str(args.base.resolve()))
         try:
             import trakt_api
             provider=catalogue.Trakt(args.base,trakt_api)

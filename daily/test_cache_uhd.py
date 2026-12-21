@@ -165,7 +165,7 @@ class CandidateTests(unittest.TestCase):
     def test_hardware_encode_preserves_cadence_and_aac(self):
         subprocess.run([
             media.FFMPEG, '-nostdin', '-v', 'error', '-y',
-            '-f', 'lavfi', '-i', 'testsrc2=s=480x200:r=24000/1001',
+            '-f', 'lavfi', '-i', 'testsrc2=s=1920x800:r=24000/1001',
             '-f', 'lavfi', '-i', 'sine=frequency=440',
             '-f', 'lavfi', '-i', 'sine=frequency=660',
             '-map', '0:v', '-map', '1:a', '-map', '2:a', '-t', '1.001',

@@ -2,7 +2,12 @@
 import json,re,subprocess,time
 from pathlib import Path
 from contextlib import contextmanager
-ROOT=Path(__file__).resolve().parent
+import paths
+ROOT=paths.DATA
+# The bundled reader replaces the slower swift script when the Mac app provides it.
+READER=paths.helper('LettoReader',paths.CODE.parent/'ios/Server/Helpers/LettoReader/main.swift')
+def reader(*args):
+    return [str(READER),*args] if READER.suffix!='.swift' else ['/usr/bin/swift',str(READER),*args]
 def run(*args):
     return subprocess.run(args,capture_output=True,text=True,timeout=12,check=True).stdout
 def tabs():
@@ -63,7 +68,7 @@ def capture():
             if check()['loading']:continue
             if not idle():raise RuntimeError('busy')
             try:
-                cmd=['/usr/bin/swift',str(ROOT/'max_ax.swift')]
+                cmd=reader()
                 rows=parse(json.loads(run(*cmd)))
                 check()
                 if rows:return rows
@@ -86,7 +91,7 @@ def preflight(force=False):
         old=read('visible-max.json',{})
         if not force and now().timestamp()-old.get('at',0)<6*3600:return 'recent'
         if not idle():return 'busy'
-        run('/usr/bin/swift',str(ROOT/'max_ax.swift'),'--ready')
+        run(*reader('--ready'))
         rows=capture()
         previous=old.get('rows',[]) or read('resume.json',{}).get('max',[])
         if not rows or not personal(rows,previous):return 'unconfirmed'

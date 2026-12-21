@@ -188,7 +188,7 @@ class PictureFixtures(unittest.TestCase):
         self.assertEqual(self.frame_count(path), (self.frame_count(source) + 1) // 2)
 
     def test_upscale_preserves_display_aspect_cadence_and_byte_limit(self):
-        source = self.source('testsrc2=s=320x240:r=24', sar='4/3')
+        source = self.source('testsrc2=s=960x720:r=24', sar='4/3', seconds='1.5')
         kind, path = self.tv_copy(source, upscale=True, max_bytes=1000)
         self.assertIsNone(kind)
         self.assertFalse(path.exists())

@@ -20,6 +20,7 @@ import threading
 import time
 
 import cache_dashboard
+import paths
 import cache_media
 import cache_picture
 import cache_policy as policy
@@ -33,7 +34,7 @@ from stremio_sources import torrentio_endpoint
 from youtube_discovery import Discovery, TopicPreferences, TOPICS
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = paths.DATA
 RECHECK = 300
 EPISODE_SOURCE_RETRY = 5 * 60
 DOWNLOAD_FAILURE_RETRY = 60 * 60

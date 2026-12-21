@@ -6,6 +6,10 @@ import TVHubGlass
 struct TVHubApp: App {
   #if os(macOS)
   @State private var model = Screening()
+
+  init() {
+    MacServer.handleCommandLine()
+  }
   #endif
 
   var body: some Scene {
