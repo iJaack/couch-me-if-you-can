@@ -84,7 +84,6 @@ python -m unittest discover -s daily
 Use [the settings example](daily/settings.example.json) to create `daily/settings.local.json` in the same directory as the companion scripts. A running installation needs the file in its own script directory. Keep it private.
 
 - Set `trakt_username` to the account that should pass OAuth verification. The optional Trakt browser fallback also needs `trakt_display_name`.
-- Set `streaming_profile` and, where needed, `blocked_streaming_profile` if you use the optional browser reader.
 - For an existing SSH feed installation, set `tv_ssh_target` to the user and hostname approved for feed delivery. Set `tv_ssh_host_key_alias` if the pinned key uses a different name.
 
 ## Preview status

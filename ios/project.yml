@@ -68,15 +68,6 @@ targets:
       - target: TVHubServer
         copy:
           destination: executables
-      - target: LettoReader
-        copy:
-          destination: executables
-      - target: LettoStreamingReader
-        copy:
-          destination: executables
-      - target: LettoVision
-        copy:
-          destination: executables
       - package: TVHubGlass
       - package: Nuke
         product: NukeUI
@@ -87,7 +78,7 @@ targets:
         PRODUCT_NAME: Couch Me If You Can
         PRODUCT_BUNDLE_IDENTIFIER: me.jaack.tvhub.mac
         MARKETING_VERSION: "0.3"
-        CURRENT_PROJECT_VERSION: "13"
+        CURRENT_PROJECT_VERSION: "14"
         INFOPLIST_FILE: ""
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Couch Me If You Can reaches the TVs in your home to deliver the daily feed and follow what they are playing.
@@ -106,7 +97,7 @@ targets:
           for file in "$SRCROOT"/../daily/*.py; do
             case "$(basename "$file")" in test_*) ;; *) cp "$file" "$dest/" ;; esac
           done
-          cp "$SRCROOT"/../daily/{history.js,progress.js,rows.js,caption_sounds.swift} "$dest/"
+          cp "$SRCROOT"/../daily/{history.js,progress.js,caption_sounds.swift} "$dest/"
           cp "$SRCROOT"/Companion/{mobile.py,catalogue.py,living_room.py,youtube.py} "$dest/"
   TVHubServer:
     type: tool
@@ -118,37 +109,6 @@ targets:
         SWIFT_VERSION: "5.0"
         SKIP_INSTALL: YES
         ENABLE_HARDENED_RUNTIME: YES
-  LettoReader:
-    type: tool
-    platform: macOS
-    sources: [Server/Helpers/LettoReader]
-    settings:
-      base:
-        PRODUCT_NAME: LettoReader
-        SWIFT_VERSION: "5.0"
-        SKIP_INSTALL: YES
-        ENABLE_HARDENED_RUNTIME: YES
-  LettoStreamingReader:
-    type: tool
-    platform: macOS
-    sources: [Server/Helpers/LettoStreamingReader]
-    settings:
-      base:
-        PRODUCT_NAME: LettoStreamingReader
-        SWIFT_VERSION: "5.0"
-        SKIP_INSTALL: YES
-        ENABLE_HARDENED_RUNTIME: YES
-  LettoVision:
-    type: tool
-    platform: macOS
-    sources: [Server/Helpers/LettoVision]
-    settings:
-      base:
-        PRODUCT_NAME: LettoVision
-        SWIFT_VERSION: "5.0"
-        SKIP_INSTALL: YES
-        ENABLE_HARDENED_RUNTIME: YES
-        OTHER_SWIFT_FLAGS: -parse-as-library
   TVHubTests:
     type: bundle.unit-test
     platform: iOS
