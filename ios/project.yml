@@ -27,6 +27,11 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIBackgroundModes: [audio]
+        TVHubDirectHost: "$(TVHUB_DIRECT_HOST)"
+        TVHubDirectAddress: "$(TVHUB_DIRECT_ADDRESS)"
+    configFiles:
+      Debug: Config/TVHub.xcconfig
+      Release: Config/TVHub.xcconfig
     dependencies:
       - package: TVHubGlass
       - package: Nuke

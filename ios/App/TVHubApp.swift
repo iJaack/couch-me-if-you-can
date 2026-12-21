@@ -96,8 +96,9 @@ struct RootView: View {
     .task { await model.restore(using: context) }
     .task(id: phase) {
       while phase == .active && !Task.isCancelled {
-        do { try await Task.sleep(for: .seconds(model.syncStatus == nil ? 30 : 6)) } catch { break }
-        if model.loaded && model.playing == nil && !model.busy { await model.syncActivity() }
+        let delay = model.route == .disconnected || model.syncStatus == nil ? 30 : 6
+        do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+        await model.maintainConnection()
       }
     }
     .onChange(of: model.syncStatus) { _, value in

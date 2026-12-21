@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftData
+import Network
 import XCTest
 
 @testable import TVHub
@@ -76,6 +77,24 @@ final class TVHubTests: XCTestCase {
     }
   }
 
+  func testDirectRouteAppliesOnlyToTheConfiguredMiniOrigin() throws {
+    let host = "mini.example.ts.net", address = IPv4Address("100.64.0.1")
+    let origin = "https://\(host):10443"
+    func applies(_ url: URL) -> Bool { DirectMiniRoute.applies(to: url, hostname: host, address: address) }
+    XCTAssertTrue(applies(try Pairing.address(origin)))
+    XCTAssertTrue(applies(try Pairing.address(origin + "/")))
+    for other in [
+      "https://other.example.ts.net:10443", "http://127.0.0.1:19190",
+      "https://\(host):443", "https://100.64.0.1:10443",
+    ] {
+      XCTAssertFalse(applies(try XCTUnwrap(URL(string: other))))
+    }
+    // Without the local build setting every pairing keeps using ordinary DNS.
+    XCTAssertFalse(DirectMiniRoute.applies(to: try Pairing.address(origin), hostname: nil, address: address))
+    XCTAssertFalse(DirectMiniRoute.applies(to: try Pairing.address(origin), hostname: host, address: nil))
+  }
+
+
   func testIdentityAndOrdering() throws {
     let raw =
       #"{"up":[{"id":"e-1-2-9","name":"First","season":2,"episode":9,"status":"Queued","synopsis":""}],"library":[{"id":"m-2","name":"Second","status":"Ready","synopsis":""}],"ready":[],"discover":[]}"#
@@ -146,6 +165,30 @@ final class TVHubTests: XCTestCase {
   }
 
   #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testForegroundMaintenanceRecoversLibraryAfterTimeout() async throws {
+      let pairing = try await Companion.pair(
+        address: "http://127.0.0.1:19190", code: "012345ABCDEF")
+      let model = Screening(downloads: Downloads(watch: false))
+      model.client = Companion(pairing: pairing)
+      model.loaded = true
+
+      model.connectionError = .expired
+      await model.maintainConnection()
+      XCTAssertEqual(model.route, .disconnected)
+      XCTAssertEqual(model.connectionError, .expired)
+      XCTAssertNil(model.snapshot.updated)
+
+      model.connectionError = .timeout
+      await model.maintainConnection()
+      XCTAssertEqual(model.route, .privateNetwork)
+      XCTAssertNil(model.connectionError)
+      XCTAssertFalse(model.busy)
+      XCTAssertNotNil(model.snapshot.updated)
+      XCTAssertEqual(model.client?.pairing, pairing)
+      try await model.client?.disconnect()
+    }
+
     @MainActor
     func testCataloguePagesAndFilters() async throws {
       let pairing = try await Companion.pair(

@@ -362,8 +362,8 @@ final class Screening {
       return
     }
     busy = true
-    defer { busy = false }
     do {
+      defer { busy = false }
       var fresh = try await client.library()
       guard client.pairing == self.client?.pairing else { return }
       fresh.personalized = shelves.personalized
@@ -382,13 +382,24 @@ final class Screening {
       selection = selection.mapValues { old in cards.first { $0.id == old.id } ?? old }
       route = .privateNetwork
       persist()
-      await syncActivity()
     } catch {
       if !Task.isCancelled {
         route = .disconnected
         connectionError = HubError.connection(error)
         notice = message(error)
       }
+      return
+    }
+    await syncActivity()
+  }
+
+  func maintainConnection() async {
+    guard loaded, playing == nil, !busy else { return }
+    if route == .disconnected {
+      guard connectionError?.isTransientConnectionFailure == true else { return }
+      await refresh()
+    } else {
+      await syncActivity()
     }
   }
 
