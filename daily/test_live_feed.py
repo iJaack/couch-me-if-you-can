@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -84,7 +85,7 @@ class LiveFeed(unittest.TestCase):
             self.assertEqual(job.call_count, 1)
         self.assertEqual(json.loads(self.feed.read_bytes())['channels'][0]['guide_site'], 'tv.blue.ch')
 
-    def test_failed_probe_hidden_until_next_scheduled_run_recovers(self):
+    def test_failed_probe_retries_after_one_hour_then_resumes_daily_refresh(self):
         self.feed.unlink()
         data = fixtures()
         build = live.catalog.build
@@ -94,7 +95,21 @@ class LiveFeed(unittest.TestCase):
             with patch.object(live.catalog, 'build', side_effect=run), patch.object(live, 'schedule', return_value=[]):
                 live.refresh(self.root)
                 self.assertEqual(live.channels(self.root, {}), [])
-                live.refresh(self.root)
+                generated = live.timestamp(json.loads(self.feed.read_bytes())['generated_at'])
+                with patch.object(live.time, 'time', return_value=generated + 3599):
+                    live.refresh(self.root)
+                    self.assertEqual(probe.call_count, 1)
+                with patch.object(live.time, 'time', return_value=generated + 3600):
+                    live.refresh(self.root)
                 self.assertEqual([row['id'] for row in live.channels(self.root, {})], ['News.it'])
-                live.refresh(self.root)
+                with patch.object(live.time, 'time', return_value=generated + 7200):
+                    live.refresh(self.root)
                 self.assertEqual(probe.call_count, 2)
+
+    def test_selection_change_bypasses_failed_probe_delay(self):
+        self.feed.write_text(json.dumps(dict(generated_at='2026-12-21T23:44:00Z',
+                                             retry_failed_probes=True, channels=[])))
+        os.utime(self.owner, (self.feed.stat().st_mtime + 1,) * 2)
+        with patch.object(live.time, 'time', return_value=self.now), patch.object(live.catalog, 'build') as job:
+            live.refresh(self.root)
+            job.assert_called_once()

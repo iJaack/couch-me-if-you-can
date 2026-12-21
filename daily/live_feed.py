@@ -80,7 +80,8 @@ def refresh(root):
     if feed.exists() and selection.stat().st_mtime <= feed.stat().st_mtime:
         try:
             previous = json.loads(feed.read_bytes())
-            if not previous.get('retry_failed_probes') and 0 <= now - timestamp(previous['generated_at']) < 86400:
+            interval = 3600 if previous.get('retry_failed_probes') else 86400
+            if 0 <= now - timestamp(previous['generated_at']) < interval:
                 return
         except INVALID:
             pass
