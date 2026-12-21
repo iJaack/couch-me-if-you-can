@@ -131,3 +131,24 @@ class LiveFeed(unittest.TestCase):
         snapshot = json.loads(self.feed.read_bytes())
         self.assertEqual([row['id'] for row in snapshot['channels']], ['News.it'])
         self.assertNotIn('selection_pending', snapshot)
+
+    def test_slow_guide_does_not_block_publishing_playable_channels(self):
+        import threading
+        self.feed.unlink()
+        build = live.catalog.build
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def run(*args, **kwargs):
+            return build(*args, **kwargs, get_dataset=fixtures().get, probe_stream=lambda url: None)
+
+        def stalled(*args):
+            if not gate.wait(2):
+                raise AssertionError('publication waited for a stalled guide')
+            return []
+
+        with patch.object(live.catalog, 'build', side_effect=run), patch.object(
+                live, 'schedule', side_effect=stalled), patch.object(live, 'GUIDE_DEADLINE', 0.05, create=True):
+            live.refresh(self.root)
+        gate.set()
+        self.assertEqual([row['id'] for row in live.channels(self.root, {})], ['News.it'])

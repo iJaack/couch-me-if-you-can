@@ -4,10 +4,11 @@ import http.client
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import live_catalog as catalog
 
+GUIDE_DEADLINE = 85  # Seconds from refresh start, inside the Mini job’s 100-second timeout.
 HORIZON = 36 * 3600
 INVALID = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError)
 
@@ -52,12 +53,14 @@ def listings(data, site, key):
                     yield event['start'], event['end'], title
 
 
-def schedule(channel, now):
+def schedule(channel, now, deadline=None):
     site, key = channel['guide_site'], channel['guide_key']
     if not site or not key or channel.get('number'):
         return []
     events = {}
     for url in pages(site, key, now):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         try:
             data = json.loads(catalog.read_https(url, limit=5000000))
             for start, end, title in listings(data, site, key):
@@ -72,6 +75,7 @@ def schedule(channel, now):
 
 
 def refresh(root):
+    deadline = time.monotonic() + GUIDE_DEADLINE
     selection = root/'live-allowlist.json'
     feed = root/'live.json'
     if not (root/'live.enabled').is_file() or not selection.is_file():
@@ -87,9 +91,17 @@ def refresh(root):
             pass
 
     def add_schedules(rows):
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for channel, events in zip(rows, pool.map(lambda row: schedule(row, now), rows)):
-                channel['schedule'] = events
+        if not rows or time.monotonic() >= deadline:
+            return
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            jobs = {pool.submit(schedule, row, now, deadline): row for row in rows}
+            done, _ = wait(jobs, timeout=max(0, deadline - time.monotonic()))
+            for job in done:
+                jobs[job]['schedule'] = job.result()
+        finally:
+            # Publish before a stalled network read finishes. Workers never mutate rows.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     catalog.build(feed, root/'live-candidates.json', selection, enrich=add_schedules)
 
