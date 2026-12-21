@@ -198,7 +198,17 @@ final class Screening {
   }
   var inPicture = false
   var restartOnReturn: Bool?
-  var showGuide = false
+  var showGuide = false {
+    didSet {
+      if !showGuide {
+        guideSport = false
+        guideRoomID = nil
+      }
+    }
+  }
+  var guideSport = false
+  var guideRoomID: Room.ID?
+  var livePlayback: (initial: LiveChannel, channels: [LiveChannel])?
   var pinChanges = Set<String>()
   var pinErrors = [String: String]()
   var confirmedPins = [String: Bool]()
@@ -532,6 +542,7 @@ final class Screening {
     pinErrors.removeAll()
     pinChanges.removeAll()
     showGuide = false
+    livePlayback = nil
     var localOnly = false
     do { try await client.disconnect() } catch HubError.expired {} catch { localOnly = true }
     do {

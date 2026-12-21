@@ -437,17 +437,26 @@ class Service:
     def download(self, ports, prefer_movies=False, prioritize_next=True):
         while not self.stop.is_set():
             blend = None
+            repair = None
             with self.state.wake:
                 if self.stop.is_set():
                     return
                 item = self.state.take(prefer_movies) if self.trakt_ok.is_set() else None
                 if not item and self.trakt_ok.is_set():
                     blend = self.take_blend()
-                if not item and not blend:
+                    if not blend:
+                        try:
+                            repair = self.state.take_quality_repair()
+                        except OSError as error:
+                            print('Cache native HD scheduling deferred', type(error).__name__, flush=True)
+                if not item and not blend and not repair:
                     self.state.wake.wait(30)
                     continue
             if blend:
                 self.upgrade_tracks(*blend, ports)
+                continue
+            if repair:
+                self.upgrade_quality(*repair, ports)
                 continue
             identity=item['id']
             language, signature = item.get('preferred_language'),item.get('cache_signature')
@@ -580,6 +589,49 @@ class Service:
                 self.state.downloads[identity] = 0
                 self.state.blends.add(identity)
                 return entry
+
+    def upgrade_quality(self, item, signature, ports):
+        identity = item['id']
+        source = self.state.file(identity)
+        preempted = False
+
+        def interrupted():
+            nonlocal preempted
+            with self.state.lock:
+                preempted = (preempted or identity in self.state.live()
+                             or self.state.task() is not None)
+                return (self.stop.is_set() or not self.trakt_ok.is_set()
+                        or preempted or identity not in self.state.ordered()
+                        or self.state.file_signature(identity) != signature
+                        or not self.state.download_budget(identity, 0, self.work))
+
+        def commit(staged, verified, _duration):
+            with self.state.lock:
+                return not interrupted() and self.state.commit_quality_repair(
+                    identity, signature, staged, *verified)
+
+        try:
+            if interrupted():
+                return
+            original = cache_media.probe(source)
+            cache_media.acquire(
+                item, self.addon, self.work, commit, interrupted,
+                lambda size: self.state.download_budget(identity, size, self.work),
+                ports, self.download_rates, minimum_height=720,
+                prepare_source=lambda raw, trial: cache_uhd.prepare_native_repair(
+                    source, original, raw, trial, interrupted))
+            print('Cache native HD ready', identity, flush=True)
+        except cache_media.Interrupted:
+            pass
+        except (OSError, KeyError, TypeError, ValueError, OverflowError,
+                subprocess.SubprocessError, cache_media.Unavailable, cache_media.CatalogUnavailable,
+                cache_media.WaitingForSpace, cache_media.EngineBusy) as error:
+            print('Cache native HD deferred', identity, type(error).__name__, flush=True)
+        finally:
+            try:
+                self.state.finish_quality_repair(identity, signature, preempted=preempted)
+            except OSError as error:
+                print('Cache native HD retry save deferred', identity, type(error).__name__, flush=True)
 
     def upgrade_tracks(self, item, primary, signature, ports):
         identity = item['id']

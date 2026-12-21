@@ -36,6 +36,39 @@ final class DuoTests: XCTestCase {
       }
     }
 
+    func testFullscreenLiveOverlay() throws {
+      app.launchArguments.append("--live-video-fixture")
+      try launchFixture()
+      tap(app.buttons["TV & live guide"].firstMatch)
+      tap(app.buttons["Sport"].firstMatch)
+      func assertNavigationHidden() {
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+        XCTAssertFalse(app.toolbars.firstMatch.exists)
+        XCTAssertFalse(app.images["Dune: Part Two"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Watch Fixture Sport"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Refresh"].firstMatch.exists)
+      }
+      tap(app.buttons["Watch Fixture Sport"].firstMatch)
+      let close = app.buttons["Close"].firstMatch
+      XCTAssertTrue(app.staticTexts["Fixture now"].waitForExistence(timeout: 8))
+      assertNavigationHidden()
+      XCTAssertTrue(close.waitForNonExistence(timeout: 10))
+      assertNavigationHidden()
+      let video = app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.3))
+      tap(app.buttons["Show controls"].firstMatch)
+      XCTAssertTrue(close.waitForExistence(timeout: 2))
+      video.tap()
+      XCTAssertTrue(close.waitForNonExistence(timeout: 2))
+      // The finite fixture ends while the overlay is hidden.
+      XCTAssertTrue(app.staticTexts["Channel unavailable"].waitForExistence(timeout: 32))
+      XCTAssertTrue(close.exists)
+      assertNavigationHidden()
+      tap(app.buttons["Retry"].firstMatch)
+      XCTAssertTrue(app.staticTexts["Fixture now"].waitForExistence(timeout: 5))
+      tap(close)
+      XCTAssertTrue(app.buttons["Watch Fixture Sport"].firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testLiveGuideAndUnavailableStream() throws {
       try launchFixture()
       tap(app.buttons["TV & live guide"].firstMatch)

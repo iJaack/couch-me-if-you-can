@@ -70,26 +70,31 @@ struct RootView: View {
           }
       } else {
         ZStack {
-          let showPlayer = model.playing != nil && !model.inPicture
-          GlassDock(selection: $model.tab) { tab in
-            Browser(tab: tab)
-              .accessibilityHidden(showPlayer)
-    #if os(iOS)
-              .toolbar(showPlayer ? .hidden : .automatic, for: .tabBar)
-    #endif
+          let showMovie = model.playing != nil && !model.inPicture && model.livePlayback == nil
+          if let live = model.livePlayback {
+            LiveStreamPlayer(initial: live.initial, channels: live.channels)
+              .accessibilityAddTraits(.isModal)
+          } else {
+            GlassDock(selection: $model.tab) { tab in
+              Browser(tab: tab)
+                .accessibilityHidden(showMovie)
+              #if os(iOS)
+                .toolbar(showMovie ? .hidden : .automatic, for: .tabBar)
+              #endif
+            }
+            .opacity(showMovie ? 0 : 1)
+            .accessibilityHidden(showMovie)
+            .allowsHitTesting(!showMovie)
           }
-          .opacity(showPlayer ? 0 : 1)
-          .accessibilityHidden(showPlayer)
-          .allowsHitTesting(!showPlayer)
           if let playing = model.playing {
             Player(title: playing)
               .id(playing.id)
               .background(Color.black.ignoresSafeArea())
-              .opacity(showPlayer ? 1 : 0)
-              .allowsHitTesting(showPlayer)
+              .opacity(showMovie ? 1 : 0)
+              .allowsHitTesting(showMovie)
               .accessibilityElement(children: .contain)
-              .accessibilityAddTraits(showPlayer ? .isModal : [])
-              .accessibilityHidden(!showPlayer)
+              .accessibilityAddTraits(showMovie ? .isModal : [])
+              .accessibilityHidden(!showMovie)
           }
         }
       }

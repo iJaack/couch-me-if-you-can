@@ -29,7 +29,16 @@ class FixtureRooms(Rooms):
 
 
 
-class DownloadFixture(Handler):
+class FixtureHandler(Handler):
+    def route(self):
+        if self.server.backend.live and self.path == "/live-fixture.mp4" and self.command in ("HEAD","GET"):
+            session = self.headers.get("X-Playback-Session", "")
+            self.server.leases[("fixture", "m-1", session)] = time.monotonic() + 60
+            return self.stream("fixture", "m-1")
+        return super().route()
+
+
+class DownloadFixture(FixtureHandler):
     """Slow full transfers for interaction tests. Keep streaming ranges fast."""
     def stream(self,key,identity):
         if identity=="m-8":
@@ -273,6 +282,5 @@ if __name__=="__main__":
             if title["status"]=="Ready":
                 os.link(root/"video.mp4",root/(title["id"]+".mp4"))
         server=Mobile(19190,FixtureAccess(root),backend)
-        if args.downloads:
-            server.RequestHandlerClass=DownloadFixture
+        server.RequestHandlerClass = DownloadFixture if args.downloads else FixtureHandler
         server.serve_forever()

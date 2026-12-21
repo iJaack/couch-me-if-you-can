@@ -150,25 +150,22 @@ struct LiveGuide: View {
   @State private var message: String?
   @State private var loading = true
   @State private var retry = 0
-  #if os(iOS)
-    @State private var sport = false
-    @State private var liveSelection: LiveChannel?
-  #endif
   let space: DisplaySpace
   let close: () -> Void
 
   private var online: Bool { model.route != .disconnected && model.downloads.path != .offline }
 
-  #if os(iOS)
-    private func availableChannels(at date: Date) -> [LiveChannel] {
-      var seen = Set<String>()
-      return (model.shelves.liveChannels ?? []).filter {
-        $0.available(at: date.timeIntervalSince1970) && seen.insert($0.id).inserted
-      }
+
+  private func availableChannels(at date: Date) -> [LiveChannel] {
+    var seen = Set<String>()
+    return (model.shelves.liveChannels ?? []).filter {
+      $0.available(at: date.timeIntervalSince1970) && seen.insert($0.id).inserted
     }
-  #endif
+  }
+
 
   var body: some View {
+    @Bindable var model = model
     ScrollView {
       VStack(alignment: .leading, spacing: 19) {
         HStack {
@@ -246,47 +243,47 @@ struct LiveGuide: View {
               }
             }
           }
-          #if os(iOS)
-            TimelineView(.periodic(from: .now, by: 30)) { tick in
-              let channels = availableChannels(at: tick.date)
-              if !channels.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                  Text("Watch on iPhone").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                  Picker("Channels", selection: $sport) {
-                    Text("Italia").tag(false)
-                    Text("Sport").tag(true)
-                  }.pickerStyle(.segmented).controlSize(.large)
-                  let filtered = channels.filter {
-                    sport ? $0.categories.contains("sports") : $0.country == "IT"
-                  }
-                  if filtered.isEmpty { Text("No channels available.").foregroundStyle(.secondary) }
-                  ForEach(filtered) { channel in
-                    Button {
-                      liveSelection = channel
-                    } label: {
-                      let guide = channel.programmes(at: tick.date.timeIntervalSince1970)
-                      HStack(spacing: 13) {
-                        LiveChannelLogo(channel: channel, height: 46)
-                        VStack(alignment: .leading, spacing: 5) {
-                          Text(channel.name).font(.body.weight(.semibold))
-                          if let current = guide.current {
-                            Text(current.title).font(.subheadline).foregroundStyle(.secondary)
-                          }
-                          if let next = guide.next {
-                            Text("Next · \(next.title)").font(.caption).foregroundStyle(.secondary)
-                          }
+
+          TimelineView(.periodic(from: .now, by: 30)) { tick in
+            let channels = availableChannels(at: tick.date)
+            if !channels.isEmpty {
+              VStack(alignment: .leading, spacing: 12) {
+                Text("Watch on this device").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Picker("Channels", selection: $model.guideSport) {
+                  Text("Italia").tag(false)
+                  Text("Sport").tag(true)
+                }.pickerStyle(.segmented).controlSize(.large)
+                let filtered = channels.filter {
+                  model.guideSport ? $0.categories.contains("sports") : $0.country == "IT"
+                }
+                if filtered.isEmpty { Text("No channels available.").foregroundStyle(.secondary) }
+                ForEach(filtered) { channel in
+                  Button {
+                    model.livePlayback = (channel, availableChannels(at: .now))
+                  } label: {
+                    let guide = channel.programmes(at: tick.date.timeIntervalSince1970)
+                    HStack(spacing: 13) {
+                      LiveChannelLogo(channel: channel, height: 46)
+                      VStack(alignment: .leading, spacing: 5) {
+                        Text(channel.name).font(.body.weight(.semibold))
+                        if let current = guide.current {
+                          Text(current.title).font(.subheadline).foregroundStyle(.secondary)
                         }
-                        Spacer(minLength: 0)
-                        Image(systemName: "play.fill")
-                      }.padding(14).contentShape(.rect).panelSurface()
-                    }.buttonStyle(.plain)
-                      .accessibilityLabel("Watch \(channel.name)")
-                      .useClearWidth(space)
-                  }
+                        if let next = guide.next {
+                          Text("Next · \(next.title)").font(.caption).foregroundStyle(.secondary)
+                        }
+                      }
+                      Spacer(minLength: 0)
+                      Image(systemName: "play.fill")
+                    }.padding(14).contentShape(.rect).panelSurface()
+                  }.buttonStyle(.plain)
+                    .accessibilityLabel("Watch \(channel.name)")
+                    .useClearWidth(space)
                 }
               }
             }
-          #endif
+          }
+
           Button("Refresh", systemImage: "arrow.clockwise") {
             Task {
               await model.refresh()
@@ -303,17 +300,13 @@ struct LiveGuide: View {
         endPoint: .center
       ).ignoresSafeArea()
     )
-    #if os(iOS)
-      .fullScreenCover(item: $liveSelection) { channel in
-        LiveStreamPlayer(initial: channel, channels: availableChannels(at: .now))
-      }
-    #endif
     .sheet(isPresented: $picking) {
       MediaPanel(space: space, title: "Choose a TV", height: 254) {
       } content: {
         ForEach(rooms) { room in
           Button {
             selected = room
+            model.guideRoomID = room.id
             message = "Confirm each action before it interrupts viewing on \(room.name)."
             picking = false
           } label: {
@@ -340,6 +333,11 @@ struct LiveGuide: View {
       guard online, let client = model.client else { return }
       do {
         rooms = try await client.rooms()
+        selected = rooms.first { $0.id == model.guideRoomID }
+        if let selected {
+          message = "Confirm each action before it interrupts viewing on \(selected.name)."
+          return
+        }
         message =
           rooms.isEmpty
           ? "No TVs are configured for control on this Mini."
@@ -391,214 +389,299 @@ struct LiveGuide: View {
   }
 }
 
-#if os(iOS)
-  private struct LiveChannelLogo: View {
-    let channel: LiveChannel
-    let height: CGFloat
 
-    var body: some View {
-      AsyncImage(url: channel.logoURL) { phase in
-        if let image = phase.image {
-          image.resizable().scaledToFit().padding(6).frame(width: height * 2, height: height)
-        } else {
-          Text(channel.name).font(.caption2.weight(.semibold)).lineLimit(2)
-            .multilineTextAlignment(.center).padding(5).frame(width: height * 2, height: height)
-            .foregroundStyle(.black)
-        }
+private struct LiveChannelLogo: View {
+  let channel: LiveChannel
+  let height: CGFloat
+
+  var body: some View {
+    AsyncImage(url: channel.logoURL) { phase in
+      if let image = phase.image {
+        image.resizable().scaledToFit().padding(6).frame(width: height * 2, height: height)
+      } else {
+        Text(channel.name).font(.caption2.weight(.semibold)).lineLimit(2)
+          .multilineTextAlignment(.center).minimumScaleFactor(0.7).padding(3)
+          .frame(width: height * 2, height: height)
+          .foregroundStyle(.black)
       }
-      .background(.white, in: .rect(cornerRadius: 9))
-      .accessibilityHidden(true)
     }
+    .background(.white, in: .rect(cornerRadius: 9))
+    .accessibilityHidden(true)
+  }
+}
+
+struct LiveStreamPlayer: View {
+  @Environment(Screening.self) private var model
+  #if os(macOS)
+  @State private var expandedWindow: NSWindow?
+  #endif
+  private func dismiss() { model.livePlayback = nil }
+  @Environment(\.scenePhase) private var phase
+  @State private var player = AVPlayer()
+  @State private var picture = PictureSession()
+  @State private var selected: LiveChannel?
+  @State private var retry = 0
+  @State private var waiting = true
+  @State private var sceneIsActive = true
+  @State private var failed = false
+  @State private var audioLease = UUID()
+  let initial: LiveChannel
+  let channels: [LiveChannel]
+
+  private var channel: LiveChannel { selected ?? initial }
+
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var visible = true
+  @State private var interaction = 0
+  @GestureState private var touching = false
+
+  private func reveal() {
+    visible = true
+    interaction += 1
   }
 
-  private struct LiveStreamPlayer: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var phase
-    @State private var player = AVPlayer()
-    @State private var picture = PictureSession()
-    @State private var selected: LiveChannel?
-    @State private var retry = 0
-    @State private var waiting = true
-    @State private var sceneIsActive = true
-    @State private var failed = false
-    @State private var audioLease = UUID()
-    let initial: LiveChannel
-    let channels: [LiveChannel]
-
-    private var channel: LiveChannel { selected ?? initial }
-
-    var body: some View {
-      GeometryReader { geo in
-        let panels = Panels(geo)
-        VStack(spacing: 12) {
-          HStack {
-            GlassIconButton("Close", symbol: "xmark", size: 46) { dismiss() }
-            Spacer()
-            GlassIconButton("Picture in Picture", symbol: "pip.enter", size: 46) { picture.enter() }
-              .opacity(picture.possible ? 1 : 0.6)
-            RoutePicker().frame(width: 46, height: 46).accessibilityLabel("AirPlay")
-          }.padding(.horizontal, 18)
-          if let split = panels.vertical {
-            HStack(spacing: split.width) {
-              video.frame(width: max(1, split.minX))
-              ScrollView { guide }
-            }
-          } else if let fold = panels.horizontal {
-            video.frame(height: max(1, fold.minY - 58))
-            Spacer().frame(height: fold.height)
-            ScrollView { guide }
-          } else if geo.size.width > geo.size.height {
-            HStack(spacing: 12) {
-              video.frame(width: geo.size.width * 0.56)
-              ScrollView { guide }
-            }
-          } else {
-            video.aspectRatio(16 / 9, contentMode: .fit)
-            ScrollView { guide }
-          }
-        }.padding(.top, 8)
-      }
-      .background(Color.black.ignoresSafeArea())
-      .preferredColorScheme(.dark)
-      .task {
-        picture.restoreStandalone = { true }
-        picture.allowAutomatic(true)
-      }
-      .task(id: "\(channel.id):\(retry)") { await tune() }
-      .onChange(of: phase, initial: true) { _, value in
-        sceneIsActive = value == .active
-        picture.scene(value) { player.pause() }
-        if value == .active && !failed { player.play() }
-      }
-      .onChange(of: picture.presenting) { _, presenting in
-        if !presenting && phase == .background { player.pause() }
-      }
-      .onDisappear {
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        picture.detach()
-        let lease = audioLease
-        Task { await MovieAudio.shared.release(lease) }
-      }
-      .alert(
-        "Picture in Picture",
-        isPresented: Binding(get: { picture.message != nil }, set: { if !$0 { picture.message = nil } })
-      ) {
-        Button("OK") { picture.message = nil }
-      } message: { Text(picture.message ?? "") }
-    }
-
-    private var video: some View {
+  var body: some View {
+    GeometryReader { geo in
+      let panels = Panels(geo)
       ZStack {
-        VideoSurface(player: player, picture: picture)
-        if failed {
-          VStack(spacing: 8) {
-            LiveChannelLogo(channel: channel, height: 44)
-            Text("Channel unavailable").font(.headline)
-            Button("Retry") { retry += 1 }.buttonStyle(.glass)
+        video
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .ignoresSafeArea()
+        if visible || voiceOver || failed {
+          VStack(spacing: 0) {
+            HStack {
+              GlassIconButton("Close", symbol: "xmark", size: 46) { dismiss() }
+              Spacer()
+              GlassIconButton("Picture in Picture", symbol: "pip.enter", size: 46) { picture.enter() }
+                .opacity(picture.possible ? 1 : 0.6)
+              routePicker.frame(width: 46, height: 46)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("AirPlay")
+            }.padding(.horizontal, 18).padding(.top, 8)
+            Spacer(minLength: 0)
+            if !failed {
+              ViewThatFits(in: .vertical) {
+                guide.fixedSize(horizontal: false, vertical: true)
+                ScrollView { guide }
+              }
+                .frame(width: panels.vertical.map { max(1, geo.size.width - $0.maxX) })
+                .frame(maxHeight: max(1, min(geo.size.height * 0.58,
+                                             geo.size.height - (panels.horizontal?.maxY ?? 0))),
+                       alignment: .bottom)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.bottom, 8)
+                .ignoresSafeArea(.container, edges: .horizontal)
+            }
           }
-        } else if waiting {
-          ProgressView().accessibilityLabel("Opening channel")
+          .transition(.opacity)
         }
       }
-      .contentShape(.rect)
-      .gesture(DragGesture(minimumDistance: 40).onEnded { value in
-        if abs(value.translation.height) > abs(value.translation.width) {
-          step(value.translation.height < 0 ? 1 : -1)
-        }
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: visible)
+      .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, down, _ in
+        down = true
       })
-      .accessibilityAction(named: "Previous channel") { step(-1) }
-      .accessibilityAction(named: "Next channel") { step(1) }
+      .task(id: interaction) {
+        guard visible, !touching, !voiceOver, !failed, !waiting else { return }
+        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+        if !touching && !voiceOver && !failed { visible = false }
+      }
+      .onChange(of: touching) { _, down in if !down { interaction += 1 } }
+      .onChange(of: waiting) { _, _ in reveal() }
+      .onChange(of: voiceOver) { _, _ in reveal() }
+      .onChange(of: channel.id) { _, _ in reveal() }
     }
-
-    private var guide: some View {
-      TimelineView(.periodic(from: .now, by: 30)) { tick in
-        let now = tick.date.timeIntervalSince1970
-        let listings = channel.programmes(at: now)
-        VStack(alignment: .leading, spacing: 10) {
-          HStack(spacing: 10) {
-            LiveChannelLogo(channel: channel, height: 34)
-            Text("Live").font(.caption.bold()).textCase(.uppercase)
-              .padding(.horizontal, 7).padding(.vertical, 4)
-              .background(.mint, in: .rect(cornerRadius: 5)).foregroundStyle(.black)
-            Text(channel.name).font(.subheadline.weight(.semibold))
-            if let quality = channel.quality { Text(quality).font(.caption).foregroundStyle(.secondary) }
-          }
-          if let current = listings.current {
-            Text(current.title).font(.title2.bold())
-            HStack(spacing: 10) {
-              Text(Date(timeIntervalSince1970: current.start), style: .time)
-              ProgressView(value: now - current.start, total: current.end - current.start)
-                .tint(.mint).accessibilityLabel("Program progress")
-              Text(Date(timeIntervalSince1970: current.end), style: .time)
-            }.font(.caption.monospacedDigit())
-          }
-          if let next = listings.next {
-            Text("Next · \(next.title)").font(.footnote).foregroundStyle(.secondary)
-          }
-          ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-              HStack(spacing: 10) {
-                ForEach(channels.filter { $0.available(at: now) }) { item in
-                  Button {
-                    if channel.id == item.id && failed { retry += 1 }
-                    selected = item
-                  } label: {
-                    LiveChannelLogo(channel: item, height: 40)
-                      .overlay {
-                        RoundedRectangle(cornerRadius: 9).strokeBorder(
-                          item.id == channel.id ? .white : .clear, lineWidth: 3)
-                      }
-                  }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
-                    .accessibilityAddTraits(item.id == channel.id ? .isSelected : [])
-                }
-              }.padding(.vertical, 4)
-            }.scrollIndicators(.hidden)
-              .onAppear { proxy.scrollTo(channel.id, anchor: .center) }
-              .onChange(of: channel.id) { _, id in proxy.scrollTo(id, anchor: .center) }
-          }
-          Text("Swipe up or down to change channel").font(.caption2).foregroundStyle(.secondary)
-        }.padding(18).panelSurface().padding(.horizontal, 12)
+    #if os(iOS)
+    .statusBarHidden(!visible && !voiceOver && !failed)
+    #else
+    .onAppear {
+      if let window = NSApp.keyWindow, !window.styleMask.contains(.fullScreen) {
+        expandedWindow = window
+        window.toggleFullScreen(nil)
       }
     }
-
-    private func step(_ delta: Int) {
-      let active = channels.filter { $0.available(at: Date.now.timeIntervalSince1970) }
-      guard !active.isEmpty else { return }
-      let index = active.firstIndex { $0.id == channel.id } ?? (delta > 0 ? -1 : 0)
-      selected = active[(index + delta + active.count) % active.count]
+    .onExitCommand { dismiss() }
+    .onDisappear {
+      if let window = expandedWindow, window.styleMask.contains(.fullScreen) {
+        window.toggleFullScreen(nil)
+      }
+      expandedWindow = nil
     }
-
-    private func tune() async {
-      failed = false
-      waiting = true
+    #endif
+    .background(Color.black.ignoresSafeArea())
+    .preferredColorScheme(.dark)
+    .task {
+      picture.restoreStandalone = { true }
+      picture.allowAutomatic(true)
+    }
+    .task(id: "\(channel.id):\(retry)") { await tune() }
+    .onChange(of: phase, initial: true) { _, value in
+      sceneIsActive = value == .active
+      picture.scene(value) { player.pause() }
+      if value == .active && !failed { player.play() }
+    }
+    .onChange(of: picture.presenting) { _, presenting in
+      if !presenting && phase == .background { player.pause() }
+    }
+    .onDisappear {
       player.pause()
       player.replaceCurrentItem(with: nil)
-      guard channel.available(at: Date.now.timeIntervalSince1970), let url = channel.streamURL else {
-        failed = true
-        return
-      }
-      try? await MovieAudio.shared.acquire(audioLease)
-      guard !Task.isCancelled else { return }
-      let item = AVPlayerItem(url: url)
-      player.replaceCurrentItem(with: item)
-      player.play()
-      let clock = ContinuousClock()
-      var deadline = clock.now + .seconds(9)
-      while !Task.isCancelled, player.currentItem === item {
-        if player.timeControlStatus == .playing {
-          waiting = false
-          deadline = clock.now + .seconds(9)
-        } else if item.status == .failed || (sceneIsActive && clock.now >= deadline) {
-          player.pause()
-          waiting = false
-          failed = true
-          return
-        } else if !sceneIsActive {
-          deadline = clock.now + .seconds(9)
-        }
-        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+      picture.detach()
+      let lease = audioLease
+      Task { await MovieAudio.shared.release(lease) }
+    }
+    .alert(
+      "Picture in Picture",
+      isPresented: Binding(get: { picture.message != nil }, set: { if !$0 { picture.message = nil } })
+    ) {
+      Button("OK") { picture.message = nil }
+    } message: { Text(picture.message ?? "") }
+  }
+
+  private var routePicker: some View {
+    #if os(macOS)
+    RoutePicker(player: player)
+    #else
+    RoutePicker()
+    #endif
+  }
+
+  private func toggleControls() {
+    guard !failed, !voiceOver else { return }
+    visible.toggle()
+    interaction += 1
+  }
+
+  private var video: some View {
+    ZStack {
+      VideoSurface(player: player, picture: picture)
+        .contentShape(.rect)
+        .onTapGesture { toggleControls() }
+        .accessibilityHidden(failed || voiceOver)
+        .accessibilityLabel(visible ? "Hide controls" : "Show controls")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { toggleControls() }
+      if failed {
+        VStack(spacing: 8) {
+          LiveChannelLogo(channel: channel, height: 44)
+          Text("Channel unavailable").font(.headline)
+          Button("Retry") { reveal(); retry += 1 }.buttonStyle(.glass)
+        }.padding(20).background(.black.opacity(0.85), in: .rect(cornerRadius: 22))
+      } else if waiting {
+        ProgressView().accessibilityLabel("Opening channel")
       }
     }
+    .contentShape(.rect)
+    .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+      if abs(value.translation.height) > abs(value.translation.width) {
+        step(value.translation.height < 0 ? 1 : -1)
+      }
+    })
+    .accessibilityAction(named: "Previous channel") { step(-1) }
+    .accessibilityAction(named: "Next channel") { step(1) }
   }
-#endif
+
+  private var guide: some View {
+    TimelineView(.periodic(from: .now, by: 30)) { tick in
+      let now = tick.date.timeIntervalSince1970
+      let listings = channel.programmes(at: now)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 10) {
+          LiveChannelLogo(channel: channel, height: 34)
+          Text("Live").font(.caption.bold()).textCase(.uppercase)
+            .padding(.horizontal, 7).padding(.vertical, 4)
+            .background(.mint, in: .rect(cornerRadius: 5)).foregroundStyle(.black)
+          Text(channel.name).font(.subheadline.weight(.semibold))
+          if let quality = channel.quality { Text(quality).font(.caption).foregroundStyle(.secondary) }
+        }
+        if let current = listings.current {
+          Text(current.title).font(.title2.bold())
+          HStack(spacing: 10) {
+            Text(Date(timeIntervalSince1970: current.start), style: .time)
+            ProgressView(value: now - current.start, total: current.end - current.start)
+              .tint(.mint).accessibilityLabel("Program progress")
+            Text(Date(timeIntervalSince1970: current.end), style: .time)
+          }.font(.caption.monospacedDigit())
+        }
+        if let next = listings.next {
+          Text("Next · \(next.title)").font(.footnote).foregroundStyle(.secondary)
+        }
+        ScrollViewReader { proxy in
+          ScrollView(.horizontal) {
+            HStack(spacing: 10) {
+              ForEach(channels.filter { $0.available(at: now) }) { item in
+                Button {
+                  if channel.id == item.id && failed { retry += 1 }
+                  selected = item
+                } label: {
+                  LiveChannelLogo(channel: item, height: 40)
+                    .overlay {
+                      RoundedRectangle(cornerRadius: 9).strokeBorder(
+                        item.id == channel.id ? .teal : .clear, lineWidth: 3)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                      if item.id == channel.id {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.black, .mint)
+                          .offset(x: 4, y: -4).accessibilityHidden(true)
+                      }
+                    }
+                }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
+                  .accessibilityAddTraits(item.id == channel.id ? .isSelected : [])
+              }
+            }.padding(5)
+          }.scrollIndicators(.hidden)
+            .onAppear { proxy.scrollTo(channel.id, anchor: .center) }
+            .onChange(of: channel.id) { _, id in proxy.scrollTo(id, anchor: .center) }
+        }
+        Text("Swipe up or down to change channel").font(.caption2).foregroundStyle(.secondary)
+      }.padding(18).background(.black.opacity(0.82), in: .rect(cornerRadius: 22))
+        .padding(.horizontal, 12)
+    }
+  }
+
+  private func step(_ delta: Int) {
+    let active = channels.filter { $0.available(at: Date.now.timeIntervalSince1970) }
+    guard !active.isEmpty else { return }
+    let index = active.firstIndex { $0.id == channel.id } ?? (delta > 0 ? -1 : 0)
+    selected = active[(index + delta + active.count) % active.count]
+  }
+
+  private func tune() async {
+    failed = false
+    waiting = true
+    player.pause()
+    player.replaceCurrentItem(with: nil)
+    guard channel.available(at: Date.now.timeIntervalSince1970), let url = channel.streamURL else {
+      failed = true
+      return
+    }
+    try? await MovieAudio.shared.acquire(audioLease)
+    guard !Task.isCancelled else { return }
+    var playbackURL = url
+    #if DEBUG && targetEnvironment(simulator)
+      if ProcessInfo.processInfo.arguments.contains("--live-video-fixture"),
+         url.absoluteString == "https://127.0.0.1:1/fixture.m3u8" {
+        playbackURL = URL(string: "http://127.0.0.1:19190/live-fixture.mp4")!
+      }
+    #endif
+    let item = AVPlayerItem(url: playbackURL)
+    player.replaceCurrentItem(with: item)
+    player.play()
+    let clock = ContinuousClock()
+    var deadline = clock.now + .seconds(9)
+    while !Task.isCancelled, player.currentItem === item {
+      if player.timeControlStatus == .playing {
+        waiting = false
+        deadline = clock.now + .seconds(9)
+      } else if item.status == .failed || (sceneIsActive && clock.now >= deadline) {
+        player.pause()
+        waiting = false
+        failed = true
+        return
+      } else if !sceneIsActive {
+        deadline = clock.now + .seconds(9)
+      }
+      do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+    }
+  }
+}

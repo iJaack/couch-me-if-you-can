@@ -31,6 +31,7 @@ SOURCE_LIMIT = 2_500_000_000
 TV_SOURCE_LIMIT = 10_000_000_000
 CACHE_RATE = 8 * 1024**2
 SOURCE_TRIALS = 6
+UPSCALE = re.compile(r'\bup[ ._-]*scal(?:e|ed|ing)\b', re.IGNORECASE)
 HLS_TIMEOUT = 45 * 60
 INCOMPLETE_TRANSFER_COOLDOWN = 30 * 60
 UNVERIFIED_CAPTIONS_COOLDOWN = 6 * 60 * 60
@@ -288,7 +289,7 @@ def mux_audio(tracks):
     return args
 
 
-def select(item, streams, *, donor=False, tv_picture=True):
+def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0):
     choices = []
     preferred = item.get('preferred_language')
     for stream in streams:
@@ -312,6 +313,8 @@ def select(item, streams, *, donor=False, tv_picture=True):
                             r'\b(2160|1080|720|576|540|480)p\b', label, re.I)
         peers = re.search(r'👤\s*(\d+)', label)
         if not size or not quality or not peers or not int(peers[1]):
+            continue
+        if minimum_height and (int(quality[1]) < minimum_height or UPSCALE.search(label+' '+name)):
             continue
         length = float(size[1]) * (1024**3 if size[2].lower() == 'gb' else 1024**2)
         uhd = not donor and quality[1] == '2160'
@@ -668,7 +671,8 @@ def download_hls(url, headers, trial, interrupted, budget, preferred_language=No
     return None
 
 
-def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachable=None):
+def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachable=None,
+               minimum_height=0):
     """Rank sources from every known catalog ID, skipping excluded or cooling sources.
 
     Listings under the canonical ID do not hide the alternate ID: when the
@@ -682,7 +686,8 @@ def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachab
             if unreachable is not None:
                 unreachable.append(('stremio', source_id(source)))
             continue
-        groups.append(select(source, streams, donor=donor, tv_picture=tv_picture))
+        groups.append(select(source, streams, donor=donor, tv_picture=tv_picture,
+                             minimum_height=minimum_height))
     choices = interleave(groups)
     if failures is not None:
         choices = failures.eligible(item['id'], choices, purpose)
@@ -690,7 +695,8 @@ def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachab
 
 
 def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
-            stage=lambda _status: None, failures=None, tv_upgrade=None, target_mbps=None):
+            stage=lambda _status: None, failures=None, tv_upgrade=None, target_mbps=None,
+            prepare_source=None, minimum_height=0):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
@@ -699,8 +705,11 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     if film and not movie_runtime(runtime):
         raise Unavailable('Missing feature runtime')
     unreachable = []
-    choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None,
-                         unreachable=unreachable)
+    if prepare_source is None:
+        def prepare_source(raw, trial):
+            return prepare(raw, trial, item, codes, interrupted, stage)
+    choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None or minimum_height > 0,
+                         unreachable=unreachable, minimum_height=minimum_height)
     attempted = False
     for choice in choices[:SOURCE_TRIALS]:
         if interrupted():
@@ -719,7 +728,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                     print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
                 continue
             try:
-                result = prepare(raw, trial, item, codes, interrupted, stage)
+                result = prepare_source(raw, trial)
             except CaptionsUnavailable:
                 if not interrupted() and failures is not None:
                     failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, 'primary:' + preferred)
@@ -747,6 +756,8 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     for url, (title, headers) in direct[:3]:
         if interrupted():
             raise Interrupted()
+        if minimum_height and UPSCALE.search(title):
+            continue
         options = {}
         if target_mbps:
             options['target_mbps'] = target_mbps
@@ -769,7 +780,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             if raw is None:
                 continue
             try:
-                result = prepare(raw, trial, item, codes, interrupted, stage)
+                result = prepare_source(raw, trial)
             except (ValueError, KeyError, subprocess.SubprocessError):
                 continue
             if result:
@@ -789,6 +800,13 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     if not attempted:
         raise WaitingForSpace()
     raise Unavailable('No complete playable file within the cache limit')
+
+
+def mobile_compatible(video, size):
+    return (video['codec_name'] == 'h264' and video.get('height', 0) <= 1080
+            and video.get('width', 0) <= 1920 and cache_picture.frame_rate(video) <= 60
+            and video.get('color_transfer') not in ('smpte2084', 'arib-std-b67')
+            and video.get('pix_fmt') == 'yuv420p' and size <= SOURCE_LIMIT)
 
 
 def prepare(raw, trial, item, codes, interrupted, stage):
@@ -820,10 +838,7 @@ def prepare(raw, trial, item, codes, interrupted, stage):
         tracks = [(track, code) for track, code in tracks if code == preferred]
         if not tracks:
             return False
-    compatible = (video['codec_name'] == 'h264' and video.get('height', 0) <= 1080
-                  and video.get('width', 0) <= 1920 and cache_picture.frame_rate(video) <= 60
-                  and video.get('color_transfer') not in ('smpte2084', 'arib-std-b67')
-                  and video.get('pix_fmt') == 'yuv420p' and raw.stat().st_size <= SOURCE_LIMIT)
+    compatible = mobile_compatible(video, raw.stat().st_size)
     video_args = (['-c:v', 'copy'] if compatible else
                   cache_picture.mobile_video_args(video, duration, SOURCE_LIMIT, len(tracks),
                                                   hdr_lut=trial/'pq-linear.cube', source=raw))

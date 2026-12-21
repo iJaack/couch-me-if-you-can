@@ -86,6 +86,42 @@ def _audio_hashes(path):
     return re.findall(rb'SHA256=([a-f0-9]{64})', raw)
 
 
+def prepare_native_repair(source, original, raw, trial, interrupted):
+    """Keep the original timeline and audio while staging a better native picture."""
+    video, audio, subs, duration = original
+    donor, donor_audio, _, end = media.probe(raw)
+    size = raw.stat().st_size
+    if (not video or not audio or subs or duration <= 8 or not donor
+            or picture.nominal_height(donor) < 720
+            or not picture.usable_source(donor, donor_audio, end, size)
+            or abs(duration - end) > .25):
+        return None
+    if media.alignment(source, raw, video, donor, duration, end, trial, interrupted) != (1, 0):
+        return None
+    video_args = (['-c:v', 'copy'] if media.mobile_compatible(donor, size) else
+                  picture.mobile_video_args(donor, end, media.SOURCE_LIMIT, len(audio),
+                                            hdr_lut=trial/'repair-pq.cube', source=raw))
+    if not video_args:
+        return None
+    staged = trial/'quality.mp4'
+    if not media.run([media.FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2',
+                      '-i', str(source), '-i', str(raw), '-map', '1:v:0', '-map', '0:a',
+                      *video_args, '-c:a', 'copy', '-fs', str(media.SOURCE_LIMIT),
+                      '-movflags', '+faststart', str(staged)],
+                     interrupted, max(1800, int(duration * 8))):
+        return None
+    signature = policy.State.signature(staged)
+    out, tracks, _, finished = media.probe(staged)
+    if (not signature or not out or not media.mobile_compatible(out, signature[1])
+            or picture.nominal_height(out) < 720 or abs(finished - duration) > .1
+            or not _same_timing(video, out) or not _same_audio(audio, tracks)
+            or not all(media.decode_sample(staged, pos, interrupted) for pos in (0, duration - 6))
+            or not picture.improves_detail(source, staged, out['width'], out['height'],
+                                           duration, interrupted)):
+        return None
+    return staged, (signature, picture.describe(out)), finished
+
+
 def check_quality(source, destination, interrupted):
     """Require intact AAC payloads and compare decoded samples at source resolution."""
     video, audio, _, duration = media.probe(source)

@@ -1195,13 +1195,32 @@ class MediaCache(unittest.TestCase):
         self.sync(watched=[identity])
         self.assertTrue(self.cache.ready(identity))
         self.assertTrue(self.cache.claim(identity,'television-b','pin'))
+        self.sync(watched=[identity])
+        self.assertIn(identity,self.cache.db['pins'])
         self.now+=151
         self.sync(watched=[identity])
-        self.assertTrue(self.cache.ready(identity))
-        self.assertTrue(self.cache.claim(identity,'television-b','pin'))
-        self.sync(watched=[identity])
+        self.assertNotIn(identity,self.cache.db['pins'])
         self.assertFalse(self.cache.ready(identity))
         self.assertEqual(unrelated.read_bytes(),b'personal')
+
+    def test_watched_episode_pin_expires_after_download_but_movie_pin_survives(self):
+        self.sync()
+        episode, movie = CURRENT['id'], FILM_ITEM['id']
+        for item in (CURRENT, FILM_ITEM):
+            self.complete(item)
+            self.assertTrue(self.cache.claim(item['id'],'television-a','pin'))
+        self.sync()
+        self.assertIn(episode,self.cache.db['pins'])
+        self.cache.downloads[episode] = 0
+        self.sync(watched=[episode,movie])
+        self.assertTrue(self.cache.ready(episode))
+        self.assertIn(episode,self.cache.db['pins'])
+        self.cache.finish(episode,0)
+        self.sync(watched=[episode,movie])
+        self.assertFalse(self.cache.ready(episode))
+        self.assertEqual(self.cache.db['pins'],[movie])
+        self.assertTrue(self.cache.ready(movie))
+        self.assertNotIn(episode,self.cache.ordered())
 
     def test_space_checks_and_waiting_state(self):
         self.sync()
