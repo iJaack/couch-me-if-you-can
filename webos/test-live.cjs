@@ -72,10 +72,22 @@ async function verify(browser, channels) {
     await page.keyboard.press('ArrowRight')
     assert.ok(await station.evaluate(button => button === document.activeElement))
     assert.ok((await station.textContent()).includes('Fixture next'))
+    assert.equal(await station.locator('.label').textContent(), 'Fixture now')
+    assert.equal(await station.locator('small').textContent(), 'Next · Fixture next')
+    assert.ok((await page.locator('.heroAction').textContent()).includes('Sportitalia'))
+    const unguided = streams.and(page.getByRole('button', { name: 'Watch live Sportitalia Solocalcio', exact: true }))
+    assert.equal(await unguided.locator('.label').textContent(), '')
+    assert.equal(await unguided.locator('small').textContent(), '')
+    assert.equal(await unguided.locator('.station').textContent(), 'Sportitalia Solocalcio')
     await page.keyboard.press('Enter')
     const player = page.locator('#lettoLocalPlayer')
     await player.getByRole('heading', { name: 'Fixture now' }).waitFor()
+    assert.equal(await player.locator('.liveNext').evaluate(el => getComputedStyle(el).marginLeft), '0px')
     assert.equal(await player.getByRole('slider').count(), 0)
+    for (const key of ['ArrowUp', 'PageDown']) {
+      await page.evaluate(key => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, repeat: true })), key)
+      assert.equal(await player.getByRole('heading', { name: 'Fixture now' }).count(), 1)
+    }
     assert.equal(await player.locator('.playerNext').isVisible(), false)
 
     await page.keyboard.press('ArrowUp')
@@ -108,7 +120,7 @@ async function main() {
       channel('Canale5.it', 'Canale 5 HD'),
       channel('duplicate', 'Number duplicate', { number: '5' }),
       channel('good', 'Sportitalia', { schedule: [[now - 60, now + 60, 'Fixture now'], [now + 60, now + 120, 'Fixture next']] }),
-      channel('broken', 'Broken fixture'),
+      channel('broken', 'Sportitalia Solocalcio'),
       channel('stalled', 'Stalled fixture'),
       channel('audio', 'Audio fixture', { country: 'US', categories: ['sports'] }),
       channel('expired', 'Expired', { expiresAt: now - 1 }),

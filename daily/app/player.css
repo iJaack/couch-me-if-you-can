@@ -145,7 +145,7 @@
 .liveProgramme progress { flex: 1; height: 10px; appearance: none; }
 .liveProgramme progress::-webkit-progress-bar { background: #ffffff40; border-radius: 6px; }
 .liveProgramme progress::-webkit-progress-value { background: #92f2d3; border-radius: 6px; }
-.liveNext { font-size: 27px; color: #c6d3db; }
+.liveNext { margin-left: 0; font-size: 27px; color: #c6d3db; }
 #lettoLocalPlayer.playerLive .playerActions [aria-expanded][type=button]:last-child { border-radius: 12px; width: auto; flex: none; padding: 0 16px; }
 .liveChannelList {
   position: absolute;
