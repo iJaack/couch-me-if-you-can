@@ -110,7 +110,7 @@ struct PairView: View {
     #if os(macOS)
     "With Tailscale connected, enter the address and pairing code shown on the Mini."
     #else
-    "With Tailscale connected, enter the details from pair.command on your Mac."
+    "Turn on Tailscale. On your Mac mini, open Connection › Devices › Pair Device for the address and code."
     #endif
   }
 
@@ -202,6 +202,11 @@ struct PairView: View {
         }
         #endif
         secondary("Enter manually", action: manual)
+        #if os(iOS)
+        if issue == .cameraDenied || (invite != nil && issue.retryable) {
+          secondary("Cancel", action: cancel)
+        }
+        #endif
       }
     }
     .disabled(model.busy || requesting)

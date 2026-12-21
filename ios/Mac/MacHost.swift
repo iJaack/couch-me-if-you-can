@@ -197,24 +197,27 @@ struct MacHostSections: View {
       LabeledContent("Mac mini · This Mac") {
         Label(status.map { $0.running ? "Running" : "Unavailable" } ?? "Checking…",
               systemImage: status?.running == true ? "checkmark.circle.fill" : "circle")
-          .foregroundStyle(status?.running == true ? Color.mint : Color.secondary)
+          .foregroundStyle(.primary)
       }
       LabeledContent("Private connection", value: status?.origin == nil ? "Unavailable" : "Tailscale")
-      Text("Keeps running when you close this window.").foregroundStyle(.secondary)
+      if status?.running == true {
+        Text("Keeps running when you close this window.").foregroundStyle(.secondary)
+      }
       Button("Check server") { Task { await refresh() } }
     }
-    if let services = server?.services, !services.isEmpty {
+    let services = server?.services ?? []
+    if !services.isEmpty || MacServer.agent.status == .requiresApproval {
       Section("Services") {
         ForEach(services) { service in
           LabeledContent(service.title) {
             Label(service.state.capitalized,
                   systemImage: service.healthy ? "checkmark.circle.fill" : "exclamationmark.circle")
-              .foregroundStyle(service.healthy ? Color.mint : Color.orange)
+              .foregroundStyle(.primary)
           }
         }
         if MacServer.agent.status == .requiresApproval {
           Text("Allow Couch Me If You Can in System Settings › General › Login Items.")
-            .foregroundStyle(.orange)
+            .foregroundStyle(.primary)
           Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
         }
       }
@@ -229,17 +232,8 @@ struct MacHostSections: View {
         ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
       } ?? "Unavailable")
       LabeledContent("Trakt", value: status.map { $0.trakt ? "Configured" : "Not configured" } ?? "Checking…")
-      LabeledContent {
-        Text(deviceCount)
-      } label: {
-        Button {
-          devicesExpanded.toggle()
-        } label: {
-          Label("Devices", systemImage: devicesExpanded ? "chevron.down" : "chevron.right")
-        }
-        .accessibilityValue(devicesExpanded ? "\(deviceCount), expanded" : "\(deviceCount), collapsed")
-      }
-      if devicesExpanded {
+      DisclosureGroup("Devices", isExpanded: $devicesExpanded) {
+        LabeledContent("Paired devices", value: deviceCount)
         Button("Pair Device…") {
           busy = true
           message = nil
@@ -250,7 +244,7 @@ struct MacHostSections: View {
           }
         }
         .disabled(busy || status?.running != true || status?.origin == nil)
-        if let message { Text(message).foregroundStyle(.orange) }
+        if let message { Text(message).foregroundStyle(.primary) }
       }
     }
     .task { await refresh() }

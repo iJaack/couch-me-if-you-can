@@ -55,7 +55,13 @@ final class PairFlowTests: XCTestCase {
 
     private func disconnectFixture() {
       tap(app.buttons["Connection"].firstMatch)
-      tap(app.buttons["Disconnect this device"])
+      let disconnect = app.buttons["Disconnect this device"].firstMatch
+      XCTAssertTrue(app.navigationBars["Connection"].waitForExistence(timeout: 8))
+      for _ in 0..<4 {
+        if disconnect.exists && disconnect.isHittable { break }
+        app.collectionViews.firstMatch.swipeUp()
+      }
+      tap(disconnect)
       tap(app.buttons["Disconnect"])
       XCTAssertTrue(app.buttons["Scan Mac QR"].waitForExistence(timeout: 6))
     }
@@ -95,6 +101,9 @@ final class PairFlowTests: XCTestCase {
       XCTAssertTrue(app.staticTexts["Camera access is off"].waitForExistence(timeout: 4))
       XCTAssertTrue(app.buttons["Open Settings"].exists)
       capture("denied")
+      tap(app.buttons["Cancel"])
+      tap(app.buttons["Scan Mac QR"])
+      XCTAssertTrue(app.staticTexts["Camera access is off"].waitForExistence(timeout: 4))
       tap(app.buttons["Enter manually"])
       XCTAssertTrue(app.textFields["Pairing code"].exists)
       capture("manual")
@@ -120,6 +129,7 @@ final class PairFlowTests: XCTestCase {
       tap(app.buttons["Pair this device"])
       XCTAssertTrue(app.staticTexts["Mini not found"].waitForExistence(timeout: 4))
       capture("retry")
+      XCTAssertTrue(app.buttons["Cancel"].isHittable)
       tap(app.buttons["Try again"])
       connected()
       app.terminate()
