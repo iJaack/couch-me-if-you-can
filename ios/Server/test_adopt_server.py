@@ -205,6 +205,9 @@ class Migration(LegacyFixture):
         self.assert_restored()
 
     def test_apply_retire_rollback_and_retry_failed_bootstrap(self):
+        reader = adopt.HOME/'Applications/Letto Reader.app'
+        reader.mkdir()
+        (reader/'build').write_text('legacy')
         adopt.apply(self.app, self.patch)
         self.assertEqual(self.loaded, {adopt.LABEL})
         self.assertEqual((adopt.INSTALLED/'build').read_text(), 'new')
@@ -213,6 +216,7 @@ class Migration(LegacyFixture):
         with self.assertRaisesRegex(RuntimeError, 'already recorded'):
             adopt.apply(self.app, self.patch)
         adopt.retire()
+        self.assertFalse(reader.exists())
         self.assertFalse((adopt.DATA/'refresh.py').exists())
         self.assertTrue((adopt.DATA/'daily.json').exists())
         self.block_bootstrap = adopt.DAILY
@@ -223,6 +227,7 @@ class Migration(LegacyFixture):
         self.block_bootstrap = None
         adopt.rollback()
         self.assert_restored()
+        self.assertEqual((reader/'build').read_text(), 'legacy')
         unregisters = [item for item in adopt.subprocess.run.call_args_list if item.args[0][1] == '--unregister-server']
         self.assertEqual(len(unregisters), 1)
 
@@ -342,6 +347,25 @@ class Pairing(unittest.TestCase):
             result = pair()
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('legacy', result.stdout)
+
+
+class AppBundle(unittest.TestCase):
+    def test_accepts_server_without_readers_but_requires_refresh(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(adopt.subprocess, 'run'):
+            contents = Path(folder)/'Contents'
+            for part in ('MacOS/Couch Me If You Can', 'MacOS/TVHubServer',
+                         f'Library/LaunchAgents/{adopt.LABEL}.plist', 'Resources/Server/refresh.py',
+                         'Resources/Server/deliver_feed.py', 'Resources/Server/cache_server.py',
+                         'Resources/Server/mobile.py', 'Resources/Server/mini_job.py', 'Resources/Server/watch_launcher.py'):
+                path = contents/part
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            info = {'CFBundleIdentifier': adopt.BUNDLE_ID}
+            (contents/'Info.plist').write_bytes(plistlib.dumps(info))
+            self.assertEqual(adopt.verify_app(Path(folder)), info)
+            (contents/'Resources/Server/refresh.py').unlink()
+            with self.assertRaisesRegex(ValueError, 'refresh.py'):
+                adopt.verify_app(Path(folder))
 
 
 class Settings(unittest.TestCase):

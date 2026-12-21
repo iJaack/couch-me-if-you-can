@@ -1,7 +1,7 @@
 import unittest,datetime as dt,tempfile,json
 from pathlib import Path
 from unittest.mock import Mock,patch
-import trakt_api as tr, providers, source
+import trakt_api as tr, source
 show={'ids':{'trakt':1,'slug':'demo'},'title':'Demo'}
 def event(ep,date):return dict(show=show,episode=dict(season=1,number=ep),watched_at=date+'T12:00:00Z')
 class API(unittest.TestCase):
@@ -60,10 +60,6 @@ class API(unittest.TestCase):
   self.assertEqual(self.queue()[0]['episode'],3)
   self.paused[0]['paused_at']='2026-11-01T10:00:00Z'
   self.assertEqual(self.queue()[0]['episode'],4)
- def test_manual(self):
-  with tempfile.TemporaryDirectory() as d,patch.object(providers,'ROOT',Path(d)),patch.object(providers,'scan') as scan:
-   self.assertEqual(providers.collect()[1],[])
-   scan.assert_not_called()
  def test_account(self):
   with patch.object(tr,'setting',return_value='demo'),patch.object(tr,'request',return_value={'user':{'username':'different'}}):
    with self.assertRaisesRegex(tr.Unavailable,'Unexpected account'):tr.verify('app','dummy')

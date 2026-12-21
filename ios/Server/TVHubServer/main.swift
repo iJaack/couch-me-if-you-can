@@ -96,7 +96,6 @@ func spawn(_ service: Service) {
   var environment = ProcessInfo.processInfo.environment
   environment.merge(baseEnvironment) { $1 }
   environment.merge(config.env ?? [:]) { $1 }
-  environment["TVHUB_HELPERS"] = executables.path
   environment["PYTHONDONTWRITEBYTECODE"] = "1"
   environment["PYTHONUNBUFFERED"] = "1"
   let log = openLog(config.name)

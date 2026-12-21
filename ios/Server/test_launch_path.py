@@ -17,7 +17,7 @@ def check(binary):
         executable.parent.mkdir(parents=True)
         script.parent.mkdir(parents=True)
         shutil.copy2(binary, executable)
-        script.write_text('import os, pathlib\npathlib.Path("result").write_text(os.environ["TVHUB_HELPERS"])\n')
+        script.write_text('from pathlib import Path\nPath("result").write_text(__file__)\n')
         job = dict(name='probe', cwd=str(root), run=['Server/probe.py'], every=300)
         (root / 'server.json').write_text(json.dumps(dict(python=sys.executable, services=[job])))
         # Mirror BundleProgram, including launchd's working directory and relative argv[0].
@@ -28,8 +28,8 @@ def check(binary):
             deadline = time.monotonic() + 10
             while not result.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.1)
-            if not result.exists() or not Path(result.read_text()).samefile(executable.parent):
-                raise RuntimeError('The server did not locate its bundled script and helpers')
+            if not result.exists() or not Path(result.read_text()).samefile(script):
+                raise RuntimeError('The server did not locate its bundled script')
         finally:
             process.terminate()
             try:

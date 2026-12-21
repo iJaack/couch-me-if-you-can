@@ -217,8 +217,8 @@ def verify_app(app):
     info = load(app/'Contents/Info.plist')
     if info.get('CFBundleIdentifier') != BUNDLE_ID:
         raise ValueError('The bundle is not Couch Me If You Can.')
-    for part in ('MacOS/Couch Me If You Can', 'MacOS/LettoReader', 'MacOS/LettoStreamingReader',
-                 'MacOS/LettoVision', 'MacOS/TVHubServer', 'Resources/Server/deliver_feed.py',
+    for part in ('MacOS/Couch Me If You Can', 'MacOS/TVHubServer',
+                 'Resources/Server/refresh.py', 'Resources/Server/deliver_feed.py',
                  f'Library/LaunchAgents/{LABEL}.plist', 'Resources/Server/cache_server.py',
                  'Resources/Server/mobile.py', 'Resources/Server/mini_job.py', 'Resources/Server/watch_launcher.py'):
         if not (app/'Contents'/part).is_file():
