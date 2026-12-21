@@ -163,7 +163,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   function displayLive(){
     var now=Date.now()/1000;
     var listing=window.lettoLiveGuide(live.channels[live.index].schedule,now);
-    function clock(seconds){return new Date(seconds*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});}
+    function clock(seconds){
+      var date=new Date(seconds*1000);
+      return ('0'+date.getHours()).slice(-2)+':'+('0'+date.getMinutes()).slice(-2);
+    }
     heading.textContent=listing.current?listing.current[2]:title;
     liveProgramme.hidden=!listing.current;
     if(listing.current){

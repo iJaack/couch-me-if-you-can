@@ -419,6 +419,7 @@ struct LiveGuide: View {
     @State private var selected: LiveChannel?
     @State private var retry = 0
     @State private var waiting = true
+    @State private var sceneIsActive = true
     @State private var failed = false
     @State private var audioLease = UUID()
     let initial: LiveChannel
@@ -464,7 +465,8 @@ struct LiveGuide: View {
         picture.allowAutomatic(true)
       }
       .task(id: "\(channel.id):\(retry)") { await tune() }
-      .onChange(of: phase) { _, value in
+      .onChange(of: phase, initial: true) { _, value in
+        sceneIsActive = value == .active
         picture.scene(value) { player.pause() }
         if value == .active && !failed { player.play() }
       }
@@ -584,12 +586,12 @@ struct LiveGuide: View {
         if player.timeControlStatus == .playing {
           waiting = false
           deadline = clock.now + .seconds(9)
-        } else if item.status == .failed || (phase == .active && clock.now >= deadline) {
+        } else if item.status == .failed || (sceneIsActive && clock.now >= deadline) {
           player.pause()
           waiting = false
           failed = true
           return
-        } else if phase != .active {
+        } else if !sceneIsActive {
           deadline = clock.now + .seconds(9)
         }
         do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
