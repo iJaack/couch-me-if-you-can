@@ -10,6 +10,60 @@ struct Channel: Codable, Identifiable, Sendable {
   func live(at now: Double) -> Bool { start <= now && now < end }
 }
 
+struct LiveChannel: Codable, Identifiable, Sendable {
+  struct Programme: Codable, Sendable {
+    let start: Double
+    let end: Double
+    let title: String
+
+    init(from decoder: any Decoder) throws {
+      var values = try decoder.unkeyedContainer()
+      start = try values.decode(Double.self)
+      end = try values.decode(Double.self)
+      title = try values.decode(String.self)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+      var values = encoder.unkeyedContainer()
+      try values.encode(start)
+      try values.encode(end)
+      try values.encode(title)
+    }
+  }
+
+  let id: String
+  let name: String
+  let number: String?
+  let logo: String?
+  let quality: String?
+  let stream: String
+  let country: String
+  let categories: [String]
+  let schedule: [Programme]
+  let expiresAt: Double
+
+  var streamURL: URL? { Self.httpsURL(stream) }
+  var logoURL: URL? { logo.flatMap(Self.httpsURL) }
+
+  func available(at now: Double) -> Bool {
+    !id.isEmpty && !name.isEmpty && streamURL != nil && expiresAt > now
+  }
+
+  func programmes(at now: Double) -> (current: Programme?, next: Programme?) {
+    let current = schedule.filter { $0.start <= now && now < $0.end }.max { $0.start < $1.start }
+    let next = schedule.filter { $0.end > $0.start && $0.start > now && $0.start >= (current?.end ?? now) }
+      .min { $0.start < $1.start }
+    return (current, next)
+  }
+
+  private static func httpsURL(_ text: String) -> URL? {
+    guard let url = URL(string: text), url.scheme?.lowercased() == "https",
+      let host = url.host, !host.isEmpty, url.user == nil, url.password == nil
+    else { return nil }
+    return url
+  }
+}
+
 struct Room: Decodable, Identifiable, Sendable {
   struct Action: Decodable, Identifiable, Sendable {
     let id: String

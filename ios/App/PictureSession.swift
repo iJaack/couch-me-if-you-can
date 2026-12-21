@@ -8,6 +8,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
   @ObservationIgnored private var controller: AVPictureInPictureController?
   @ObservationIgnored private var observation: NSKeyValueObservation?
   @ObservationIgnored weak var model: Screening?
+  @ObservationIgnored var restoreStandalone: (() -> Bool)?
   @ObservationIgnored private var restoring = false
   @ObservationIgnored private var backgroundCheck: Task<Void, Never>?
   private(set) var possible = false
@@ -58,6 +59,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
     observation = nil
     controller = nil
     model = nil
+    restoreStandalone = nil
   }
 
   func scene(_ phase: ScenePhase, pause: @escaping @MainActor () -> Void) {
@@ -104,6 +106,10 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion:
       @escaping (Bool) -> Void
   ) {
+    if let restoreStandalone {
+      completion(restoreStandalone())
+      return
+    }
     guard let model, model.playing != nil else {
       completion(false)
       return

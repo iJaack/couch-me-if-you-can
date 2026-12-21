@@ -299,7 +299,7 @@ private struct RoutePicker: NSViewRepresentable {
   }
 }
 #else
-private struct RoutePicker: UIViewRepresentable {
+struct RoutePicker: UIViewRepresentable {
   func makeUIView(context: Context) -> AVRoutePickerView {
     let view = AVRoutePickerView()
     view.tintColor = .white

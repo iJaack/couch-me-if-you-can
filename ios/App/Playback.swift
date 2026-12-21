@@ -46,7 +46,7 @@ struct VideoSurface: UIViewRepresentable {
 
 // Audio-session negotiation can block while routes change. A lease identifier
 // prevents a late teardown from silencing a newer player.
-private actor MovieAudio {
+actor MovieAudio {
   static let shared = MovieAudio()
   private var owner: UUID?
 

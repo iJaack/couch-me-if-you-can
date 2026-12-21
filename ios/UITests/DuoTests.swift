@@ -36,6 +36,30 @@ final class DuoTests: XCTestCase {
       }
     }
 
+    func testLiveGuideAndUnavailableStream() throws {
+      try launchFixture()
+      tap(app.buttons["TV & live guide"].firstMatch)
+      XCTAssertTrue(app.staticTexts["On your TV"].waitForExistence(timeout: 5))
+      let news = app.buttons["Watch Fixture News"].firstMatch
+      XCTAssertTrue(news.waitForExistence(timeout: 5))
+      XCTAssertFalse(app.buttons["Watch Expired Fixture"].exists)
+      tap(app.buttons["Sport"].firstMatch)
+      XCTAssertTrue(app.buttons["Watch Fixture Sport"].firstMatch.waitForExistence(timeout: 3))
+      tap(app.buttons["Italia"].firstMatch)
+      tap(news)
+      XCTAssertTrue(app.staticTexts["Channel unavailable"].waitForExistence(timeout: 10))
+      XCTAssertFalse(app.sliders.firstMatch.exists)
+      tap(app.buttons["Close"].firstMatch)
+      XCTAssertTrue(news.waitForExistence(timeout: 5))
+
+      app.terminate()
+      app.launchEnvironment["TVHUB_TEST_PATH"] = "off"
+      app.launch()
+      tap(app.buttons["TV & live guide"].firstMatch)
+      XCTAssertTrue(app.staticTexts["Mini is offline"].waitForExistence(timeout: 5))
+      XCTAssertFalse(news.exists)
+    }
+
     func testTabletopHomeConnection() throws {
       try launchFixture()
       let connection = app.buttons["Connection"].firstMatch

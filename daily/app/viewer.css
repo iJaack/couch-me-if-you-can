@@ -554,3 +554,49 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .topicChoices button[aria-pressed="true"]::before { content: '✓ '; }
 #viewer .topicActions { display: flex; justify-content: flex-end; margin-top: 32px; }
 #viewer .topicActions button { margin: 0 0 0 14px; }
+
+#viewer .showCard .streamLogo, #viewer .streamBackdrop {
+  object-fit: contain;
+  box-sizing: border-box;
+  background: #f4f6f8;
+  border-radius: 14px;
+  box-shadow: 0 6px 20px #0007;
+}
+#viewer .showCard .streamLogo {
+  position: absolute;
+  top: 19px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 140px;
+  height: 65px;
+  padding: 8px 14px;
+}
+#viewer .showCard .streamTag {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 1;
+  font-size: 15px;
+  color: #dcf4ef;
+  background: #000c;
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+#viewer .streamBackdrop {
+  position: absolute;
+  right: 10%;
+  top: 20%;
+  width: 440px;
+  height: 220px;
+  padding: 35px 48px;
+  border-radius: 32px;
+  display: grid;
+  place-items: center;
+  font-size: 46px;
+  font-weight: 700;
+  line-height: 1.08;
+  text-align: center;
+  color: #14171d;
+}
+#viewer .streamBackdrop img { width: 100%; height: 100%; object-fit: contain; }
+#viewer .streamCard .station[hidden], #viewer .streamBackdrop span[hidden] { display: none; }
