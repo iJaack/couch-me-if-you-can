@@ -243,6 +243,18 @@ class Migration(LegacyFixture):
         self.assertFalse(self.settings.exists())
         self.assert_restored()
 
+    def test_waits_for_async_bootout(self):
+        with patch.object(adopt, 'loaded_labels', side_effect=[{adopt.DAILY}, set()]), \
+                patch.object(adopt.time, 'sleep') as sleep:
+            adopt.stop_agent(adopt.DAILY)
+        sleep.assert_called_once_with(0.25)
+
+    def test_stuck_bootout_is_bounded(self):
+        with patch.object(adopt, 'loaded_labels', return_value={adopt.DAILY}), \
+                patch.object(adopt.time, 'monotonic', side_effect=[0, 26]):
+            with self.assertRaisesRegex(RuntimeError, 'Timed out'):
+                adopt.stop_agent(adopt.DAILY)
+
     def test_failed_bootout_recovers_without_installing(self):
         self.block_bootout = adopt.DAILY
         with self.assertRaisesRegex(RuntimeError, 'bootout failed'):

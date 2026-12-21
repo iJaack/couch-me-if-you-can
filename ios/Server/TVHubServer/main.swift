@@ -32,7 +32,14 @@ let home = fileManager.homeDirectoryForCurrentUser
 let override = ProcessInfo.processInfo.environment["TVHUB_SERVER_HOME"].map { URL(filePath: $0) }
 let support = override ?? home.appending(path: "Library/Application Support/Couch Me If You Can")
 let logs = override?.appending(path: "Logs") ?? home.appending(path: "Library/Logs/Couch Me If You Can")
-let executables = URL(filePath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+// launchd can pass a bundle-relative argv[0] with / as the working directory.
+var pathSize: UInt32 = 0
+_NSGetExecutablePath(nil, &pathSize)
+var pathBuffer = [CChar](repeating: 0, count: Int(pathSize))
+guard _NSGetExecutablePath(&pathBuffer, &pathSize) == 0 else {
+  fatalError("Cannot locate the server executable")
+}
+let executables = URL(filePath: String(cString: pathBuffer)).resolvingSymlinksInPath().deletingLastPathComponent()
 let resources = executables.deletingLastPathComponent().appending(path: "Resources")
 let queue = DispatchQueue(label: "me.jaack.tvhub.server")
 let maxLog = 20 * 1024 * 1024
