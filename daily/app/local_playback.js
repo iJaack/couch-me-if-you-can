@@ -86,6 +86,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
   var resume = window.lettoResume;
   var resumeLoaded = false, resumeTarget = null, lastCheckpoint = 0;
+  // The Mini may offer a 4K or HDR TV copy. If it errors or stalls for 12 seconds,
+  // continue from the same position on the ordinary file.
+  var compatibleUrl = episodeActions&&episodeActions.compatibleUrl||null;
+  var fallbackTimer, fallbackPosition = null, attempt = 0;
   var movieIdentity = /^m-[1-9]\d*$/.test(cacheId||'');
   var watchedSeconds = episodeIdentity ? 20 : 180;
   var tracksKey = episodeIdentity ? episodeIdentity[1] : movieIdentity ? cacheId : '';
@@ -111,7 +115,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (resumeLoaded || !isFinite(video.duration) || video.duration<=0) return;
     resumeLoaded = true;
     if (!cacheId) return;
-    var saved = episodeActions&&episodeActions.resume;
+    var saved = fallbackPosition || episodeActions&&episodeActions.resume;
     if (saved===undefined) saved=resume.read(cacheId);
     if (saved && Math.abs(saved.duration-video.duration)<=2 && saved.position<video.duration) {
       resumeTarget = saved.position;
@@ -361,6 +365,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     activity('pause');
     closed = true;
     clearTimeout(hideTimer);
+    clearTimeout(fallbackTimer);
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('letto-cache-state',updateNext);
     window.removeEventListener('pagehide',savePosition);
@@ -375,8 +380,31 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     return true;
   }
 
+  function rememberFallbackPosition() {
+    if (!compatibleUrl || !resumeLoaded || !(video.duration>0) || !isFinite(video.duration)) return;
+    var at = resumeTarget===null ? video.currentTime : resumeTarget;
+    if (at>0 && at<video.duration) fallbackPosition = {position:at,duration:video.duration};
+  }
+
+  function armFallback() {
+    clearTimeout(fallbackTimer);
+    if (!closed && compatibleUrl) fallbackTimer = setTimeout(failed, 12000);
+  }
+
   function failed() {
     if (closed) return;
+    if (compatibleUrl) {
+      clearTimeout(fallbackTimer);
+      rememberFallbackPosition();
+      var url = compatibleUrl;
+      compatibleUrl = null;
+      started = resumeLoaded = restoredAudio = false;
+      resumeTarget = null;
+      previousTime = 0;
+      video.src = url;
+      play();
+      return;
+    }
     if (!started && unavailable) { close(); unavailable(); return; }
     fault = 'Playback unavailable';
     display();
@@ -384,8 +412,17 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function play() {
-    var result = video.play();
-    if (result && result.catch) result.catch(failed);
+    var current = ++attempt;
+    armFallback();
+    try {
+      var result = video.play();
+      if (result && result.catch) result.catch(function (error) {
+        // A newer source or a pause aborts the old request. That is not a playback failure.
+        if (current===attempt && !(error && error.name==='AbortError')) failed();
+      });
+    } catch (error) {
+      failed();
+    }
   }
 
   function togglePlay() {
@@ -469,6 +506,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('playing',function () { started=true;restoreAudio(); display(); showControls(); });
   video.addEventListener('timeupdate',function () {
     if (!closed && started) {
+      if (compatibleUrl && !video.paused && video.currentTime!==previousTime) {
+        rememberFallbackPosition();
+        armFallback();
+      }
       var remaining=video.duration-video.currentTime;
       if(!video.paused&&!video.seeking&&video.currentTime>previousTime&&video.currentTime-previousTime<3){
         advanced=true;activity('start');
@@ -481,8 +522,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   });
   video.addEventListener('loadedmetadata',function () { loadPosition();restoreAudio(); display(); });
   video.addEventListener('seeked',function () { if (!closed) savePosition(); });
-  video.addEventListener('pause',function () { if (!closed) {savePosition();activity('pause');} display(); showControls(); });
+  video.addEventListener('pause',function () { clearTimeout(fallbackTimer); if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
+    clearTimeout(fallbackTimer);
     if(closed)return;
     savePosition();display();showControls();
     if(video.ended)recordWatched();

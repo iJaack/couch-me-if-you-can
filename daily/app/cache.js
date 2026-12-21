@@ -117,6 +117,16 @@ window.lettoCache = (function () {
     var id=view&&(item.cacheId||view.up[item.cacheLookup]);
     return typeof id==='string'&&identity.test(id)?id:'';
   }
+  // Describe the checked picture the TV will play, for example "Upscaled to 4K from 1080p · SDR".
+  function pictureQuality(data) {
+    var value='tvQuality' in data?data.tvQuality:data.quality;
+    if(!value||[480,576,720,1080,1440,2160].indexOf(value.height)<0)return '';
+    var range=value.hdr===true?'HDR':'SDR';
+    if(value.upscaled!==true)return (value.height===2160?'Native 4K':value.height+'p')+' · '+range;
+    var from=[480,576,720,1080].indexOf(value.sourceHeight)>=0?' from '+value.sourceHeight+'p':'';
+    if(from&&value.sourceMbps>0&&value.sourceMbps<100)from+=' at '+value.sourceMbps+' Mbps';
+    return 'Upscaled to '+(value.height===2160?'4K':value.height+'p')+from+' · '+range;
+  }
   function info(item) {
     var id=cardId(item);
     var data=id&&view.items[id];
@@ -126,7 +136,7 @@ window.lettoCache = (function () {
     }):[];
     var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';
     return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
-      subtitles:subtitles,episodeTitle:episodeTitle};
+      subtitles:subtitles,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
   }
   function event(id,action,done,session){
     request('POST','event',{id:id,session:session,action:action},done||function(){});
@@ -203,7 +213,7 @@ window.lettoCache = (function () {
     var media=endpoint+'/media/'+data.id+'.mp4';
     var shared=!!view.resume, step=0;
     var source='TV';
-    request('POST','event',{id:data.id,session:session,action:'start',sharedResume:shared,
+    request('POST','event',{id:data.id,session:session,action:'start',sharedResume:shared,tvPicture:true,
       recover:shared?pendingCheckpoints[data.id]:undefined},function(reply){
       opening=false;
       if(document.hidden){if(reply&&reply.ok)event(data.id,'stop',null,session);return;}
@@ -225,7 +235,9 @@ window.lettoCache = (function () {
           });
         }
       } : null;
-      window.openLettoLocalPlayer(item.name,media,function(replaced){
+      // Play the Mini's checked 4K or HDR TV copy when it has one, with the ordinary file as fallback.
+      var picture=/^(uhd|hdr|upscaled)$/.test(reply.picture||'');
+      window.openLettoLocalPlayer(item.name,picture?endpoint+'/media/'+data.id+'.tv.mp4':media,function(replaced){
         clearInterval(heartbeat);
         if(pending[session])release[session]=true;
         else event(data.id,'stop',null,session);
@@ -235,6 +247,7 @@ window.lettoCache = (function () {
       }),data.id,{
         resume:reply.resume, future:future,
         episodeTitle:item.episodeTitle||data.episodeTitle,
+        compatibleUrl:picture?media:null,
         activity:function(op,position,duration){
           if(!shared||!window.lettoTrakt||!window.lettoTrakt.enabled())return;
           if(op!=='finish'&&!(position>=0&&position<duration&&duration<=86400))return;

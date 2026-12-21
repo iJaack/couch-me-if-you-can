@@ -647,6 +647,7 @@ window.createViewer = function (api) {
       if(trakt.status()){notes.push(trakt.status());actions.push(['Retry sync',function(){trakt.retry();closeDialog();}]);}
     }
     if(!notes.length||item.description)notes.push((item.description||[item.source,item.episode,item.meta].filter(Boolean).join(' · ')).slice(0,170));
+    if(cache&&cache.quality)notes.push(cache.quality);
     showDialog(item.name,notes.join('\n'),actions);
     if(selectedLabel)focusDialog(selectedLabel);
   }
