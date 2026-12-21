@@ -198,7 +198,16 @@ final class Screening {
   }
   var inPicture = false
   var restartOnReturn: Bool?
-  var showGuide = false
+  var showGuide = false {
+    didSet {
+      if !showGuide {
+        guideSport = false
+        guideRoomID = nil
+      }
+    }
+  }
+  var guideSport = false
+  var guideRoomID: Room.ID?
   var livePlayback: (initial: LiveChannel, channels: [LiveChannel])?
   var pinChanges = Set<String>()
   var pinErrors = [String: String]()

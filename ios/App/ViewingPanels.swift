@@ -150,7 +150,6 @@ struct LiveGuide: View {
   @State private var message: String?
   @State private var loading = true
   @State private var retry = 0
-  @State private var sport = false
   let space: DisplaySpace
   let close: () -> Void
 
@@ -166,6 +165,7 @@ struct LiveGuide: View {
 
 
   var body: some View {
+    @Bindable var model = model
     ScrollView {
       VStack(alignment: .leading, spacing: 19) {
         HStack {
@@ -249,12 +249,12 @@ struct LiveGuide: View {
             if !channels.isEmpty {
               VStack(alignment: .leading, spacing: 12) {
                 Text("Watch on this device").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Picker("Channels", selection: $sport) {
+                Picker("Channels", selection: $model.guideSport) {
                   Text("Italia").tag(false)
                   Text("Sport").tag(true)
                 }.pickerStyle(.segmented).controlSize(.large)
                 let filtered = channels.filter {
-                  sport ? $0.categories.contains("sports") : $0.country == "IT"
+                  model.guideSport ? $0.categories.contains("sports") : $0.country == "IT"
                 }
                 if filtered.isEmpty { Text("No channels available.").foregroundStyle(.secondary) }
                 ForEach(filtered) { channel in
@@ -306,6 +306,7 @@ struct LiveGuide: View {
         ForEach(rooms) { room in
           Button {
             selected = room
+            model.guideRoomID = room.id
             message = "Confirm each action before it interrupts viewing on \(room.name)."
             picking = false
           } label: {
@@ -332,6 +333,11 @@ struct LiveGuide: View {
       guard online, let client = model.client else { return }
       do {
         rooms = try await client.rooms()
+        selected = rooms.first { $0.id == model.guideRoomID }
+        if let selected {
+          message = "Confirm each action before it interrupts viewing on \(selected.name)."
+          return
+        }
         message =
           rooms.isEmpty
           ? "No TVs are configured for control on this Mini."
@@ -540,14 +546,21 @@ struct LiveStreamPlayer: View {
     #endif
   }
 
+  private func toggleControls() {
+    guard !failed, !voiceOver else { return }
+    visible.toggle()
+    interaction += 1
+  }
+
   private var video: some View {
     ZStack {
       VideoSurface(player: player, picture: picture)
         .contentShape(.rect)
-        .onTapGesture { if !failed { visible.toggle(); interaction += 1 } }
-        .accessibilityHidden(failed)
+        .onTapGesture { toggleControls() }
+        .accessibilityHidden(failed || voiceOver)
         .accessibilityLabel(visible ? "Hide controls" : "Show controls")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction { toggleControls() }
       if failed {
         VStack(spacing: 8) {
           LiveChannelLogo(channel: channel, height: 44)

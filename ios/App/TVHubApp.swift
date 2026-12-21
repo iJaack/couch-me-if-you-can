@@ -71,21 +71,20 @@ struct RootView: View {
       } else {
         ZStack {
           let showMovie = model.playing != nil && !model.inPicture && model.livePlayback == nil
-          let showPlayer = model.livePlayback != nil || showMovie
-          GlassDock(selection: $model.tab) { tab in
-            Browser(tab: tab)
-              .accessibilityHidden(showPlayer)
-    #if os(iOS)
-              .toolbar(showPlayer ? .hidden : .automatic, for: .tabBar)
-    #endif
-          }
-          .opacity(showPlayer ? 0 : 1)
-          .accessibilityHidden(showPlayer)
-          .allowsHitTesting(!showPlayer)
           if let live = model.livePlayback {
             LiveStreamPlayer(initial: live.initial, channels: live.channels)
-              .accessibilityElement(children: .contain)
               .accessibilityAddTraits(.isModal)
+          } else {
+            GlassDock(selection: $model.tab) { tab in
+              Browser(tab: tab)
+                .accessibilityHidden(showMovie)
+              #if os(iOS)
+                .toolbar(showMovie ? .hidden : .automatic, for: .tabBar)
+              #endif
+            }
+            .opacity(showMovie ? 0 : 1)
+            .accessibilityHidden(showMovie)
+            .allowsHitTesting(!showMovie)
           }
           if let playing = model.playing {
             Player(title: playing)
