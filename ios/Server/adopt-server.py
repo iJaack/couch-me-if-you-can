@@ -183,6 +183,16 @@ def loaded_labels(labels):
     return {label for label in labels if launchctl('print', f'{DOMAIN}/{label}', check=False).returncode == 0}
 
 
+def stop_agent(label):
+    # bootout can return before launchd releases the label for a later bootstrap.
+    launchctl('bootout', f'{DOMAIN}/{label}')
+    deadline = time.monotonic() + 25
+    while loaded_labels([label]):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Timed out waiting for {label} to unload.')
+        time.sleep(0.25)
+
+
 def write(path, data, mode=0o600):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
@@ -288,7 +298,7 @@ def unregister(app):
     if result.stdout.strip() not in ('not-registered', 'not-found'):
         raise RuntimeError('Could not confirm server unregistration. Retry rollback before restarting agents.')
     if loaded_labels([LABEL]):
-        launchctl('bootout', f'{DOMAIN}/{LABEL}')
+        stop_agent(LABEL)
     if loaded_labels([LABEL]):
         raise RuntimeError('The unified server is still loaded. Retry rollback when stopped.')
 
@@ -363,7 +373,7 @@ def apply(app, patch_file):
             if not target.exists():
                 write(target, key.read_bytes())
         for label in sorted(loaded):
-            launchctl('bootout', f'{DOMAIN}/{label}')
+            stop_agent(label)
         if loaded_labels(agents):
             raise RuntimeError('A legacy launch agent is still running.')
         state['step'] = 'stopped'
