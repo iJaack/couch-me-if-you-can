@@ -36,6 +36,28 @@ final class DuoTests: XCTestCase {
       }
     }
 
+    func testFullscreenLiveOverlay() throws {
+      app.launchArguments.append("--live-video-fixture")
+      try launchFixture()
+      tap(app.buttons["TV & live guide"].firstMatch)
+      tap(app.buttons["Watch Fixture News"].firstMatch)
+      let close = app.buttons["Close"].firstMatch
+      XCTAssertTrue(app.staticTexts["Fixture now"].waitForExistence(timeout: 8))
+      XCTAssertTrue(close.waitForNonExistence(timeout: 10))
+      let video = app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.3))
+      video.tap()
+      XCTAssertTrue(close.waitForExistence(timeout: 2))
+      video.tap()
+      XCTAssertTrue(close.waitForNonExistence(timeout: 2))
+      // The finite fixture ends while the overlay is hidden.
+      XCTAssertTrue(app.staticTexts["Channel unavailable"].waitForExistence(timeout: 32))
+      XCTAssertTrue(close.exists)
+      tap(app.buttons["Retry"].firstMatch)
+      XCTAssertTrue(app.staticTexts["Fixture now"].waitForExistence(timeout: 5))
+      tap(close)
+      XCTAssertTrue(app.buttons["Watch Fixture News"].firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testLiveGuideAndUnavailableStream() throws {
       try launchFixture()
       tap(app.buttons["TV & live guide"].firstMatch)

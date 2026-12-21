@@ -285,7 +285,7 @@ extension View {
 }
 
 #if os(macOS)
-private struct RoutePicker: NSViewRepresentable {
+struct RoutePicker: NSViewRepresentable {
   let player: AVPlayer
 
   func makeNSView(context: Context) -> AVRoutePickerView {

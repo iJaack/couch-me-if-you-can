@@ -70,7 +70,11 @@ struct RootView: View {
           }
       } else {
         ZStack {
+          #if os(macOS)
+          let showPlayer = model.livePlayback != nil || (model.playing != nil && !model.inPicture)
+          #else
           let showPlayer = model.playing != nil && !model.inPicture
+          #endif
           GlassDock(selection: $model.tab) { tab in
             Browser(tab: tab)
               .accessibilityHidden(showPlayer)
@@ -81,6 +85,12 @@ struct RootView: View {
           .opacity(showPlayer ? 0 : 1)
           .accessibilityHidden(showPlayer)
           .allowsHitTesting(!showPlayer)
+          #if os(macOS)
+          if let live = model.livePlayback {
+            LiveStreamPlayer(initial: live.initial, channels: live.channels)
+              .accessibilityAddTraits(.isModal)
+          }
+          #endif
           if let playing = model.playing {
             Player(title: playing)
               .id(playing.id)
