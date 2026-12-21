@@ -23,6 +23,8 @@ CAP = 50_000_000_000
 FREE = 30_000_000_000
 RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
+QUALITY_RETRY = 6 * 60 * 60
+QUALITY_ATTEMPTS = 3
 ID = re.compile(r'(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})')
 REJECTED = re.compile(r'(m-[1-9][0-9]{0,11})-[a-z0-9_]{8}')
 IMDB = re.compile(r'tt[0-9]{7,10}')
@@ -142,6 +144,7 @@ class State:
         self.wake = threading.Condition(self.lock)
         self.downloads = {}
         self.picture_reservations = {}
+        self.quality_repairs = set()
         self.pending_blends = {}
         self.blends = set()
         self.episode_started = {}
@@ -253,6 +256,68 @@ class State:
                     pending.append((identity, 'tv_quality', path, self.signature(path)))
             return pending
 
+    def take_quality_repair(self):
+        with self.lock:
+            if self.quality_repairs:
+                return None
+            for identity in self.ordered():
+                if (not identity.startswith('e-') or identity in self.downloads
+                        or identity in self.live() or not self.ready(identity)):
+                    continue
+                found = self.quality(identity)
+                if not found or not (found['height'] < 720
+                                     or found.get('upscaled') and 0 < found.get('sourceHeight', 0) < 720):
+                    continue
+                signature = self.file_signature(identity)
+                retries = self.db.setdefault('quality_retries', {})
+                source, attempts, retry_at = retries.get(identity, (None, 0, 0))
+                if source != list(signature):
+                    attempts, retry_at = 0, 0
+                if attempts >= QUALITY_ATTEMPTS or retry_at > self.now():
+                    continue
+                retries[identity] = [list(signature), attempts + 1, self.now() + QUALITY_RETRY]
+                self.persist()
+                self.downloads[identity] = 0
+                self.quality_repairs.add(identity)
+                return self.db['items'][identity].copy(), signature
+
+    def finish_quality_repair(self, identity, signature, *, preempted):
+        with self.wake:
+            self.quality_repairs.discard(identity)
+            self.downloads.pop(identity, None)
+            self.wake.notify_all()
+            retries = self.db.get('quality_retries', {})
+            retry = retries.get(identity)
+            if preempted and retry and retry[0] == list(signature):
+                retries[identity] = [retry[0], retry[1] - 1, self.now() + 60]
+                self.persist()
+
+    def commit_quality_repair(self, identity, original, staged, verified, quality):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (identity not in self.quality_repairs or not self.ready(identity)
+                    or identity not in self.ordered() or identity in self.live()
+                    or self.file_signature(identity) != original
+                    or not verified or verified != self.signature(staged)
+                    or verified[1] > SOURCE_LIMIT or quality['height'] < 720
+                    or not self.download_budget(identity, 0, staged.parent)):
+                return False
+            alternate = self.picture(identity)
+            os.replace(staged, self.file(identity))
+            if alternate in ('uhd', 'hdr'):
+                self.db['pictures'][identity]['base'] = verified
+            else:
+                self.discard_picture(identity)
+            self.db.get('auto_uhd', {}).pop(identity, None)
+            self.db.get('quality_retries', {}).pop(identity, None)
+            self.db.setdefault('quality', {})[identity] = dict(quality, file=verified)
+            if identity.startswith('m-'):
+                self.movie_checks[identity] = verified, self.db['items'][identity]['runtime']
+            language = self.db.get('language_versions', {}).get(identity)
+            if language and language[0] == list(original):
+                self.record_language(identity, verified, language[1])
+            self.persist()
+            return True
+
     def record_quality(self, identity, kind, signature, found):
         with self.lock:
             path = self.file(identity) if kind == 'quality' else self.picture_file(identity)
@@ -308,12 +373,15 @@ class State:
             if 'successors' in self.db:
                 self.db['successors']={head:next_item for head,next_item in self.db['successors'].items()
                                        if not self.is_dropped(head) and not self.is_dropped(next_item['id'])}
-            self.db['pins']=[identity for identity in self.db['pins'] if not self.is_dropped(identity)]
-            live,pins=self.live(),set(self.db['pins'])
-            keep=set(self.db['up']+self.db['films']+self.db['watchlist_shows']+self.db['hot'])|pins|live
+            busy = self.live() | self.downloads.keys()
+            idle_watched = watched - busy
+            self.db['pins'] = [i for i in self.db['pins'] if not self.is_dropped(i)
+                               and not (i.startswith('e-') and i in idle_watched)]
+            pins = set(self.db['pins'])
+            keep=set(self.db['up']+self.db['films']+self.db['watchlist_shows']+self.db['hot'])|pins|busy
             with cache_subtitles.media_lock(self.media):
-                self.evict_dropped(live | self.downloads.keys())
-                for identity in watched-pins-live:
+                self.evict_dropped(busy)
+                for identity in idle_watched-pins:
                     if (not self.is_dropped(identity) and identity in self.db['items']
                             and self.file_signature(identity)):
                         self.remove_media(identity)
@@ -323,7 +391,7 @@ class State:
                     self.db['items'][identity]['runtime'] = runtime
                     if valid:
                         self.movie_checks[identity] = signature,runtime
-                    elif identity not in live:
+                    elif identity not in busy:
                         self.quarantine_movie(identity,duration)
                 if complete_feed:
                     now=self.now()
@@ -362,6 +430,7 @@ class State:
         self.movie_checks.pop(identity,None)
         self.db.get('language_versions',{}).pop(identity,None)
         self.db.get('auto_uhd', {}).pop(identity, None)
+        self.db.get('quality_retries', {}).pop(identity, None)
 
     def expire_off_queue(self, keep, now):
         previous=self.db.get('off_queue_since',{})
@@ -832,7 +901,8 @@ class State:
                 signature = self.file_signature(key)
                 if not signature:
                     outputs += 1
-                elif key in self.blends or self.replacement(key,signature,self.future_language(key)):
+                elif (key in self.blends or key in self.quality_repairs
+                      or self.replacement(key,signature,self.future_language(key))):
                     growth += max(0,SOURCE_LIMIT-signature[1])
             growth += sum(size for key, size in self.picture_reservations.items()
                           if not picture or key != identity)
