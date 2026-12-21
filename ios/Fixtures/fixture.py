@@ -87,6 +87,7 @@ class YouTubeFixture(YouTube):
 
 
 class Fixture:
+    live = False
     def __init__(self,media):
         self.media=media
         def row(index,name,imdb,year,minutes,episode=None,status="Ready",synopsis=""):
@@ -165,6 +166,16 @@ class Fixture:
                           releases=[self.titles[-1]],following={"e-2-2-1":self.titles[-1]},
                           guide=[dict(id="channel-1",name="Rai 1",number=1,program="Il viaggio",
                                       start=self.now-900,end=self.now+3600)])
+        if self.live:
+            channel = dict(
+                stream="https://127.0.0.1:1/fixture.m3u8", country="IT", categories=[],
+                number=None, logo=None, quality="720p", expiresAt=self.now+3600,
+                schedule=[[self.now-60,self.now+3600,"Fixture now"],
+                          [self.now+3600,self.now+7200,"Fixture next"]])
+            result["liveChannels"] = [
+                dict(channel,id="live.fixture",name="Fixture News"),
+                dict(channel,id="sport.fixture",name="Fixture Sport",country="US",categories=["sports"]),
+                dict(channel,id="expired.fixture",name="Expired Fixture",expiresAt=self.now-1)]
         return result
     def recommendations(self,kind):
         return []
@@ -243,11 +254,13 @@ if __name__=="__main__":
     parser.add_argument("--youtube",action="store_true",help="Serve sample YouTube consent and videos")
     parser.add_argument("--trakt",action="store_true",help="Use synthetic, memory-only Trakt activity")
     parser.add_argument("--parity",action="store_true",help="Serve local track, storage and television examples")
+    parser.add_argument("--live",action="store_true",help="Serve Live TV listings and an intentionally unavailable stream")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         store(root/"owner.json",{"owner":digest("fixture")})
         backend=Fixture(root)
+        backend.live=args.live
         if args.parity:backend.add_controls()
         if args.youtube:
             backend.youtube=YouTubeFixture(root)

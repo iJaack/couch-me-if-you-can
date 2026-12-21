@@ -125,6 +125,7 @@ struct Shelves: Codable, Sendable {
   var futureLanguageAfter: [String: [Int]]?
   var futureLanguages: [String: String]?
   var guide: [Channel]?
+  var liveChannels: [LiveChannel]?
   var personalized: [String: [Title]]?
   var recommendedRows: [RecommendationRow] {
     let cards = Dictionary(uniqueKeysWithValues: discover.unique.map { ($0.id, $0) })

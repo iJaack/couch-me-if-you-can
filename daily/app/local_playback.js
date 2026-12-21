@@ -21,12 +21,12 @@ window.lettoResume = (function () {
 })();
 
 // The shelf stays mounted beneath the player so Back returns to the same card.
-window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles, cacheId, episodeActions) {
+window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles, cacheId, episodeActions, live) {
   'use strict';
   var previousFocus = document.activeElement;
   var panel = document.createElement('section');
   panel.id = 'lettoLocalPlayer';
-  panel.setAttribute('aria-label', 'Local playback');
+  panel.setAttribute('aria-label', live?'Live playback':'Local playback');
   panel.innerHTML =
     '<video playsinline></video><div class="playerShade"></div>' +
     '<div class="playerBrand"></div>' +
@@ -77,6 +77,108 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var started = false, closed = false, fault = '', hideTimer;
   var completionSent=false, movieResumeCleared=false, seekedToEnd=false, nextEntry=null;
   var reporting=false, advanced=false, previousTime=0;
+  var liveBar, liveList, liveTimer, liveLink, liveCurrent, liveNext, liveProgramme;
+  if(live){
+    var channel=live.channels[live.index];
+    panel.classList.add('playerLive');
+    panel.querySelector('.playerBrand').hidden=true;
+    panel.querySelector('.playerTimeline').hidden=backTen.hidden=forwardTen.hidden=toggle.hidden=true;
+    liveBar=document.createElement('div');
+    liveBar.className='liveChannelBar';
+    if(channel.logo){
+      var logo=document.createElement('img');logo.src=channel.logo;logo.alt='';
+      logo.onerror=function(){logo.remove();};
+      liveBar.appendChild(logo);
+    }
+    var channelName=document.createElement('strong');channelName.textContent=title;
+    liveBar.appendChild(channelName);
+    var badge=document.createElement('span');badge.className='livePlayerBadge';badge.textContent='Live';
+    liveBar.appendChild(badge);
+    if(channel.quality){
+      var quality=document.createElement('span');quality.textContent=channel.quality;
+      liveBar.appendChild(quality);
+    }
+    var count=document.createElement('span');count.className='liveChannelCount';
+    count.textContent=(live.index+1)+' / '+live.channels.length;
+    liveBar.appendChild(count);
+    heading.parentNode.insertBefore(liveBar,heading);
+    liveProgramme=document.createElement('div');liveProgramme.className='liveProgramme';
+    liveProgramme.innerHTML='<span></span><progress max="1" value="0" aria-label="Programme progress"></progress><span></span>';
+    heading.parentNode.insertBefore(liveProgramme,heading.nextSibling);
+    liveNext=document.createElement('span');liveNext.className='liveNext';
+    status.parentNode.insertBefore(liveNext,status);
+    liveLink=document.createElement('button');liveLink.type='button';liveLink.textContent='All channels';
+    status.parentNode.appendChild(liveLink);
+    liveList=document.createElement('aside');liveList.className='liveChannelList';
+    liveList.setAttribute('aria-label','Channels');
+    var listHeading=document.createElement('h3');listHeading.textContent='Channels';
+    liveList.appendChild(listHeading);
+    var group;
+    live.channels.forEach(function(entry,index){
+      if(entry.collection!==group){
+        group=entry.collection;
+        var label=document.createElement('h4');label.textContent=group;
+        liveList.appendChild(label);
+      }
+      var button=document.createElement('button');button.type='button';
+      if(entry.logo){
+        var image=document.createElement('img');image.src=entry.logo;image.alt='';
+        image.onerror=function(){image.remove();};button.appendChild(image);
+      }
+      var label=document.createElement('span');label.textContent=entry.name;
+      var listing=window.lettoLiveGuide(entry.schedule,Date.now()/1000);
+      if(listing.current){
+        var current=document.createElement('small');current.textContent=listing.current[2];label.appendChild(current);
+      }
+      button.appendChild(label);
+      if(index===live.index){
+        liveCurrent=button;
+        button.setAttribute('aria-current','true');
+      }
+      button.onclick=function(){tune(index);};
+      liveList.appendChild(button);
+    });
+    panel.appendChild(liveList);
+    liveLink.onclick=function(){showLiveList(liveList.hidden);};
+    showLiveList(!!live.showList);
+    liveTimer=setInterval(displayLive,30000);
+  }
+
+  function showLiveList(show){
+    liveList.hidden=!show;
+    panel.classList.toggle('liveListOpen',show);
+    liveLink.setAttribute('aria-expanded',String(show));
+    if(show)liveCurrent.focus();else liveLink.focus();
+    showControls();
+  }
+
+  function tune(index){
+    var channel=live.channels[index], showList=!liveList.hidden;
+    if(index===live.index&&!fault){showLiveList(false);return;}
+    close(true);
+    window.openLettoLocalPlayer(channel.name,channel.stream,back,null,null,null,null,
+      {channels:live.channels,index:index,showList:showList});
+  }
+
+  function displayLive(){
+    var now=Date.now()/1000;
+    var listing=window.lettoLiveGuide(live.channels[live.index].schedule,now);
+    function clock(seconds){
+      var date=new Date(seconds*1000);
+      return ('0'+date.getHours()).slice(-2)+':'+('0'+date.getMinutes()).slice(-2);
+    }
+    channelName.hidden=!listing.current;
+    heading.textContent=listing.current?listing.current[2]:title;
+    liveProgramme.hidden=!listing.current;
+    if(listing.current){
+      liveProgramme.firstChild.textContent=clock(listing.current[0]);
+      liveProgramme.lastChild.textContent=clock(listing.current[1]);
+      liveProgramme.querySelector('progress').value=(now-listing.current[0])/(listing.current[1]-listing.current[0]);
+    }
+    liveNext.textContent=listing.next?'Next · '+clock(listing.next[0])+'  '+listing.next[2]:'';
+    languages.hidden=!(video.audioTracks&&video.audioTracks.length||tracks.length);
+  }
+
   function activity(op){
     if(!episodeActions||!episodeActions.activity||!started||completionSent||closed)return;
     if(op==='start'&&(!advanced||reporting))return;
@@ -167,12 +269,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     toggle.title=playLabel;
     toggle.classList.toggle('isPaused',playLabel==='Play');
     status.textContent = fault || (video.ended ? 'Ended' : started ? '' : 'Opening');
+    if(live)displayLive();
   }
 
   function showControls() {
     panel.classList.remove('playerPlaying');
     clearTimeout(hideTimer);
-    if (started && !video.paused && menu.hidden && !fault) {
+    if (started && !video.paused && menu.hidden && !fault && (!live||liveList.hidden)) {
       hideTimer = setTimeout(function () { panel.classList.add('playerPlaying'); },3500);
     }
   }
@@ -366,6 +469,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     closed = true;
     clearTimeout(hideTimer);
     clearTimeout(fallbackTimer);
+    clearInterval(liveTimer);
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('letto-cache-state',updateNext);
     window.removeEventListener('pagehide',savePosition);
@@ -388,6 +492,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   function armFallback() {
     clearTimeout(fallbackTimer);
+    if (!closed && live) fallbackTimer = setTimeout(failed, 9000);
     if (!closed && compatibleUrl) fallbackTimer = setTimeout(failed, 12000);
   }
 
@@ -406,7 +511,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       return;
     }
     if (!started && unavailable) { close(); unavailable(); return; }
-    fault = 'Playback unavailable';
+    clearTimeout(fallbackTimer);
+    if(live)video.pause();
+    fault = live?'Channel unavailable':'Playback unavailable';
     display();
     showControls();
   }
@@ -467,22 +574,46 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     var media = e.key==='MediaPlay' || key===415 ? 'play' :
       e.key==='MediaPause' || key===19 ? 'pause' :
       e.key==='MediaPlayPause' || key===179 ? 'toggle' : '';
-    if (!media && [13,27,37,38,39,40,461].indexOf(key)<0) return;
+    var zap=live&&(key===33||key===34||e.key==='ChannelUp'||e.key==='ChannelDown');
+    if (!zap && !media && [13,27,37,38,39,40,461].indexOf(key)<0) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     showControls();
-    if (media) {
+    if(zap){
+      if(e.repeat)return;
+      var step=key===33||e.key==='ChannelUp'?-1:1;
+      tune((live.index+step+live.channels.length)%live.channels.length);
+    } else if (media) {
+      if(live){
+        if(!e.repeat&&fault&&media!=='pause')tune(live.index);
+        return;
+      }
       if (e.repeat) return;
       if (media==='toggle') togglePlay();
       if (media==='play' && video.paused) { fault=''; play(); }
       if (media==='pause' && !video.paused) video.pause();
     } else if (key===27 || key===461) {
-      if (!e.repeat) { if (menu.hidden) close(); else closeMenu(); }
+      if (!e.repeat) {
+        if(!menu.hidden)closeMenu();
+        else if(live&&!liveList.hidden)showLiveList(false);
+        else close();
+      }
     } else if (!menu.hidden) {
       var buttons = Array.prototype.slice.call(menu.querySelectorAll('button'));
       var current = buttons.indexOf(document.activeElement);
       if (key===13 && current>=0 && !e.repeat) buttons[current].click();
       if (key===38 || key===40) buttons[Math.max(0,Math.min(buttons.length-1,current+(key===38?-1:1)))].focus();
+    } else if(live){
+      if((key===38||key===40)&&!e.repeat){
+        var shift=key===38?-1:1;
+        tune((live.index+shift+live.channels.length)%live.channels.length);
+      }else if(key===13&&!e.repeat){
+        if(document.activeElement===languages)languages.click();
+        else showLiveList(liveList.hidden);
+      }else if(key===37||key===39){
+        if(!liveList.hidden)showLiveList(false);
+        if(key===37&&!languages.hidden)languages.focus();else liveLink.focus();
+      }
     } else if (key===38 && !e.repeat) {
       scrubber.focus();
     } else if (key===40 && !e.repeat) {
@@ -503,8 +634,9 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   var audioTracks=video.audioTracks;
   if(audioTracks&&audioTracks.addEventListener)audioTracks.addEventListener('addtrack',restoreAudio);
-  video.addEventListener('playing',function () { started=true;restoreAudio(); display(); showControls(); });
+  video.addEventListener('playing',function () { if(live)clearTimeout(fallbackTimer); started=true;restoreAudio(); display(); showControls(); });
   video.addEventListener('timeupdate',function () {
+    if(live)return;
     if (!closed && started) {
       if (compatibleUrl && !video.paused && video.currentTime!==previousTime) {
         rememberFallbackPosition();
@@ -524,6 +656,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   video.addEventListener('seeked',function () { if (!closed) savePosition(); });
   video.addEventListener('pause',function () { clearTimeout(fallbackTimer); if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
+    if(live){failed();return;}
     clearTimeout(fallbackTimer);
     if(closed)return;
     savePosition();display();showControls();
@@ -531,6 +664,20 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(!next.disabled)next.focus();
   });
   video.addEventListener('error',failed);
+  if(live){
+    // Re-arm only after actual playback. Initial waiting can fire repeatedly.
+    video.addEventListener('waiting',function(){
+      if(started&&!fault&&fallbackTimer===null)armFallback();
+    });
+    video.addEventListener('playing',function(){fallbackTimer=null;});
+    if(video.textTracks&&video.textTracks.addEventListener)video.textTracks.addEventListener('addtrack',function(event){
+      var track=event.track;
+      if(track.kind!=='subtitles'&&track.kind!=='captions')return;
+      tracks.push({track:track,label:track.label||track.language||'Subtitles'});
+      track.addEventListener('cuechange',updateCaption);
+      displayLive();
+    });
+  }
   scrubber.oninput = function () { seek(Number(scrubber.value)); };
   toggle.onclick = togglePlay;
   backTen.onclick = function () { seek(video.currentTime-10); };
@@ -547,7 +694,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   window.addEventListener('letto-cache-state',updateNext);
   window.addEventListener('pagehide',savePosition);
   document.addEventListener('visibilitychange',onVisibility);
-  toggle.focus();
+  if(!live)toggle.focus();
   video.src = url;
   updateNext();
   display();

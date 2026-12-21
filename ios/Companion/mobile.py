@@ -256,7 +256,11 @@ class Companion:
         for key,value in public.get("next",{}).items():
             if value.get("status")=="Ready" and value["id"] in items:
                 following[key]=row(value,value["id"])
-        return dict(up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
+        live = []
+        if (self.base/'live.enabled').is_file():
+            from live_feed import channels
+            live = channels(self.base, guide_feed.get('guide', {}))
+        return dict(liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
                     capabilities=["guide","providers","retention","captions"],
                     futureLanguageAfter=public.get("futureLanguageAfter"),

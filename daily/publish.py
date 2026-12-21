@@ -27,4 +27,10 @@ def render(data):
             t['name']=name+' · '+info if len(name)+len(info)<100 else name
         t.pop('alternate',None)
         payload['up'].append(t)
+    from live_feed import channels
+    live = channels(ROOT, data.get('guide', {}))
+    if live:
+        raw = json.dumps(dict(payload, liveChannels=live), separators=(',', ':'), ensure_ascii=False).encode()
+        if len(raw) <= 2800000:
+            return raw
     return json.dumps(payload,separators=(',',':'),ensure_ascii=False).encode()

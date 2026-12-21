@@ -127,3 +127,38 @@
 #lettoLocalPlayer .playerMenu [aria-pressed="true"]::after { content: '✓'; float: right; }
 #lettoLocalPlayer .playerActions button:focus:active,
 #lettoLocalPlayer .playerMenu button:focus:active { background: #d7dae3; }
+
+.playerLive .playerControls { background: #0b141be8; }
+.liveChannelBar { display: flex; align-items: center; gap: 20px; font-size: 30px; }
+.liveChannelBar img, .liveChannelList img {
+  width: 150px;
+  height: 62px;
+  object-fit: contain;
+  box-sizing: border-box;
+  background: #f4f6f8;
+  border-radius: 12px;
+  padding: 6px 12px;
+}
+.livePlayerBadge { color: #032f28; background: #92f2d3; border-radius: 8px; padding: 4px 12px; text-transform: uppercase; }
+.liveChannelCount { margin-left: auto; font-variant-numeric: tabular-nums; }
+.liveProgramme { display: flex; align-items: center; gap: 24px; font-size: 28px; }
+.liveProgramme progress { flex: 1; height: 10px; appearance: none; }
+.liveProgramme progress::-webkit-progress-bar { background: #ffffff40; border-radius: 6px; }
+.liveProgramme progress::-webkit-progress-value { background: #92f2d3; border-radius: 6px; }
+.liveNext { margin-left: 0; font-size: 27px; color: #c6d3db; }
+.liveNext:empty + .playerStatus { margin-left: 0; }
+#lettoLocalPlayer.playerLive .playerActions [aria-expanded][type=button]:last-child { border-radius: 12px; width: auto; flex: none; padding: 0 16px; }
+.liveChannelList {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 570px;
+  overflow: auto;
+  padding: 42px 32px;
+  background: #081017f5;
+}
+.liveChannelList h3 { font-size: 44px; margin: 0 0 10px; }
+.liveChannelList h4 { font-size: 24px; margin: 26px 0 8px; color: #9af4d6; }
+.liveChannelList button { width: 100%; display: flex; align-items: center; gap: 20px; text-align: left; padding: 10px 16px; border-radius: 16px; font-size: 28px; }
+.liveChannelList button[aria-current] { background: #f4f6f8; color: #111; }
+.liveChannelList small { display: block; font-size: 22px; }
+.liveListOpen .playerControls { left: 35%; }

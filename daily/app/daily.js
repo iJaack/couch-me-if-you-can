@@ -1,3 +1,13 @@
+// Programme times are wall-clock metadata, independent of the media timeline.
+window.lettoLiveGuide = function (schedule, now) {
+  var current, next;
+  (schedule||[]).forEach(function (event) {
+    if (event[0]<=now && now<event[1] && (!current||event[0]>current[0])) current=event;
+    if (event[0]>now && (!next||event[0]<next[0])) next=event;
+  });
+  return {current:current,next:next};
+};
+
 // Treat the refresh as data. Launch targets and all paths stay under app control.
 window.upNext = function (base, live) {
   'use strict';
@@ -165,7 +175,40 @@ window.upNext = function (base, live) {
       t.description=typeof r.summary==='string'?r.summary.slice(0,118):'';
       related.push(t);
     });
-    return {up:up,related:related,picks:picks,date:data.date,guide:data.guide||{},cacheBase:data.cacheBase};
+    return {up:up,related:related,picks:picks,date:data.date,guide:data.guide||{},cacheBase:data.cacheBase,liveChannels:data.liveChannels};
+  }
+  function liveChannels(){
+    var rows=saved&&saved.liveChannels;
+    var seen=Object.create(null);
+    function stationName(name){return name.toLowerCase().replace(/[^a-z0-9]/g,'').replace(/hd$/,'');}
+    function https(value){
+      if(typeof value!=='string'||value.length>2048)return null;
+      try{
+        var url=new URL(value);
+        return url.protocol==='https:'&&url.hostname&&!url.username&&!url.password?url.href:null;
+      }catch(ignore){return null;}
+    }
+    live.filter(function(t){return t.number;}).forEach(function(t){
+      seen[stationName(t.name)]=true;
+      seen['number:'+t.number]=true;
+    });
+    return (Array.isArray(rows)?rows:[]).filter(function(row){
+      return row&&typeof row.id==='string'&&typeof row.name==='string'&&row.name.trim()&&row.name.length<=110&&https(row.stream)&&
+        Number.isFinite(row.expiresAt)&&row.expiresAt>Date.now()/1000;
+    }).reduce(function(items,row){
+      var name=stationName(row.name);
+      if(seen[name]||seen['id:'+row.id]||row.country==='IT'&&seen['number:'+row.number])return items;
+      seen[name]=seen['id:'+row.id]=true;
+      var sport=row.country!=='IT'&&Array.isArray(row.categories)&&row.categories.indexOf('sports')>=0;
+      var schedule=(Array.isArray(row.schedule)?row.schedule:[]).filter(function(event){
+        return Array.isArray(event)&&Number.isInteger(event[0])&&Number.isInteger(event[1])&&event[0]<event[1]&&
+          typeof event[2]==='string'&&event[2].length<=200;
+      });
+      items.push({liveID:row.id,name:row.name,stream:https(row.stream),logo:https(row.logo),
+        quality:typeof row.quality==='string'?row.quality.slice(0,20):'',
+        schedule:schedule,expiresAt:row.expiresAt,collection:sport?'Live sport':'Live TV',source:'Stream',color:sport?'#143833':'#184264'});
+      return items;
+    },[]).sort(function(a,b){return Number(a.collection==='Live sport')-Number(b.collection==='Live sport');});
   }
   function load(onReady,onError){
     var req=new XMLHttpRequest(), ticket=++serial;
@@ -227,5 +270,5 @@ window.upNext = function (base, live) {
     }
     return list;
   }
-  return {load:load,library:library,searchCard:searchCard};
+  return {load:load,library:library,searchCard:searchCard,liveChannels:liveChannels};
 };

@@ -5,6 +5,24 @@ import XCTest
 
 @MainActor
 final class ViewingTests: XCTestCase {
+  func testLiveChannelDecodesFixtureAndResolvesGuide() throws {
+    let payload = Data("""
+      {"id":"live.fixture","name":"Fixture News","number":"5","logo":null,"quality":"720p",
+       "stream":"https://live.example.test/index.m3u8","country":"IT","categories":[],
+       "schedule":[[100,200,"Current"],[200,300,"Next"]],"expiresAt":350}
+      """.utf8)
+    let channel = try JSONDecoder().decode(LiveChannel.self, from: payload)
+    XCTAssertTrue(channel.available(at: 349))
+    XCTAssertFalse(channel.available(at: 350))
+    XCTAssertEqual(channel.programmes(at: 100).current?.title, "Current")
+    XCTAssertEqual(channel.programmes(at: 100).next?.title, "Next")
+    XCTAssertEqual(channel.programmes(at: 200).current?.title, "Next")
+    XCTAssertNil(channel.programmes(at: 300).current)
+    XCTAssertNil(channel.logoURL)
+    let restored = try JSONDecoder().decode(LiveChannel.self, from: JSONEncoder().encode(channel))
+    XCTAssertEqual(restored.programmes(at: 200).current?.title, "Next")
+  }
+
   func testBackgroundPausesWhenPictureIsUnavailable() {
     let picture = PictureSession()
     var paused = false
