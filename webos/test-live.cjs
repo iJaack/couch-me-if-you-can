@@ -101,6 +101,8 @@ async function verify(browser, channels) {
     await page.keyboard.press('PageDown')
     await page.keyboard.press('ArrowDown')
     await player.getByText('Channel unavailable').waitFor()
+    assert.equal(await player.locator('.playerStatus').evaluate(el => el.getBoundingClientRect().left),
+      await player.locator('.livePlayerBadge').evaluate(el => el.getBoundingClientRect().left))
     await page.keyboard.press('ArrowDown')
     await player.getByRole('heading', { name: 'Stalled fixture', exact: true }).waitFor()
     await player.getByText('Channel unavailable').waitFor({ timeout: 10000 })
