@@ -14,6 +14,29 @@ def keep_running():
     return False
 
 
+class SourceFloors(unittest.TestCase):
+    def test_video_bitrate_floor_scales_with_height_and_codec(self):
+        audio = [dict(bit_rate='192000')]
+        hd = dict(codec_name='h264', width=1920, height=1080)
+        for video, megabits, usable in (
+                (hd, 1.6, True), (hd, 1.4, False),
+                (dict(hd, codec_name='hevc'), 1.0, True),
+                (dict(hd, width=1280, height=720), .9, True),
+                (dict(hd, width=1280, height=720), .8, False),
+                (dict(hd, width=3840, height=2160), 2.9, False),
+                (dict(hd, width=720, height=576), .6, True)):
+            with self.subTest(height=video['height'], codec=video['codec_name'], rate=megabits):
+                video = dict(video, bit_rate=str(int(megabits * 1e6)))
+                self.assertEqual(picture.usable_source(video, audio, 600, 10**10), usable)
+
+    def test_container_size_caps_an_overstated_stream_rate(self):
+        video = dict(codec_name='h264', width=1920, height=1080, bit_rate='8000000')
+        # 600 s at 1 Mbps of total bytes cannot carry an 8 Mbps picture.
+        self.assertFalse(picture.usable_source(video, [], 600, 600 * 1_000_000 // 8))
+        for duration in (0, float('nan')):
+            self.assertFalse(picture.usable_source(video, [], duration, 10**10))
+
+
 class PicturePolicy(unittest.TestCase):
     def test_unspecified_content_light_matches_x265_zero_placeholder(self):
         unknown = {'Content light level metadata': {'max_content': 0, 'max_average': 0}}

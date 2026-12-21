@@ -34,6 +34,10 @@ class MediaCache(unittest.TestCase):
         self.addCleanup(trial.cleanup)
         self.root=Path(trial.name)
         self.root.joinpath('media').mkdir()
+        # Fixture media are tiny files, so the bitrate floor has its own tests.
+        usable=patch.object(media.cache_picture,'usable_source',return_value=True)
+        usable.start()
+        self.addCleanup(usable.stop)
         self.now=NOW
         self.cache=policy.State(self.root/'state.json',self.root/'media',lambda:self.now)
 
@@ -232,7 +236,7 @@ class MediaCache(unittest.TestCase):
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
         commit = Mock(return_value=True)
-        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p',bit_rate='3000000')
         audio = [dict(index=1,codec_name='aac',tags={'language':'eng'})]
         def run(args, interrupted, timeout):
             if args[0] == media.FFMPEG:
@@ -390,7 +394,7 @@ class MediaCache(unittest.TestCase):
     def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
-        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p',bit_rate='3000000')
         english = dict(index=1,codec_name='aac',tags={'language':'eng'})
         italian = dict(index=2,codec_name='aac',tags={'language':'ita'})
         track = dict(index=3,codec_name='subrip',tags={'language':'ita'})
@@ -440,7 +444,7 @@ class MediaCache(unittest.TestCase):
         first, alternative = 'a'*40, 'b'*40
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
-        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p')
+        video = dict(codec_name='h264',height=720,pix_fmt='yuv420p',bit_rate='3000000')
         audio = [dict(index=1,codec_name='aac',tags={'language':'eng'})]
         attempted = []
         def run(args, interrupted, timeout):
@@ -1403,7 +1407,7 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(self.cache.checkpoint(active,'tv',1,point))
         self.cache.db['retry'][active]=NOW+3600
         self.cache.db['retry']['e-12-5-3']=NOW+3600
-        svc.pending_blends[idle]=(CURRENT,None,self.cache.file_signature(idle))
+        svc.state.pending_blends[idle]=(CURRENT,None,self.cache.file_signature(idle))
 
         def get(path):
             route=path.split('?')[0]
@@ -1429,7 +1433,7 @@ class MediaCache(unittest.TestCase):
             self.assertFalse(sidecar.exists())
             self.assertEqual(self.cache.db['retry'],{})
             self.assertEqual(self.cache.db['pins'],[])
-            self.assertEqual(svc.pending_blends,{})
+            self.assertEqual(svc.state.pending_blends,{})
             self.assertTrue(self.cache.file(active).exists())
             self.assertNotIn(active,self.cache.public()['items'])
             self.assertFalse(self.cache.claim(active,'other','start'))

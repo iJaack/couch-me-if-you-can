@@ -18,6 +18,12 @@ class CandidateTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.source = Path(work.name) / 'source.mp4'
         self.source.write_bytes(b'original')
+        # A sparse 30 MB primary keeps the doubled-size ceiling above the 50 MB test budget.
+        with self.source.open('r+b') as source:
+            source.truncate(30_000_000)
+        usable = patch.object(uhd.picture, 'usable_source', return_value=True)
+        self.usable = usable.start()
+        self.addCleanup(usable.stop)
         self.destination = Path(work.name) / 'stage.mp4'
         self.video = dict(codec_name='h264', width=1920, height=800, field_order='progressive',
                           avg_frame_rate='24000/1001', duration='60', pix_fmt='yuv420p')
@@ -70,7 +76,7 @@ class CandidateTests(unittest.TestCase):
             self.destination = self.source
             self.assertFalse(self.encode())
             run.assert_not_called()
-            self.assertEqual(self.source.read_bytes(), b'original')
+            self.assertEqual(self.source.read_bytes()[:8], b'original')
 
     def test_offline_encoder_keeps_demux_timestamps_without_real_time_drops(self):
         with patch.object(media, 'probe', return_value=(self.video, self.audio, [], 60)), \
@@ -81,12 +87,48 @@ class CandidateTests(unittest.TestCase):
                             ('-enc_time_base', 'demux')):
             self.assertEqual(command[command.index(flag) + 1], value)
 
+    def test_constant_quality_first_and_bitrate_only_near_the_ceiling(self):
+        def write(size):
+            def run(command, *args):
+                self.destination.write_bytes(b'x' * size)
+                return True
+            return run
+
+        for size, passes in ((1_000, 1), (49_000_000, 2)):
+            with self.subTest(size=size), \
+                    patch.object(media, 'probe', return_value=(self.video, self.audio, [], 60)), \
+                    patch.object(media, 'run', side_effect=write(size)) as run, \
+                    patch.object(uhd, 'verify', return_value=None):
+                self.encode()
+                self.assertEqual(run.call_count, passes)
+                first = run.call_args_list[0].args[0]
+                self.assertEqual(first[first.index('-q:v') + 1], str(uhd.QUALITY))
+                self.assertNotIn('-maxrate:v', first)
+                if passes == 2:
+                    self.assertIn('-maxrate:v', run.call_args.args[0])
+
+    def test_weak_or_sub_hd_primaries_are_not_upscaled(self):
+        for video, usable in ((dict(self.video, width=1280, height=536), True),
+                              (dict(self.video, width=960, height=400), True),
+                              (self.video, False)):
+            with self.subTest(height=video['height'], usable=usable), \
+                    patch.object(media, 'probe', return_value=(video, self.audio, [], 60)), \
+                    patch.object(media, 'run') as run:
+                self.usable.return_value = usable
+                if video['width'] == 1280:
+                    self.encode()
+                    run.assert_called()
+                    continue
+                self.assertFalse(self.encode())
+                run.assert_not_called()
+        self.usable.return_value = True
+
     def test_interruption_cleans_partial_output(self):
         with patch.object(media, 'probe', return_value=(self.video, self.audio, [], 60)), \
                 patch.object(media, 'run', side_effect=media.Interrupted):
             self.assertFalse(self.encode())
             self.assertFalse(self.destination.exists())
-            self.assertEqual(self.source.read_bytes(), b'original')
+            self.assertEqual(self.source.read_bytes()[:8], b'original')
 
     def test_oversized_candidate_is_removed_even_if_ffmpeg_succeeds(self):
         def overshoot(*args):
@@ -310,7 +352,7 @@ class AutomaticTests(unittest.TestCase):
         self.state.db['future_languages'] = {'12': dict(after=[1, 1], language='ita')}
         self.assertEqual(self.run_pass(), 0)
         self.state.db['future_languages'].clear()
-        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(self.source.read_bytes()[:8], b'original')
         self.assertEqual(self.run_pass(), 1)
 
     def test_native_picture_takes_precedence_after_pending_audio_work(self):
@@ -321,7 +363,7 @@ class AutomaticTests(unittest.TestCase):
         self.state.pending_blends.clear()
         self.assertEqual(self.run_pass(), 0)
         self.assertNotIn(self.identity, self.state.db.get('auto_uhd', {}))
-        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(self.source.read_bytes()[:8], b'original')
 
     def test_interrupted_quality_retries_but_rejection_does_not(self):
         def play(*args):
@@ -335,7 +377,7 @@ class AutomaticTests(unittest.TestCase):
         self.assertFalse(self.state.downloads)
         self.assertEqual(self.run_pass(False), 1)
         self.assertEqual(self.run_pass(), 0)
-        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(self.source.read_bytes()[:8], b'original')
         self.assertFalse(policy.load(self.state.path, {}).get('auto_uhd'))
 
     def test_failure_does_not_remove_new_job_and_changed_source_is_never_used(self):
