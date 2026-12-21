@@ -653,7 +653,7 @@ class Service:
 
             def do_GET(self):
                 if self.path==service.prefix+'/api/state':
-                    data=service.state.public()
+                    data=service.state.public(tv_picture=service.tv_picture, upscale=service.upscale)
                     if hasattr(service, 'activity'):
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
@@ -725,8 +725,7 @@ class Service:
                     reply={'ok':ok}
                     if (ok and event['action']=='start' and service.tv_picture
                             and event.get('tvPicture') is True):
-                        kind=service.state.picture(event['id'])
-                        if kind in ('hdr', 'uhd') or (kind == 'upscaled' and service.upscale):
+                        if kind := service.state.playback_picture(event['id'], service.upscale):
                             reply['picture']=kind
                     if ok and event['action']=='start' and event.get('sharedResume') is True:
                         reply.update(service.state.resume(event['id']))
@@ -806,6 +805,24 @@ class Service:
             cache_media.FFMPEG, video, audio, self.work, duration,
             lambda args, timeout: cache_media.run(args, interrupted, timeout), publish)
 
+    def inspect_pictures(self):
+        """Probe each published file once so clients can show what they really play."""
+        checked = {}
+        while not self.stop.is_set():
+            for identity, kind, path, signature in self.state.unchecked_quality():
+                if self.stop.is_set():
+                    return
+                # Retry an unreadable file only after it changes.
+                if checked.get((identity, kind)) == signature:
+                    continue
+                checked[identity, kind] = signature
+                try:
+                    video, _, _, _ = cache_media.probe(path)
+                    self.state.record_quality(identity, kind, signature, cache_picture.describe(video))
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+                    print('Cache quality check deferred', identity, type(error).__name__, flush=True)
+            self.stop.wait(60)
+
     def backfill_captions(self):
         next_check = {}
         while not self.stop.is_set():
@@ -854,6 +871,7 @@ class Service:
         workers = [threading.Thread(target=upgrade, daemon=True,
                                     args=(self.state, self.work, self.stop, self.picture_worker))
                    for upgrade in upgrades]
+        workers.append(threading.Thread(target=self.inspect_pictures, daemon=True))
         for worker in workers:
             worker.start()
         with subprocess.Popen(['/opt/homebrew/bin/caddy','run','--config',str(cfg),'--adapter','caddyfile'],

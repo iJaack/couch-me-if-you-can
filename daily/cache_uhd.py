@@ -11,6 +11,13 @@ import cache_picture as picture
 import cache_policy as policy
 
 
+# VideoToolbox constant quality. Across eight scenes, an episode needed 2.4 Mbps
+# instead of 4.7 at nearly the same SSIM. An animated film used 11% less and its
+# worst scene improved. 65 pushed busy scenes over the budget for no visible gain.
+# Adding -maxrate silently turns this mode off, so -fs remains the only ceiling.
+QUALITY = 60
+
+
 def _scale(video):
     # Double the existing display-aspect-aware HD fit, including anamorphic SD.
     width, height = (2 * n for n in picture._upscale_dimensions(video))
@@ -103,7 +110,7 @@ def check_quality(source, destination, interrupted):
         scores = [float(s) for s in re.findall(rb'All:([0-9.]+)', raw)]
         if len(scores) < 24 or sum(scores) / len(scores) < .95:
             return False
-    return not interrupted()
+    return picture.improves_detail(source, destination, width, height, duration, interrupted)
 
 
 def encode(source, destination, max_bytes, interrupted):
@@ -121,6 +128,11 @@ def encode(source, destination, max_bytes, interrupted):
                 or not math.isfinite(duration) or duration <= 0 or subtitles or not audio
                 or any(track['codec_name'] != 'aac' for track in audio)):
             return False
+        # Skip weak primaries and avoid multiplying storage for marginal gains.
+        if (picture.nominal_height(video) < 720
+                or not picture.usable_source(video, audio, duration, source.stat().st_size)):
+            return False
+        max_bytes = min(max_bytes, source.stat().st_size * 2)
         # Budget for every copied track and leave room for MP4 overhead and rate variance.
         mappings, expected = _audio_plan(audio)
         audio_rate = sum(int(a.get('bit_rate') or 512_000) for a in expected)
@@ -128,7 +140,7 @@ def encode(source, destination, max_bytes, interrupted):
         if rate < 2_000_000:
             return False
         fps = picture.frame_rate(video)
-        command = [
+        command = lambda control: [
             media.FFMPEG, '-nostdin', '-y', '-v', 'error', '-xerror',
             '-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld',
             '-i', str(source), '-map', '0:v:0', '-c:a', 'copy', *mappings,
@@ -136,12 +148,17 @@ def encode(source, destination, max_bytes, interrupted):
             # Real-time VideoToolbox can drop frames even with passthrough timestamps.
             '-tag:v', 'hvc1', '-realtime', '0', '-prio_speed', '1',
             '-fps_mode', 'passthrough', '-enc_time_base', 'demux', '-g', str(round(2 * fps)),
-            '-b:v', str(rate), '-maxrate:v', str(2 * rate), '-fs', str(max_bytes),
+            *control, '-fs', str(max_bytes),
             '-movflags', '+faststart', '-f', 'mp4', str(destination)]
         destination.touch(mode=0o600, exist_ok=False)
         created = True
-        if (not media.run(command, interrupted, max(120, duration * 2))
-                or not 0 < destination.stat().st_size <= max_bytes or interrupted()):
+        timeout = max(120, duration * 2)
+        encoded = media.run(command(['-q:v', str(QUALITY)]), interrupted, timeout)
+        # -fs ends a file early without an error. Fit demanding titles to the budget instead.
+        if encoded and destination.stat().st_size > max_bytes * .95 and not interrupted():
+            encoded = media.run(command(['-b:v', str(rate), '-maxrate:v', str(2 * rate)]),
+                                interrupted, timeout)
+        if not encoded or not 0 < destination.stat().st_size <= max_bytes or interrupted():
             return False
         verified = verify(source, destination, interrupted, (video, audio, subtitles, duration))
         return verified
@@ -151,6 +168,19 @@ def encode(source, destination, max_bytes, interrupted):
     finally:
         if created and not verified:
             destination.unlink(missing_ok=True)
+
+
+def _origin(source):
+    # Labels are optional. A verified upgrade must not fail over missing metadata.
+    try:
+        video = media.probe(source)[0]
+        origin = dict(sourceHeight=picture.nominal_height(video))
+        bitrate = picture._integer(video.get('bit_rate'))
+        if bitrate:
+            origin['sourceMbps'] = round(bitrate / 1e6, 1)
+        return origin
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return {}
 
 
 def _convert(state, work, identity, job, cancelled):
@@ -202,7 +232,7 @@ def _convert(state, work, identity, job, cancelled):
                 return 'waiting'
             if not quality:
                 return 'quality'
-            if state.replace_uhd(identity, original, staged, expected):
+            if state.replace_uhd(identity, original, staged, expected, _origin(source)):
                 return 'replaced'
             return 'waiting' if interrupted() else 'changed'
     finally:

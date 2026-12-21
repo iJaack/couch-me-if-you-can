@@ -331,11 +331,12 @@ def select(item, streams, *, donor=False, tv_picture=True):
             if language_rank < 2:
                 continue
             rank = (language_rank, int(peers[1]), -length)
-        elif item['kind']=='movie':
-            digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
-            rank = (language_rank,digital,uhd,avc,int(peers[1]),int(quality[1]),-length)
         else:
-            rank = (language_rank,uhd,avc,int(quality[1]),int(peers[1]),-length)
+            # Explicit language requests still win. For the same episode compare
+            # resolution and file size before peer count or codec.
+            digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
+            rank = (language_rank if preferred else 0, int(quality[1]), language_rank,
+                    digital, length, int(peers[1]), avc)
         choices.append((rank,info_hash.lower(),index,int(length)))
     ranked=sorted(choices,reverse=True)
     sources=set()
@@ -797,6 +798,21 @@ def prepare(raw, trial, item, codes, interrupted, stage):
     video, audio, subtitles, duration = probe(raw)
     tracks = audio_plan(audio)
     if not video or not tracks or not 240 < duration < 18000:
+        return None
+    # Matroska often omits per-track rates. Count only video packets so
+    # large audio tracks cannot make a starved picture look acceptable.
+    if not video.get('bit_rate') or video.get('bit_rate') == 'N/A':
+        sizes = trial/'video-sizes.csv'
+        with sizes.open('wb') as output:
+            subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0',
+                            '-show_entries', 'packet=size', '-of', 'csv=p=0', str(raw)],
+                           stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=90)
+        with sizes.open('rb') as packets:
+            total = sum(int(row.split(b',', 1)[0]) for row in packets if row[:1].isdigit())
+        if not total:
+            return None
+        video = dict(video, bit_rate=int(total * 8 / duration))
+    if not cache_picture.usable_source(video, audio, duration, raw.stat().st_size):
         return None
     if film and not matches_movie_runtime(runtime, duration):
         return None

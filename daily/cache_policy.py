@@ -56,7 +56,7 @@ def lookup(row):
 
 
 def episode_metadata(title):
-    if isinstance(title,str) and title.strip():
+    if isinstance(title, str) and title.strip():
         return {'episodeTitle':title.strip()[:120]}
     return {}
 
@@ -111,7 +111,6 @@ def episode_selection(rows, excluded, now, details):
             continue
         item = episode(show,row['season'],row['episode'])
         info = details(f"/shows/{item['trakt']}/seasons/{item['season']}/episodes/{item['episode']}?extended=full")
-        item.update(episode_metadata(info.get('title')) or episode_metadata(row.get('episodeTitle')))
         item['aired'] = release(info.get('first_aired'), now)
         item.update(episode_metadata(info.get('title')) or episode_metadata(row.get('episodeTitle')))
         links[lookup(row)] = item['id']
@@ -131,7 +130,6 @@ def next_episode(show, detail, now):
         return None
     ids = dict(trakt=show['trakt'],imdb=show['imdb'],slug=show['slug'])
     item = episode(dict(ids=ids,title=show['name']),after['season'],after['number'])
-    item.update(episode_metadata(after.get('title')))
     item['aired'] = True
     item.update(episode_metadata(after.get('title')))
     return item
@@ -185,6 +183,11 @@ class State:
                     and self.signature(self.picture_file(identity)) == tuple(row['file'])):
                 return row['kind']
 
+    def playback_picture(self, identity, upscale):
+        kind = self.picture(identity)
+        if kind in ('hdr', 'uhd') or (kind == 'upscaled' and upscale):
+            return kind
+
     def discard_picture(self, identity):
         self.db.get('pictures', {}).pop(identity, None)
         try:
@@ -207,7 +210,7 @@ class State:
             self.persist()
             return True
 
-    def replace_uhd(self, identity, original, staged, verified):
+    def replace_uhd(self, identity, original, staged, verified, origin=None):
         """Publish a verified, single-copy upgrade without changing the title or its sidecars."""
         with self.lock, cache_subtitles.media_lock(self.media):
             if (not verified or self.signature(staged) != verified
@@ -219,6 +222,8 @@ class State:
                 return False
             os.replace(staged, self.file(identity))
             self.db.get('auto_uhd', {}).pop(identity, None)
+            self.db.setdefault('quality', {})[identity] = dict(
+                file=verified, height=2160, hdr=False, upscaled=True, **(origin or {}))
             if identity.startswith('m-'):
                 self.movie_checks[identity] = verified, self.db['items'][identity]['runtime']
             language = self.db.get('language_versions', {}).get(identity)
@@ -226,6 +231,44 @@ class State:
                 self.record_language(identity, verified, language[1])
             self.persist()
             return True
+
+    def quality(self, identity, kind='quality'):
+        """Return the checked picture of the current file, without a probe."""
+        path = self.file(identity) if kind == 'quality' else self.picture_file(identity)
+        row = self.db.get(kind, {}).get(identity)
+        if row and self.signature(path) == tuple(row['file']):
+            return {key: value for key, value in row.items() if key != 'file'}
+
+    def unchecked_quality(self):
+        with self.lock:
+            pending = []
+            for identity in self.db['items']:
+                if not self.ready(identity):
+                    continue
+                if not self.quality(identity):
+                    path = self.file(identity)
+                    pending.append((identity, 'quality', path, self.signature(path)))
+                if self.picture(identity) and not self.quality(identity, 'tv_quality'):
+                    path = self.picture_file(identity)
+                    pending.append((identity, 'tv_quality', path, self.signature(path)))
+            return pending
+
+    def record_quality(self, identity, kind, signature, found):
+        with self.lock:
+            path = self.file(identity) if kind == 'quality' else self.picture_file(identity)
+            if not signature or self.signature(path) != signature:
+                return
+            # Downloads are published at 1080p or less. A larger primary is always an upgrade.
+            upscaled = (found['height'] == 2160 if kind == 'quality'
+                        else self.picture(identity) == 'upscaled')
+            rows = self.db.setdefault(kind, {})
+            rows[identity] = dict(found, file=signature, **({'upscaled': True} if upscaled else {}))
+            self.db[kind] = {key: row for key, row in rows.items() if key in self.db['items']}
+            self.persist()
+
+    def is_dropped(self, identity):
+        return (identity.startswith('e-') and
+                int(identity.split('-',2)[1]) in self.db.get('dropped_shows',()))
 
     def ready(self, identity):
         if self.is_dropped(identity):
@@ -301,7 +344,7 @@ class State:
         for identity in tuple(self.db['retry']):
             if self.is_dropped(identity):
                 del self.db['retry'][identity]
-        suffixes={'.mp4', *('.'+code+'.vtt' for code in cache_subtitles.CODES)}
+        suffixes={'.mp4', '.tv.mp4', *('.'+code+'.vtt' for code in cache_subtitles.CODES)}
         identities=set()
         for path in self.media.glob('e-*'):
             identity, _, extension=path.name.partition('.')
@@ -520,6 +563,11 @@ class State:
 
     def follow_uhd_remux(self, identity, signature):
         """Under the publication lock, follow a verified video copy only if it was queued."""
+        checked = self.db.get('quality', {}).get(identity)
+        if signature and checked and tuple(checked['file']) == tuple(signature):
+            # The copied video keeps its upscaling history in the new container.
+            self.db['quality'][identity] = dict(checked, file=self.file_signature(identity))
+            self.persist()
         job = self.db.get('auto_uhd', {}).get(identity)
         if signature and job and job.get('source') == list(signature):
             self.db['auto_uhd'][identity] = dict(job, source=list(self.file_signature(identity)))
@@ -721,7 +769,7 @@ class State:
             return 'Source unavailable'
         return 'Queued'
 
-    def public(self):
+    def public(self, *, tv_picture=True, upscale=False):
         with self.lock:
             statuses = {}
             for identity, metadata in self.db['items'].items():
@@ -731,6 +779,10 @@ class State:
                 item = {'status':status,'pinned':identity in self.db['pins']}
                 item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
+                    if found := self.quality(identity):
+                        item['quality'] = found
+                    if tv_picture and self.playback_picture(identity, upscale):
+                        item['tvQuality'] = self.quality(identity, 'tv_quality')
                     video = self.file(identity)
                     item['subtitles'] = [code for code in cache_subtitles.CODES
                                          if cache_subtitles.sidecar(video,code).is_file()

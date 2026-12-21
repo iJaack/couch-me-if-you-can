@@ -3,6 +3,7 @@
 from fractions import Fraction
 import json
 import math
+import re
 import subprocess
 
 
@@ -218,6 +219,65 @@ def _upscale_dimensions(video):
     return max(2, 2 * round(540 * dar)), 1080
 
 
+def nominal_height(video):
+    """Name a picture by its delivery format, so a 1920x800 film counts as 1080p."""
+    sar = _rate((video.get('sample_aspect_ratio') or '1:1').replace(':', '/')) or 1
+    lines = max(video['height'], video['width'] * sar * 9 / 16)
+    # Encoders crop a few lines, for example 718 or 574.
+    return next((size for size in (480, 576, 720, 1080, 1440) if lines <= size * 1.02), 2160)
+
+
+def usable_source(video, audio, duration, size):
+    """Conservative video-only floors. Container bytes give an upper bound."""
+    if not math.isfinite(duration) or duration <= 0 or not size:
+        return False
+    height = nominal_height(video)
+    floor = (3_000_000 if height > 1080 else 1_500_000 if height == 1080
+             else 850_000 if height == 720 else 550_000)
+    if video.get('codec_name') in ('hevc', 'av1', 'vp9'):
+        floor *= .65
+    audio_rate = sum(max(0, _integer(a.get('bit_rate'))) for a in audio)
+    available = size * 8 / duration - audio_rate
+    rate = _integer(video.get('bit_rate'))
+    return (min(rate, available) if rate > 0 else available) >= floor
+
+
+def improves_detail(source, candidate, width, height, duration, interrupted):
+    """Compare equal-size central crops against ordinary bicubic playback."""
+    from cache_media import FFMPEG
+
+    def measure(path, seek, scale):
+        filters = [f'scale={width}:{height}:flags=bicubic'] if scale else []
+        filters += [f'crop={min(width, 960)}:{min(height, 540)}', 'blurdetect', 'blockdetect']
+        log = subprocess.run(
+            [FFMPEG, '-nostdin', '-hide_banner', '-nostats', '-ss', str(seek), '-i', str(path),
+             '-map', '0:v:0', '-vf', ','.join(filters), '-frames:v', '4', '-an', '-f', 'null', '-'],
+            capture_output=True, check=True, timeout=30).stderr
+        values = dict(re.findall(rb'(blur|block) mean: ([0-9.]+)', log))
+        return float(values.get(b'blur', 0)), float(values.get(b'block', 0))
+
+    gains = 0
+    for fraction in (.12, .5, .86):
+        if interrupted():
+            return False
+        reference, blocks = measure(source, duration * fraction, True)
+        result, artifacts = measure(candidate, duration * fraction, False)
+        if min(reference, blocks, result, artifacts) <= 0:
+            continue
+        if artifacts > blocks * 1.05 or result > reference * 1.05:
+            return False
+        gains += result < reference * .97
+    return gains >= 2
+
+
+def describe(video):
+    """Summarize a published picture for the details screens."""
+    if not video or not video.get('width') or not video.get('height'):
+        raise ValueError('Missing video stream')
+    return dict(height=nominal_height(video),
+                hdr=video.get('color_transfer') in ('smpte2084', 'arib-std-b67'))
+
+
 def make_tv_copy(source, destination, tracks, duration, max_bytes, interrupted, *,
                  upscale=False, allow_120=False, target_mbps=None):
     """Create and verify an alternate TV MP4. Return its picture kind on success."""
@@ -346,6 +406,8 @@ def make_tv_copy(source, destination, tracks, duration, max_bytes, interrupted, 
                 return None
         starts = {min(5, end / 4), max(0, end - 8)}
         success = all(decode_sample(destination, start, interrupted) for start in sorted(starts))
+        if success and kind == 'upscaled':
+            success = improves_detail(source, destination, out_width, out_height, duration, interrupted)
         return kind if success else None
     except (KeyError, OSError, ValueError, ZeroDivisionError, subprocess.SubprocessError):
         return None
