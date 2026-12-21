@@ -68,6 +68,7 @@ class Translation(LegacyFixture):
         self.assertEqual(rows['cache']['run'], ['Server/cache_server.py'])
         self.assertEqual(rows['daily']['times'], ['06:55', '07:00'])
         self.assertEqual(rows['daily']['every'], 1800)
+        self.assertIs(rows['daily']['runAtLoad'], False)
         self.assertEqual(rows['daily']['env'], {'PATH': '/opt/homebrew/bin:/usr/bin'})
         self.assertEqual(rows['feed']['watch'], '~/Library/Application Support/Letto/daily.json')
         self.assertTrue(rows['feed']['enabled'])
@@ -79,6 +80,18 @@ class Translation(LegacyFixture):
         self.assertEqual(rows['launcher-watch-back']['run'][-1],
                          '~/Library/Application Support/Couch Me If You Can/keys/back.key')
         json.dumps(server)
+
+    def test_startup_is_independent_of_interval(self):
+        agents = adopt.legacy_agents()
+        for label in (adopt.DAILY, adopt.FEED):
+            agent = adopt.load(agents[label])
+            del agent['StartInterval']
+            agent['RunAtLoad'] = True
+            agents[label].write_bytes(plistlib.dumps(agent))
+        rows = {row['name']: row for row in adopt.services(agents, set(agents))}
+        for name in ('daily', 'feed'):
+            self.assertNotIn('every', rows[name])
+            self.assertIs(rows[name]['runAtLoad'], True)
 
     def test_an_agent_running_other_code_stops_the_migration(self):
         self.agent('local.letto.cache', ProgramArguments=['/py', 'something_else.py'], WorkingDirectory='/d')

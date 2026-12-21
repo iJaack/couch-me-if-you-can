@@ -13,6 +13,7 @@ struct ServiceConfig: Decodable {
   var env: [String: String]?
   var umask: Int?
   var keepAlive: Bool?
+  var runAtLoad: Bool?
   var every: Int?
   var times: [String]?
   var watch: String?
@@ -179,17 +180,19 @@ func minutes(_ time: String) -> Int? {
   return parts[0] * 60 + parts[1]
 }
 
-var lastTick = Date()
+let startedAt = Date()
+var lastTick = startedAt
 var scheduler: DispatchSourceTimer?
 
 // Runs every 15 seconds. Starts due jobs once and never overlaps a job with itself.
-func tick() {
+func tick(starting: Bool = false) {
   let now = Date()
   let calendar = Calendar.current
   for service in services where service.scheduled && !service.running {
-    var due = false
+    // Older server.json files started interval jobs immediately.
+    var due = starting && (service.config.runAtLoad ?? (service.config.every != nil))
     if let every = service.config.every {
-      due = due || service.lastRun.map { now.timeIntervalSince($0) >= Double(every) } ?? true
+      due = due || now.timeIntervalSince(service.lastRun ?? startedAt) >= Double(every)
     }
     for time in service.config.times ?? [] {
       guard let mark = minutes(time) else { continue }
@@ -204,8 +207,8 @@ func tick() {
       }
     }
     if due { spawn(service) }
-    if let every = service.config.every, let last = service.lastRun {
-      service.next = last.addingTimeInterval(Double(every))
+    if let every = service.config.every {
+      service.next = (service.lastRun ?? startedAt).addingTimeInterval(Double(every))
     }
   }
   lastTick = now
@@ -300,11 +303,10 @@ interrupt.resume()
 queue.async {
   note("starting \(services.count) services from \(resources.path)")
   for service in services where !service.scheduled { spawn(service) }
-  // Scheduled jobs also run once at start, as their launchd agents did.
-  for service in services where service.scheduled && service.config.every != nil { spawn(service) }
+  tick(starting: true)
   let timer = DispatchSource.makeTimerSource(queue: queue)
   timer.schedule(deadline: .now() + 15, repeating: 15)
-  timer.setEventHandler(handler: tick)
+  timer.setEventHandler { tick() }
   timer.resume()
   scheduler = timer
 }

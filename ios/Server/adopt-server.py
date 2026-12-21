@@ -112,7 +112,8 @@ def services(agents, loaded):
 
     daily = load(agents[DAILY])
     script(daily['ProgramArguments'], 'mini_job.py')
-    entry = dict(name='daily', run=['Server/mini_job.py'], cwd=home_path(daily['WorkingDirectory']))
+    entry = dict(name='daily', run=['Server/mini_job.py'], cwd=home_path(daily['WorkingDirectory']),
+                 runAtLoad=daily.get('RunAtLoad', False))
     if daily.get('EnvironmentVariables'):
         entry['env'] = daily['EnvironmentVariables']
     if daily.get('StartInterval'):
@@ -130,7 +131,8 @@ def services(agents, loaded):
             raise ValueError('Review the feed schedule before migrating.')
         if not (feed.get('StartInterval') or feed.get('WatchPaths')):
             raise ValueError('The feed agent has no supported schedule.')
-        entry = dict(name='feed', run=['Server/deliver_feed.py'], cwd=home_path(feed['WorkingDirectory']))
+        entry = dict(name='feed', run=['Server/deliver_feed.py'], cwd=home_path(feed['WorkingDirectory']),
+                     runAtLoad=feed.get('RunAtLoad', False))
         if feed.get('EnvironmentVariables'):
             entry['env'] = feed['EnvironmentVariables']
         if feed.get('StartInterval'):
