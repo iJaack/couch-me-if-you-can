@@ -503,6 +503,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   line-height: 1.4;
 }
 #viewer .youtubeRail .pager { margin-right: 230px; }
+#viewer .youtubeRail .pager[hidden] { display: none; }
 #viewer .youtubeHome {
   position: absolute;
   top: 8px;
@@ -517,3 +518,39 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .youtubeStatus { margin: 20px; font-size: 25px; color: #f0dfda; }
 #viewer .youtubeRail .showCard { height: 224px; }
 #viewer .youtubeRail .cardArtwork { flex: 0 0 125px; }
+
+#viewer.youtubePair .shelf { top: 435px; height: 610px; }
+#viewer.youtubePair .youtubeRail { height: 304px; }
+#viewer.youtubePair .hero { top: 155px; }
+#viewer.youtubePair .hero h1 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.02;
+  max-height: 120px;
+}
+#viewer.youtubePair .heroButtons { margin-top: 12px; }
+#viewer.youtubePair .hero .blurb { font-size: 23px; line-height: 27px; margin: 4px 0; }
+#viewer .youtubeTopicLabel {
+  margin-left: 20px;
+  color: #b6bbc7;
+  font-size: 21px;
+  vertical-align: 3px;
+}
+#viewer .youtubeDuration {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: white;
+  background: #101015e6;
+  font-size: 16px;
+}
+#viewer .topicsDialog > div { width: 1030px; }
+#viewer .topicChoices { display: flex; flex-wrap: wrap; margin: -7px; }
+#viewer .topicChoices button { flex: 0 0 calc(33.333% - 14px); margin: 7px; min-height: 76px; }
+#viewer .topicChoices button[aria-pressed="true"] { box-shadow: inset 0 0 0 4px #dfaf81; }
+#viewer .topicChoices button[aria-pressed="true"]::before { content: '✓ '; }
+#viewer .topicActions { display: flex; justify-content: flex-end; margin-top: 32px; }
+#viewer .topicActions button { margin: 0 0 0 14px; }

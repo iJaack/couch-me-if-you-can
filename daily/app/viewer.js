@@ -8,29 +8,75 @@ window.createViewer = function (api) {
   var config = window.CONFIG || {};
   var section = 'home', heroRow = -1, dialog, dialogOpener;
   var trakt=window.lettoTrakt, dialogBack;
-  var youtubeShelf='From Your Subscriptions', youtubeApp='youtube.leanback.v4';
+  var youtubeShelf='From Your Subscriptions', forYouShelf='For You', youtubeApp='youtube.leanback.v4';
+  var topics={travel:'Travel',coffee:'Coffee',design:'Design',tech:'Tech',cooking:'Cooking',photography:'Photography'};
+  var topicIDs=Object.keys(topics), selectedTopics=window.lettoCache.youtubeTopics();
+  var discovery=null, discoveryRetry=0, discoveryRequest=0;
+  var topicOpener=0;
+  function syncTopics(){
+    var latest=window.lettoCache.youtubeTopics();
+    if(latest.join(',')===selectedTopics.join(','))return;
+    selectedTopics=latest;discovery=null;discoveryRetry=0;discoveryRequest++;
+  }
+  function isYouTubeShelf(name){return name===youtubeShelf||name===forYouShelf;}
+  function isYouTubeAction(item){return item.youtubeHome||item.youtubeTopics;}
+  function shelfCount(shelf){return shelf.items.length-(isYouTubeShelf(shelf.name)?1:0);}
   function youtubeDisplayText(text){
     // Older TV fonts lack Mathematical Alphanumeric Symbols used as styled letters.
     return text.replace(/\uD835[\uDC00-\uDFFF]/g,function(character){return character.normalize('NFKC');});
   }
-  function catalogue(){
-    var titles=trakt.shelves(feed.library(),section==='library');
-    var youtube=section==='home'&&window.lettoCache.subscriptions();
-    if(!youtube)return titles;
-    var videos=(Array.isArray(youtube.videos)?youtube.videos:[]).filter(function(video){
+  function youtubeItems(data,collection){
+    return (data&&Array.isArray(data.videos)?data.videos:[]).filter(function(video){
       return video&&typeof video.id==='string'&&/^[A-Za-z0-9_-]{11}$/.test(video.id)&&
         typeof video.title==='string'&&typeof video.channel==='string';
     }).map(function(video){
-      return {youtubeID:video.id,collection:youtubeShelf,app:youtubeApp,name:youtubeDisplayText(video.title),source:'YouTube',
+      return {youtubeID:video.id,collection:collection,app:youtubeApp,name:youtubeDisplayText(video.title),source:'YouTube',
         episode:youtubeDisplayText(video.channel),art:'https://i.ytimg.com/vi/'+video.id+'/mqdefault.jpg',
+        duration:typeof video.duration==='string'&&/^([0-9]{1,3}:)?[0-9]{1,2}:[0-9]{2}$/.test(video.duration)?video.duration:'',
         params:{contentTarget:'https://www.youtube.com/tv?v='+video.id}};
     });
+  }
+  function forYouItems(youtube){
+    var online=youtube.status!=='disconnected'&&(youtube.status!=='unavailable'||youtube.linked===true);
+    var videos=online?youtubeItems(discovery,forYouShelf):[];
+    var message=youtube.status==='disconnected'?'Connect YouTube on your iPhone to see videos here.':
+      !selectedTopics.length?'Choose topics to see videos here.':
+      !online||discovery&&discovery.status==='unavailable'?'YouTube recommendations are temporarily unavailable.':
+      discovery&&discovery.status==='disconnected'?'Connect YouTube on your iPhone to see videos here.':
+      !discovery?'Finding videos for your topics…':videos.length?'':'No videos found for these topics yet.';
+    return videos.concat({youtubeTopics:true,collection:forYouShelf,name:'Edit topics',source:'YouTube',
+      color:'#330d16',description:message,topicLabel:selectedTopics.map(function(id){return topics[id];}).join(', ')});
+  }
+  function catalogue(){
+    var titles=trakt.shelves(feed.library(),section==='library');
+    var youtube=section==='home'&&window.lettoCache.subscriptions();
+    if(!youtube){
+      return section==='home'&&window.lettoCache.hasYoutubeTopics()?
+        titles.concat(forYouItems({status:'unavailable'})):titles;
+    }
+    var videos=youtubeItems(youtube,youtubeShelf);
     var message=youtube.status==='disconnected'?'Connect YouTube on your iPhone to see your subscriptions here.':
       youtube.status==='loading'?'Loading your subscriptions…':
       youtube.status==='unavailable'?'YouTube subscriptions are temporarily unavailable.':
       videos.length?'':'New uploads from your subscriptions will appear here.';
-    return titles.concat(videos,[{youtubeHome:true,collection:youtubeShelf,app:youtubeApp,
+    return titles.concat(forYouItems(youtube),videos,[{youtubeHome:true,collection:youtubeShelf,app:youtubeApp,
       name:'YouTube Home',source:'YouTube',color:'#330d16',description:message}]);
+  }
+  function refreshDiscovery(){
+    var youtube=window.lettoCache.subscriptions();
+    if(!youtube||youtube.status==='disconnected'){
+      if(discoveryRetry){discovery=null;discoveryRetry=0;discoveryRequest++;}
+      return;
+    }
+    if(!selectedTopics.length||youtube.status==='unavailable'&&!youtube.linked||Date.now()<discoveryRetry)return;
+    var stamp=++discoveryRequest;
+    discoveryRetry=Date.now()+60000;
+    window.lettoCache.youtubeForYou(selectedTopics,function(data){
+      if(stamp!==discoveryRequest)return;
+      discovery=data||{status:'unavailable'};
+      discoveryRetry=Date.now()+(discovery.status==='ready'?15*60000:60000);
+      setTimeout(function(){cacheUpdate(true);},0);
+    });
   }
   var views={}, history=[], dockFocus={}, contentFocus={};
   host.id = 'viewer';
@@ -78,6 +124,7 @@ window.createViewer = function (api) {
     mode=next;
     rows=[];
     host.dataset.mode=next;
+    host.classList.remove('youtubePair');
     host.hidden=next==='grid';
     host.innerHTML=content;
     clock();
@@ -110,8 +157,10 @@ window.createViewer = function (api) {
       page=y-1;selected=x;
       var shelf=shelves[page];
       shelf.cursor=x;
-      if(x<shelf.left)shelf.left=x;
-      if(!shelf.items[x].youtubeHome&&x>=shelf.left+size)shelf.left=x-size+1;
+      if(!isYouTubeAction(shelf.items[x])){
+        if(x<shelf.left)shelf.left=x;
+        if(x>=shelf.left+size)shelf.left=x-size+1;
+      }
       if(page<first)first=page;
       if(section==='library'||page>first)first=page;
       paint();feature();
@@ -151,7 +200,7 @@ window.createViewer = function (api) {
       var saved=anchor.shelves.find(function(state){return state.name===s.name;});
       if(!saved)return;
       s.cursor=Math.min(saved.cursor,s.items.length-1);
-      s.left=Math.min(saved.left,Math.max(0,s.items.length-size));
+      s.left=Math.min(saved.left,Math.max(0,shelfCount(s)-size));
     });
   }
   function render(next,anchor,exact){
@@ -246,16 +295,16 @@ window.createViewer = function (api) {
     var name=hero.title;
     var heading=event?event.name:item.name;
     setText(name,heading);
-    name.style.fontSize=(heading.length>35?52:heading.length>25?64:76)+'px';
+    name.style.fontSize=(host.classList.contains('youtubePair')?58:heading.length>35?52:heading.length>25?64:76)+'px';
     var mark=host.querySelector('.saveAction');
     if(mark){
       mark.hidden=!trakt.key(item);
       mark.setAttribute('aria-pressed',String(trakt.saved(item)));
       mark.setAttribute('aria-label',trakt.saved(item)?'Remove from Watchlist':'Add to Watchlist');
     }
-    hero.resume.setAttribute('aria-label',(item.progress?'Resume ':'Play ')+item.name);
+    hero.resume.setAttribute('aria-label',item.youtubeTopics?'Edit topics':(item.progress?'Resume ':'Play ')+item.name);
     hero.action.hidden=!!item.progress;
-    setText(hero.remaining,item.youtubeID||item.youtubeHome?'Open in YouTube':item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
+    setText(hero.remaining,item.youtubeTopics?'Edit topics':item.youtubeID||item.youtubeHome?'Open in YouTube':item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
     if(item.progress){
       var minutes=Math.ceil((item.progress.duration-item.progress.position)/60);
       setText(hero.remaining,'Resume · '+minutes+' min left');
@@ -324,36 +373,42 @@ window.createViewer = function (api) {
     return cache?cache.status:(t.badge||'');
   }
   function card(t){
+    if(t.youtubeTopics)return '<button type="button" class="youtubeHome topicEditor">Edit topics</button>';
     if(t.youtubeHome)return '<button type="button" class="youtubeHome">YouTube Home ↗</button>';
     var badge=cacheBadge(t);
     var percent=t.progress?100*t.progress.position/t.progress.duration:0;
     var progress=t.progress?'<span class="resumeTrack" aria-hidden="true"><b style="width:'+percent.toFixed(2)+'%"></b></span>':'';
     return '<button class="showCard'+(progress?' inProgress':'')+(t.youtubeID?' youtubeVideo':'')+'">'+
       '<span class="cardArtwork"><span class="releaseTag cacheFlag"'+(badge?'':' hidden')+'>'+safeText(badge||'')+'</span>'+
+      (t.duration?'<span class="youtubeDuration">'+safeText(t.duration)+'</span>':'')+
       (t.number?'<span class="live">● Live</span><span class="station">'+safeText(t.name)+'</span>':'')+
       '</span><span class="cardText"><span class="label">'+safeText(t.name)+'</span>'+
       '<small>'+safeText(t.episode||t.source)+'</small>'+progress+'</span></button>';
   }
   function paint(){
-    if(stackIndex!==first){
-      stack.style.transform='translate3d(0,'+(-first*railHeight())+'px,0)';
-      stackIndex=first;
+    var pair=shelves[page].name===forYouShelf?page:shelves[page].name===youtubeShelf?page-1:-1;
+    var paired=pair>=0&&shelves[pair].name===forYouShelf&&shelves[pair+1]&&shelves[pair+1].name===youtubeShelf;
+    var start=paired?pair:first;
+    host.classList.toggle('youtubePair',!!paired);
+    if(stackIndex!==start){
+      stack.style.transform='translate3d(0,'+(-start*railHeight())+'px,0)';
+      stackIndex=start;
     }
-    for(var i=first;i<Math.min(shelves.length,first+3);i++){
+    for(var i=start;i<Math.min(shelves.length,start+3);i++){
       var s=shelves[i];
       if(s.current!==(i===page)){
         s.current=i===page;
         s.heading.classList.toggle('current',s.current);
       }
       if(s.shown!==s.cursor){
-        s.count.textContent=(s.cursor+1)+' / '+s.items.length;
+        s.count.textContent=Math.min(s.cursor+1,shelfCount(s))+' / '+shelfCount(s);
         s.shown=s.cursor;
       }
       if(s.offset===s.left)continue;
       s.offset=s.left;
-      if(s.items.length>size || s.name===youtubeShelf)s.track.style.transform='translate3d('+(-s.left*cardPitch())+'px,0,0)';
+      if(s.items.length>size || isYouTubeShelf(s.name))s.track.style.transform='translate3d('+(-s.left*cardPitch())+'px,0,0)';
       s.prev.disabled=s.left===0;
-      s.next.disabled=s.left+size>=s.items.length-(s.name===youtubeShelf?1:0);
+      s.next.disabled=s.left+size>=shelfCount(s);
       for(var j=Math.max(0,s.left-2);j<Math.min(s.items.length,s.left+size+2);j++){
         var button=rows[i+1][j];
         if(!button.painted){
@@ -369,7 +424,7 @@ window.createViewer = function (api) {
   }
   function jump(i,delta){
     var s=shelves[i];
-    if(delta)s.left=Math.max(0,Math.min(s.items.length-size-(s.name===youtubeShelf?1:0),s.left+size*delta));
+    if(delta)s.left=Math.max(0,Math.min(shelfCount(s)-size,s.left+size*delta));
     focus(i+1,delta?s.left:s.cursor);
   }
   function currentItem(){return shelves[page]&&shelves[page].items[selected];}
@@ -416,7 +471,7 @@ window.createViewer = function (api) {
       button.onfocus=function(){
         var previous=body.querySelector('.active');
         if(previous)previous.classList.remove('active');
-        button.classList.add('active');
+        this.classList.add('active');
       };
       body.appendChild(button);
       if(!i)button.classList.add('active');
@@ -425,12 +480,68 @@ window.createViewer = function (api) {
     host.appendChild(dialog);
     dialog.querySelector('button').focus();
   }
+  function editTopics(){
+    var pending=selectedTopics.slice(), saving=false;
+    var instructions='Choose the topics you want to see in For You.';
+    function cancel(){
+      if(!saving)closeDialog();
+    }
+    function toggle(){
+      if(saving)return;
+      var id=this.dataset.topic;
+      var index=pending.indexOf(id);
+      if(index<0)pending.push(id);
+      else pending.splice(index,1);
+      this.setAttribute('aria-pressed',String(index<0));
+    }
+    function done(){
+      if(saving)return;
+      var chosen=topicIDs.filter(function(id){return pending.indexOf(id)>=0;});
+      saving=true;
+      copy.textContent='Saving topics…';
+      confirm.setAttribute('aria-disabled','true');
+      window.lettoCache.saveYoutubeTopics(chosen,function(ok){
+        syncTopics();
+        if(dialog!==editor)return;
+        saving=false;
+        confirm.removeAttribute('aria-disabled');
+        if(ok)closeDialog();
+        else copy.textContent='Couldn’t save topics. Press Done to try again.';
+      });
+    }
+    var actions=topicIDs.map(function(id){return [topics[id],toggle];});
+    showDialog('Edit topics',instructions,actions,cancel);
+    var editor=dialog;
+    editor.classList.add('topicsDialog');
+    var body=editor.firstChild, buttons=body.querySelectorAll('button'), choices=document.createElement('div');
+    var copy=body.querySelector('p');
+    copy.setAttribute('aria-live','polite');
+    var footer=document.createElement('div'), confirm=document.createElement('button');
+    choices.className='topicChoices';
+    footer.className='topicActions';
+    topicIDs.forEach(function(id,index){
+      var button=buttons[index];
+      button.dataset.topic=id;
+      button.setAttribute('aria-pressed',String(pending.indexOf(id)>=0));
+      choices.appendChild(button);
+    });
+    footer.appendChild(buttons[topicIDs.length]);
+    confirm.type='button';
+    confirm.textContent='Done';
+    confirm.onclick=done;
+    confirm.onfocus=buttons[0].onfocus;
+    footer.appendChild(confirm);
+    body.appendChild(choices);
+    body.appendChild(footer);
+    confirm.focus();
+  }
   function provider(item){
     if(item.app)api.launch(item.app,item.name,item.params,item.series,item.up);
     else dockActions()[3]();
   }
   function play(item,recovery){
     if(!item)return;
+    if(item.youtubeTopics){editTopics();return;}
     if(item.youtubeID||item.youtubeHome){provider(item);return;}
     if(item.traktOnly&&!item.app&&!window.lettoCache.info(item)){details(item);return;}
     var cache=window.lettoCache;
@@ -544,10 +655,11 @@ window.createViewer = function (api) {
       return '<button type="button" class="libraryIcon '+(kind||'')+'" aria-label="'+label+'">'+window.lettoIcon(icon)+'</button>';
     }
     var html=shelves.map(function(s,i){
-      if(s.name===youtubeShelf){
+      if(isYouTubeShelf(s.name)){
         var home=s.items[s.items.length-1], items=s.items.slice(0,-1);
         return '<section class="rail youtubeRail" id="rail'+i+'"><h3>'+
-          '<button class="heading"><span aria-hidden="true">▶</span>'+youtubeShelf+'</button>'+
+          '<button class="heading"><span aria-hidden="true">▶</span>'+safeText(s.name)+'</button>'+
+          (home.topicLabel?'<small class="youtubeTopicLabel">Based on your topics · '+safeText(home.topicLabel)+'</small>':'')+
           '<span class="pager"'+(items.length>size?'':' hidden')+'><button class="prev" aria-label="Previous videos">‹</button>'+
           '<span class="count"></span><button class="next" aria-label="More videos">›</button></span></h3>'+
           (home.description?'<p class="youtubeStatus">'+safeText(home.description)+'</p>':'')+
@@ -626,6 +738,7 @@ window.createViewer = function (api) {
     guideTimer=setInterval(guide,60000);
   }
   function cacheUpdate(fromFeed){
+    syncTopics();
     updateConnection();
     if(mode!=='cinema'||dialog||document.querySelector('#lettoLocalPlayer'))return;
     var revision=window.lettoCache.feed();
@@ -633,13 +746,14 @@ window.createViewer = function (api) {
       loadingFeed=revision;
       feed.load(function(){deliveredFeed=revision;loadingFeed=null;cacheUpdate(true);},function(){loadingFeed=null;});
     }
+    if(section==='home')refreshDiscovery();
     var anchor=snapshot(), fresh=catalogue();
     var same=fresh.length===library.length&&fresh.every(function(t,i){
       var previous=library[i];
       return t.youtubeID===previous.youtubeID&&t.historyId===previous.historyId&&t.activityId===previous.activityId&&t.name===previous.name&&t.app===previous.app&&t.cacheId===previous.cacheId&&t.cacheLookup===previous.cacheLookup&&
         t.up===previous.up&&sameProgress(t.progress,previous.progress)&&
         t.collection===previous.collection&&t.episode===previous.episode&&t.episodeTitle===previous.episodeTitle&&t.art===previous.art&&
-        t.description===previous.description&&t.badge===previous.badge&&
+        t.description===previous.description&&t.topicLabel===previous.topicLabel&&t.duration===previous.duration&&t.badge===previous.badge&&
         (!t.up||JSON.stringify(t.params)===JSON.stringify(previous.params));
     });
     if(!same){
@@ -735,7 +849,12 @@ window.createViewer = function (api) {
       if(k===27||k===461)(dialogBack||closeDialog)();
       else {
         current.classList.remove('active');
-        var next=buttons[Math.max(0,Math.min(buttons.length-1,index+(k===37||k===38?-1:1)))];
+        var destination=index+(k===37||k===38?-1:1);
+        if(dialog.classList.contains('topicsDialog')&&(k===38||k===40)){
+          if(k===38)destination=index<3?index:index<6?index-3:index===6?3:5;
+          else destination=index<3?index+3:index<6?(index===3?6:7):index;
+        }
+        var next=buttons[Math.max(0,Math.min(buttons.length-1,destination))];
         next.classList.add('active');
         next.focus();
       }
@@ -753,6 +872,11 @@ window.createViewer = function (api) {
       if(y===heroRow)return k===38?focus(0,tab):focus(page+1,selected);
       if(k===38&&section==='home'&&y===1)return focus(heroRow,0);
       if(k===38&&y===1)return focus(0,tab);
+      if(shelves[y-1]&&shelves[y-1].name===forYouShelf){
+        var last=shelves[y-1].items.length-1;
+        if(k===38&&x<last){topicOpener=x;return focus(y,last);}
+        if(k===40&&x===last&&last>0)return focus(y,Math.min(topicOpener,last-1));
+      }
       var dest=y+(k===38?-1:1);
       if(dest>=1&&dest<=shelves.length)focus(dest,shelves[dest-1].cursor);
       return;

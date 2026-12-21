@@ -7,8 +7,55 @@ window.lettoCache = (function () {
   var receiptKey='letto.completed.v1';
   var pendingCheckpoints={}, sendingCheckpoint={}, sendingSeed={};
   var checkpointKey='letto.checkpoints.v1';
+  var topicsKey='letto.youtube.topics.v1', sharedTopicsKey='letto.youtube.shared-topics.v1';
+  var topicIDs=['travel','coffee','design','tech','cooking','photography'];
+  var localTopics=[], sharedTopics=null, topicMode='', topicWrites=0;
   try {pending=JSON.parse(localStorage.getItem(receiptKey))||{};} catch(ignore){}
   try {pendingCheckpoints=JSON.parse(localStorage.getItem(checkpointKey))||{};} catch(ignore){}
+  try {
+    var saved=JSON.parse(localStorage.getItem(topicsKey));
+    if(Array.isArray(saved))localTopics=topicIDs.filter(function(id){return saved.indexOf(id)>=0;});
+    saved=JSON.parse(localStorage.getItem(sharedTopicsKey));
+    if(validSharedTopics(saved))sharedTopics=saved;
+  } catch(ignore){}
+  function validSharedTopics(data){
+    return data&&Number.isSafeInteger(data.revision)&&data.revision>0&&Array.isArray(data.topics)&&
+      data.topics.length<=topicIDs.length&&data.topics.every(function(id,index){
+        return topicIDs.indexOf(id)>=0&&data.topics.indexOf(id)===index;
+      });
+  }
+  function rememberLocalTopics(topics){
+    localTopics=topics.slice();
+    try {localStorage.setItem(topicsKey,JSON.stringify(localTopics));} catch(ignore){}
+  }
+  function acceptSharedTopics(data){
+    if(!validSharedTopics(data)||sharedTopics&&data.revision<=sharedTopics.revision)return;
+    sharedTopics=data;
+    try {localStorage.setItem(sharedTopicsKey,JSON.stringify(data));} catch(ignore){}
+    // Keep the legacy key usable by the previous TV package during rollback.
+    rememberLocalTopics(data.topics);
+  }
+  function youtubeTopics(){
+    return (sharedTopics&&topicMode!=='local'?sharedTopics.topics:localTopics).slice();
+  }
+  function saveYoutubeTopics(topics,done){
+    if(reachable&&topicMode==='local'){
+      rememberLocalTopics(topics);
+      done(true);
+      return;
+    }
+    var target=endpoint;
+    request('POST','youtube/topics',{topics:topics},function(data){
+      if(endpoint!==target||!validSharedTopics(data)||data.topics.join(',')!==topics.join(',')){
+        done(false);
+        return;
+      }
+      topicWrites++;
+      topicMode='shared';
+      acceptSharedTopics(data);
+      done(true);
+    });
+  }
   function address(value) {
     return typeof value==='string' && /^http:\/\/(?:10\.[0-9.]+|192\.168\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+):19187\/[a-f0-9]{48}$/.test(value);
   }
@@ -17,7 +64,7 @@ window.lettoCache = (function () {
     var xhr=new XMLHttpRequest();
     try {
       xhr.open(method,endpoint+'/api/'+path,true);
-      xhr.timeout=path.indexOf('search?')===0?45000:1800;
+      xhr.timeout=/^(search|youtube\/for-you)\?/.test(path)?45000:1800;
       xhr.onload=function() {
         var parsed=null;
         if(xhr.status===200 && xhr.responseText.length<(path==='trakt'?12000000:600000)){
@@ -32,13 +79,21 @@ window.lettoCache = (function () {
   }
   function refresh() {
     if(!endpoint||polling||document.hidden)return;
-    var stamp=++generation;
+    var stamp=++generation, topicStamp=topicWrites;
     polling=true;
     request('GET','state',null,function(data){
       if(stamp!==generation)return;
       polling=false;
       reachable=!!(data&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
-      if(reachable)view=data;
+      if(reachable){
+        view=data;
+        if(Object.prototype.hasOwnProperty.call(data,'youtubeTopics')){
+          topicMode='shared';
+          acceptSharedTopics(data.youtubeTopics);
+        }else if(topicStamp===topicWrites){
+          topicMode='local';
+        }
+      }
       if(listener)listener();
       window.dispatchEvent(new Event('letto-cache-state'));
       if(reachable){
@@ -55,7 +110,7 @@ window.lettoCache = (function () {
     var target=address(value)?value:'';
     if(target===endpoint)return;
     if(window.lettoTrakt)window.lettoTrakt.reset();
-    endpoint=target;polling=false;reachable=false;view=null;generation++;
+    endpoint=target;polling=false;reachable=false;view=null;topicMode='';generation++;
     refresh();
   }
   function cardId(item) {
@@ -242,6 +297,11 @@ window.lettoCache = (function () {
   return {configure:configure,refresh:refresh,info:info,pin:pin,play:play,cards:cards,
     cardId:cardId,progress:progress,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
+    youtubeTopics:youtubeTopics,saveYoutubeTopics:saveYoutubeTopics,
+    hasYoutubeTopics:function(){return !!sharedTopics||localTopics.length>0;},
+    youtubeForYou:function(topics,done){
+      request('GET','youtube/for-you?topics='+encodeURIComponent(topics.join(',')),null,done);
+    },
     subscriptions:function(){return view&&view.youtube?(reachable?view.youtube:{status:"unavailable",videos:[]}):null;},
     corner:function(){return reachable&&view&&view.corner===true?endpoint:'';},
     connection:function(){return endpoint?(reachable?'Mini connected':view?'Mini offline':'Connecting to Mini'):'';},

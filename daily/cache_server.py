@@ -30,6 +30,7 @@ import discover
 import trakt_api
 import trakt_sync
 from stremio_sources import torrentio_endpoint
+from youtube_discovery import Discovery, TopicPreferences, TOPICS
 
 
 ROOT = Path(__file__).resolve().parent
@@ -48,6 +49,7 @@ AUTO_UHD_BYTES_PER_SECOND = 770_000  # Combined video, copied audio and containe
 class Service:
     def __init__(self, base, config):
         self.base = base
+        self.youtube_discovery = Discovery(base)
         self.lan = config['lan']
         self.clients = config['clients']
         self.token = config['token']
@@ -76,6 +78,7 @@ class Service:
             if path.is_symlink():
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
+        self.youtube_topics = TopicPreferences(self.directory/'youtube-topics.json')
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
         self.failed_sources = cache_media.FailedSources(self.directory/'failed-sources.sqlite3')
         self.state = policy.State(self.directory/'state.json',self.media)
@@ -655,6 +658,7 @@ class Service:
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
                     data['corner']=True
+                    data['youtubeTopics']=service.youtube_topics.snapshot()
                     subscriptions=policy.load(service.base/'youtube-feed.json',{})
                     if subscriptions.get('status') not in (None,'unconfigured'):
                         if subscriptions.get('videos') and subscriptions.get('updated',0)<time.time()-86400:
@@ -669,6 +673,13 @@ class Service:
                         self.reply(200,frame,'image/jpeg')
                     else:
                         self.reply(503)
+                elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/youtube/for-you':
+                    queries=parse_qs(urlsplit(self.path).query).get('topics',[])
+                    topics=queries[0].split(',') if len(queries)==1 else []
+                    if not topics or len(topics)!=len(set(topics)) or any(topic not in TOPICS for topic in topics):
+                        self.reply(400)
+                        return
+                    self.reply(200,service.youtube_discovery.feed(topics))
                 elif len(self.path)<=2048 and urlsplit(self.path).path==service.prefix+'/api/search':
                     params=parse_qs(urlsplit(self.path).query)
                     query=' '.join(params.get('q',[''])[0].split())
@@ -685,7 +696,8 @@ class Service:
                     service.home()
                     self.reply(200,{'ok':True})
                     return
-                if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt'):
+                if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt',
+                                     service.prefix+'/api/youtube/topics'):
                     self.reply(404)
                     return
                 try:
@@ -694,6 +706,14 @@ class Service:
                         raise ValueError('Invalid payload')
                     self.connection.settimeout(4)
                     event=json.loads(self.rfile.read(size))
+                    if self.path==service.prefix+'/api/youtube/topics':
+                        try:
+                            topics=service.youtube_topics.save(event)
+                        except OSError:
+                            self.reply(503)
+                        else:
+                            self.reply(200,topics)
+                        return
                     if self.path==service.prefix+'/api/trakt':
                         self.reply(200,service.activity.accept(event))
                         return

@@ -85,7 +85,7 @@ The included companion adds optional byte counts for ready videos and distinguis
 
 Open the Mac app on the cache host and choose **Open Server Dashboard** in Settings. It shows the live queue, current download or conversion, recent cached items, and the media-cache space in use. A waiting item with a scheduled retry can be sent back to the worker queue with **Retry now**.
 
-The dashboard uses an owner-only Unix socket beside the cache state. Install `daily/cache_server.py`, `daily/cache_media.py`, and `daily/cache_dashboard.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
+The dashboard uses an owner-only Unix socket beside the cache state. Install `daily/cache_server.py`, `daily/cache_media.py`, `daily/cache_dashboard.py`, and `daily/youtube_discovery.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
 
 ## Search and Discover
 

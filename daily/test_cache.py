@@ -2,7 +2,7 @@ import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
-from http.server import HTTPServer
+from http.server import HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -79,6 +79,66 @@ class MediaCache(unittest.TestCase):
                     self.assertIsNone(svc.state.task())
                     self.now = deadline
                     self.assertEqual(svc.state.task()['id'], item['id'])
+
+    def test_shared_youtube_topics_routes_and_storage(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        config=dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48)
+        svc=Service(self.root,config)
+        self.addCleanup(svc.search_pool.shutdown)
+        path=svc.prefix+'/api/youtube/topics'
+        state=svc.prefix+'/api/state'
+
+        with ThreadingHTTPServer(('127.0.0.1',0),svc.handler()) as http:
+            worker=threading.Thread(target=http.serve_forever)
+            worker.start()
+
+            def request(method, url, payload=None):
+                client=HTTPConnection('127.0.0.1',http.server_port,timeout=2)
+                try:
+                    client.request(method,url,payload)
+                    reply=client.getresponse()
+                    body=reply.read()
+                    return reply.status,json.loads(body) if body else None
+                finally:
+                    client.close()
+
+            try:
+                virgin={'revision':0,'topics':None}
+                self.assertEqual(request('GET',state)[1]['youtubeTopics'],virgin)
+                self.assertEqual(request('POST','/'+'b'*48+'/api/youtube/topics','{"topics":[]}')[0],404)
+                self.assertEqual(request('GET',path)[0],404)
+                invalid=[None,{}, {'topics':'coffee'}, {'topics':['coffee','coffee']},
+                         {'topics':['unknown']}, {'topics':[{}]}, {'topics':[], 'extra':True}]
+                for payload in invalid:
+                    with self.subTest(payload=payload):
+                        self.assertEqual(request('POST',path,json.dumps(payload))[0],400)
+                self.assertEqual(request('POST',path,'{')[0],400)
+                self.assertEqual(request('POST',path,' '*2049)[0],400)
+                self.assertEqual(request('GET',state)[1]['youtubeTopics'],virgin)
+                self.assertFalse(svc.youtube_topics.path.exists())
+
+                with ThreadPoolExecutor(max_workers=2) as writers:
+                    results=list(writers.map(lambda payload:request('POST',path,json.dumps(payload)),
+                                             [{'topics':['coffee','travel']},{'topics':['design']}]))
+                self.assertEqual([status for status,_ in results],[200,200])
+                self.assertEqual(sorted(body['revision'] for _,body in results),[1,2])
+                self.assertEqual(results[0][1]['topics'],['travel','coffee'])
+                latest=max((body for _,body in results),key=lambda body:body['revision'])
+                self.assertEqual(request('GET',state)[1]['youtubeTopics'],latest)
+                with patch('youtube_discovery.policy.save',side_effect=OSError('fixture write failure')):
+                    self.assertEqual(request('POST',path,'{"topics":[]}')[0],503)
+                    self.assertEqual(request('GET',state)[1]['youtubeTopics'],latest)
+                self.assertEqual(json.loads(svc.youtube_topics.path.read_text()),latest)
+
+                cleared={'revision':3,'topics':[]}
+                self.assertEqual(request('POST',path,'{"topics":[]}'),(200,cleared))
+                self.assertEqual(request('GET',state)[1]['youtubeTopics'],cleared)
+                restarted=Service(self.root,config)
+                self.addCleanup(restarted.search_pool.shutdown)
+                self.assertEqual(restarted.youtube_topics.snapshot(),cleared)
+            finally:
+                http.shutdown()
+                worker.join()
 
     def test_room_name_comes_from_private_mapping_not_payload(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
