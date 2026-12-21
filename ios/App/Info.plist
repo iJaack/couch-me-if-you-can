@@ -18,6 +18,10 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>TVHubDirectAddress</key>
+	<string>$(TVHUB_DIRECT_ADDRESS)</string>
+	<key>TVHubDirectHost</key>
+	<string>$(TVHUB_DIRECT_HOST)</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
