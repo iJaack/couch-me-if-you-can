@@ -36,7 +36,10 @@ def migrated(original, state, resources):
         or not Path(current[0]).is_absolute() or not os.access(current[0], os.X_OK)
     ):
         raise ValueError("The installed companion launcher does not match the supported predecessor.")
-    for name in MODULES:
+    modules = MODULES
+    if (state / "youtube.py").exists() or (resources / "youtube.py").exists():
+        modules += ("youtube.py",)
+    for name in modules:
         if (state / name).read_bytes() != (resources / name).read_bytes():
             raise ValueError(f"{name} differs from the installed worker. Review the worker version.")
     settings["ProgramArguments"] = bundled_arguments(current[0], state, resources)

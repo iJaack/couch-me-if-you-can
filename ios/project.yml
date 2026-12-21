@@ -60,6 +60,8 @@ targets:
         buildPhase: resources
       - path: Companion/living_room.py
         buildPhase: resources
+      - path: Companion/youtube.py
+        buildPhase: resources
     dependencies:
       - package: TVHubGlass
       - package: Nuke

@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import catalogue
 import living_room
+import youtube
 
 MEDIA = re.compile(r"(?:m-[1-9]\d{0,11}|e-[1-9]\d{0,11}-[1-9]\d{0,2}-[1-9]\d{0,3})",re.ASCII)
 LOCK = threading.RLock()
@@ -147,7 +148,8 @@ def card(data,identity,status="Unavailable"):
 class Companion:
     def __init__(self,base,index=None,trakt=None):
         self.base=base
-        self.rooms=living_room.Rooms(base/"mobile-rooms.json")
+        self.youtube=youtube.YouTube(base)
+        self.rooms=living_room.Rooms(base/"mobile-rooms.json", self.youtube.snapshot)
         self.storage_lock=threading.Lock()
         self.index=index
         self.trakt=trakt
@@ -485,6 +487,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400)
                 saved=self.server.backend.call("event",dict(id=identity,language=language,action="future-language"))
                 return self.reply(200,dict(language=language)) if saved.get("ok") is True else self.reply(409)
+            if u.path=="/v1/youtube":
+                action=data.get("action")
+                if action not in ("start","poll","cancel","disconnect"):
+                    return self.reply(400)
+                return self.reply(200,self.server.backend.youtube.command(key,action))
             if u.path=="/v1/television":
                 result=self.server.backend.rooms.command(key,data)
                 return self.reply(200,result) if result else self.reply(409)
@@ -516,6 +523,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size<=0:
                         return self.reply(404)
                 return self.reply(409)
+        elif u.path=="/v1/youtube":
+            return self.reply(200,self.server.backend.youtube.snapshot())
         elif u.path=="/v1/rooms":
             return self.reply(200,dict(rooms=self.server.backend.rooms.list()))
         elif u.path=="/v1/captions":
@@ -624,7 +633,9 @@ def main():
         except ImportError:
             provider=None
         backend=Companion(args.base,args.root/"catalogue.db",provider)
-        Mobile(19189,Access(args.root),backend).serve_forever()
+        server=Mobile(19189,Access(args.root),backend)
+        threading.Thread(target=backend.youtube.run,daemon=True).start()
+        server.serve_forever()
 
 
 if __name__=="__main__":

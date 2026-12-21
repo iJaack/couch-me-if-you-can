@@ -655,6 +655,11 @@ class Service:
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
                     data['corner']=True
+                    subscriptions=policy.load(service.base/'youtube-feed.json',{})
+                    if subscriptions.get('status') not in (None,'unconfigured'):
+                        if subscriptions.get('videos') and subscriptions.get('updated',0)<time.time()-86400:
+                            subscriptions={'status':'unavailable','videos':[]}
+                        data['youtube']=subscriptions
                     self.reply(200,data)
                 elif self.path==service.prefix+'/api/trakt':
                     self.reply(200,service.activity.snapshot())

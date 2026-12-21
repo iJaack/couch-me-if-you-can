@@ -252,8 +252,16 @@ final class Screening {
   var busy = false
   var loaded = false
   private var restoring = false
+  #if os(iOS)
+  let youtube = YouTubeLibrary()
+  #endif
   var client: Companion? {
-    didSet { if let client { downloads.attach(client) } }
+    didSet {
+      if let client { downloads.attach(client) }
+      #if os(iOS)
+      youtube.attach(client)
+      #endif
+    }
   }
   var snapshot = Snapshot()
   private var context: ModelContext?

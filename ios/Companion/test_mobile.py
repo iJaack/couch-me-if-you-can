@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 from mobile import Access, Companion, Mobile, digest, issue, span, store
+from youtube import YouTube
 
 
 class Backend:
@@ -61,6 +62,15 @@ class TestMobile(unittest.TestCase):
             return r.status,body,dict(r.getheaders())
         finally:
             c.close()
+
+    def test_youtube_is_scoped_to_paired_owner(self):
+        self.backend.youtube=YouTube(self.root)
+        self.assertEqual(self.send("youtube")[0],401)
+        self.assertEqual(self.send("youtube",{"action":"disconnect"})[0],401)
+        self.pair()
+        self.assertEqual(self.send("youtube",user="someone-else")[0],403)
+        self.assertEqual(self.send("youtube")[1]["status"],"unconfigured")
+        self.assertEqual(self.send("youtube",{"action":"grant"})[0],400)
 
     def test_activity_is_scoped_to_the_pairing_and_source(self):
         self.assertEqual(self.send("trakt")[0],401)

@@ -301,6 +301,10 @@ struct Companion: Sendable {
     guard result.ok else { throw HubError.invalid }
   }
 
+  func youtube(_ action: String? = nil) async throws -> YouTubeResponse {
+    try await request("youtube", body: action.map { ["action": $0] })
+  }
+
   func activity() async throws -> TraktActivity { try await request("trakt") }
 
   func submit(_ event: TraktEvent) async throws -> TraktReply {

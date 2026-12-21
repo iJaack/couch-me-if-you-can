@@ -11,6 +11,7 @@ python=/opt/homebrew/bin/python3
 test -x "$python"
 test -r catalogue.py
 test -r living_room.py
+test -r youtube.py
 test ! -e "$plist"
 test ! -e owner.json
 test -f "$HOME/Library/Application Support/Letto/lan-cache.json"
