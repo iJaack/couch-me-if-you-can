@@ -81,7 +81,7 @@ def refresh(root):
         try:
             previous = json.loads(feed.read_bytes())
             interval = 3600 if previous.get('retry_failed_probes') else 86400
-            if 0 <= now - timestamp(previous['generated_at']) < interval:
+            if not previous.get('selection_pending') and 0 <= now - timestamp(previous['generated_at']) < interval:
                 return
         except INVALID:
             pass

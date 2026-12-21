@@ -357,7 +357,7 @@ def prune_revoked(feed, approvals):
                 "logo": row["logo"] if approval.get("logo") == row["logo"] else None,
             })
     if kept != previous["channels"]:
-        atomic_json(feed, previous | {"channels": kept})
+        atomic_json(feed, previous | {"channels": kept, "selection_pending": True})
 
 
 def build(feed, report, allowlist=None, *, get_dataset=fetch, probe_stream=probe,

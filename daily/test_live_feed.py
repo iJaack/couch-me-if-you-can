@@ -113,3 +113,21 @@ class LiveFeed(unittest.TestCase):
         with patch.object(live.time, 'time', return_value=self.now), patch.object(live.catalog, 'build') as job:
             live.refresh(self.root)
             job.assert_called_once()
+
+    def test_pruning_during_outage_does_not_delay_replacement(self):
+        self.row['id'] = 'Revoked.it'
+        self.save()
+        build = live.catalog.build
+        with patch.object(live.catalog, 'candidates', side_effect=OSError('offline')):
+            with self.assertRaises(OSError):
+                build(self.feed, self.root/'live-candidates.json', self.owner)
+        self.assertEqual(json.loads(self.feed.read_bytes())['channels'], [])
+
+        def recover(*args, **kwargs):
+            return build(*args, **kwargs, get_dataset=fixtures().get, probe_stream=lambda url: None)
+        with patch.object(live.time, 'time', return_value=self.now), patch.object(
+                live.catalog, 'build', side_effect=recover), patch.object(live, 'schedule', return_value=[]):
+            live.refresh(self.root)
+        snapshot = json.loads(self.feed.read_bytes())
+        self.assertEqual([row['id'] for row in snapshot['channels']], ['News.it'])
+        self.assertNotIn('selection_pending', snapshot)
