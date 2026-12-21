@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Review Live TV channels</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { margin: 2rem auto; padding: 0 1rem; max-width: 62rem; }
+  h1 { font-size: 1.8rem; }
+  .controls, fieldset { display: grid; gap: .75rem; }
+  .controls { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); align-items: end; }
+  label { display: block; }
+  input, select, button { font: inherit; max-width: 100%; }
+  input[type="search"], select { display: block; width: 100%; }
+  fieldset { margin: 0 0 1rem; min-width: 0; border: 1px solid GrayText; border-radius: .5rem; }
+  fieldset[hidden] { display: none; }
+  legend { font-weight: 650; max-width: 100%; overflow-wrap: anywhere; }
+  details, output { overflow-wrap: anywhere; }
+  #status { min-height: 1.5rem; }
+</style>
+<h1>Review Live TV channels</h1>
+<p>Choose one exact source per channel and confirm it is authorized to carry a free channel. Review the URL and logo before exporting your selection.</p>
+<div class="controls">
+  <label>Candidate report <input type="file" id="report" accept=".json,application/json"></label>
+  <label>Previous allowlist <input type="file" id="prior" accept=".json,application/json" disabled></label>
+  <label>Search by name or country <input type="search" id="search" disabled></label>
+  <button type="button" id="export" disabled>Download allowlist</button>
+</div>
+<p id="status" role="status">Open a candidate report to begin.</p>
+<main id="channels"></main>
+<script>
+  const byId = id => document.getElementById(id);
+  const channelList = byId('channels');
+  const status = byId('status');
+  const accessTypes = new Map([
+    ['free-to-air', 'Free-to-air'],
+    ['broadcaster-run', 'Free broadcaster stream'],
+    ['free-ad-supported', 'Free ad-supported'],
+  ]);
+  const probeStates = {
+    awaiting_review: 'Awaiting review',
+    different_url: 'Different URL from the last approval',
+    failed: 'Probe failed',
+    passed: 'Probe passed',
+  };
+  let groups = new Map();
+  let ready = false;
+  let otherwiseExcluded = 0;
+
+  function element(tag, parent, text) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+
+  function option(select, value, text) {
+    element('option', select, text).value = value;
+  }
+
+  function groupRows(rows) {
+    const grouped = new Map();
+    for (const row of rows) {
+      if (!row || !['id', 'name', 'country', 'stream', 'source_host'].every(
+        field => typeof row[field] === 'string' && row[field]
+      )) throw new Error('Invalid candidate row.');
+      if (!grouped.has(row.id)) grouped.set(row.id, []);
+      grouped.get(row.id).push(row);
+    }
+    return grouped;
+  }
+
+  function renderGroup(rows) {
+    const box = element('fieldset', channelList);
+    const first = rows[0];
+    element('legend', box, first.name + ' · ' + first.country);
+    const tickLabel = element('label', box);
+    const tick = element('input', tickLabel);
+    tick.type = 'checkbox';
+    tickLabel.append(' Include ' + first.name);
+    const streams = element('select', element('label', box, 'Exact source'));
+    option(streams, '', 'Choose a stream');
+    rows.forEach((row, index) => option(
+      streams, String(index), [row.source_host, row.quality, probeStates[row.probe]].filter(
+        item => typeof item === 'string' && item
+      ).join(' · ')
+    ));
+    const description = element('output', box);
+    const details = element('details', box);
+    element('summary', details, 'Source and logo URLs');
+    const exact = element('div', details);
+    const logo = element('div', details);
+    const access = element('select', element('label', box, 'How is this channel available for free?'));
+    option(access, '', 'Choose access type');
+    for (const [value, label] of accessTypes) option(access, value, label);
+    const includeLogoLabel = element('label', box);
+    const includeLogo = element('input', includeLogoLabel);
+    includeLogo.type = 'checkbox';
+    includeLogoLabel.append(' Use reviewed logo');
+    const number = element('input', element('label', box, 'Display number (optional)'));
+    number.type = 'text';
+    number.size = 10;
+    const selected = () => streams.value === '' ? undefined : rows[Number(streams.value)];
+    function update() {
+      const row = selected();
+      description.textContent = row ? (row.guide_key ? 'Guide available' : 'No guide mapping') : '';
+      exact.textContent = row ? row.stream : '';
+      logo.textContent = row && row.logo ? row.logo : '';
+      includeLogo.disabled = !(row && row.logo);
+      if (includeLogo.disabled) includeLogo.checked = false;
+    }
+    streams.addEventListener('change', () => {
+      // Changing the URL also requires reconfirming the source and its logo.
+      tick.checked = false;
+      access.value = '';
+      includeLogo.checked = false;
+      details.open = true;
+      update();
+    });
+    if (rows.length === 1) streams.value = '0';
+    update();
+    return {
+      box, search: (first.name + ' ' + first.country).toLowerCase(), rows,
+      tick, streams, access, includeLogo, number, update, selected,
+    };
+  }
+
+  function choices() {
+    const reviewed = [];
+    let incomplete = 0;
+    for (const [id, group] of groups) {
+      if (!group.tick.checked) continue;
+      const row = group.selected();
+      if (!row || !accessTypes.has(group.access.value)) {
+        incomplete++;
+        continue;
+      }
+      const choice = { id, stream: row.stream, access: group.access.value };
+      if (group.includeLogo.checked && row.logo) choice.logo = row.logo;
+      if (group.number.value.trim()) choice.number = group.number.value.trim();
+      reviewed.push(choice);
+    }
+    return { reviewed, incomplete };
+  }
+
+  function updateStatus() {
+    if (!ready) return;
+    const query = byId('search').value.toLowerCase().trim();
+    let visible = 0;
+    for (const group of groups.values()) {
+      group.box.hidden = !group.search.includes(query);
+      if (!group.box.hidden) visible++;
+    }
+    const { reviewed, incomplete } = choices();
+    byId('export').disabled = Boolean(incomplete);
+    status.textContent = [
+      visible + ' of ' + groups.size + ' channels',
+      reviewed.length + ' selected',
+      incomplete ? incomplete + ' need a source and free access type' : '',
+      otherwiseExcluded ? otherwiseExcluded + ' previous selections no longer match eligible source URLs' : '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  byId('report').addEventListener('change', async event => {
+    try {
+      const report = JSON.parse(await event.target.files[0].text());
+      if (report.schema !== 1 || !Array.isArray(report.candidates)) throw new Error();
+      const grouped = groupRows(report.candidates);
+      channelList.replaceChildren();
+      groups = new Map([...grouped].map(([id, rows]) => [id, renderGroup(rows)]));
+      otherwiseExcluded = 0;
+      byId('prior').value = '';
+      byId('prior').disabled = byId('search').disabled = false;
+      ready = true;
+      updateStatus();
+    } catch {
+      status.textContent = 'Could not open that candidate report.';
+    }
+  });
+
+  byId('prior').addEventListener('change', async event => {
+    try {
+      const prior = JSON.parse(await event.target.files[0].text());
+      if (!Array.isArray(prior) || !prior.every(row => row && typeof row.id === 'string' &&
+        typeof row.stream === 'string' && accessTypes.has(row.access) &&
+        (row.logo == null || typeof row.logo === 'string') &&
+        (row.number == null || typeof row.number === 'string')
+      ) || new Set(prior.map(row => row.id)).size !== prior.length) throw new Error();
+      otherwiseExcluded = 0;
+      for (const group of groups.values()) {
+        group.tick.checked = group.includeLogo.checked = false;
+        group.access.value = group.number.value = '';
+        group.streams.value = group.rows.length === 1 ? '0' : '';
+        group.update();
+      }
+      for (const saved of prior) {
+        const group = groups.get(saved.id);
+        const index = group ? group.rows.findIndex(row => row.stream === saved.stream) : -1;
+        if (index < 0) {
+          otherwiseExcluded++;
+          continue;
+        }
+        group.streams.value = String(index);
+        group.access.value = saved.access;
+        group.number.value = saved.number || '';
+        group.tick.checked = true;
+        group.update();
+        group.includeLogo.checked = Boolean(saved.logo && saved.logo === group.selected().logo);
+      }
+      updateStatus();
+    } catch {
+      status.textContent = 'Could not open that allowlist.';
+    }
+  });
+
+  byId('search').addEventListener('input', updateStatus);
+  channelList.addEventListener('change', updateStatus);
+  byId('export').addEventListener('click', () => {
+    const { reviewed, incomplete } = choices();
+    if (incomplete) return;
+    const file = new Blob([JSON.stringify(reviewed, null, 2) + '\n'], { type: 'application/json' });
+    const url = URL.createObjectURL(file);
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = 'live-allowlist.json';
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+</script>
+</html>
