@@ -20,6 +20,14 @@ PLAYLIST_LIMIT = 512 * 1024
 FREE_ACCESS = {"free-to-air", "broadcaster-run", "free-ad-supported"}
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}")
 HD_HEIGHT = re.compile(r"(\d{2,4})[pi]\Z", re.I)
+SPORTITALIA_HOST = "distribution.sportitalialive.it"
+SPORTITALIA_REDIRECT_HOSTS = ("origin-001.streamup.eu", "origin-003.b-cdn.net")
+SPORTITALIA_REDIRECTS = {
+    f"https://{SPORTITALIA_HOST}{path}": tuple(
+        f"https://{host}{path}" for host in SPORTITALIA_REDIRECT_HOSTS
+    )
+    for path in ("/sportitalia/sihd_abr2/playlist.m3u8", "/sportitalia/sisolocalcio_abr/playlist.m3u8")
+}
 
 
 def public_url(url):
@@ -73,6 +81,12 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+class HTTPRedirect(ValueError):
+    def __init__(self, location):
+        super().__init__("HTTP 302")
+        self.location = location
+
+
 def read_https(url, *, limit, segment=False):
     """Read one bounded response, without following a redirect."""
     parts = public_url(url)
@@ -82,6 +96,10 @@ def read_https(url, *, limit, segment=False):
         headers = {"Range": "bytes=0-4095"} if segment else {}
         connection.request("GET", path, headers=headers)
         with connection.getresponse() as response:
+            if response.status == 302:
+                locations = response.headers.get_all("Location", [])
+                if len(locations) == 1:
+                    raise HTTPRedirect(locations[0])
             if response.status not in ((200, 206) if segment else (200,)):
                 raise ValueError(f"HTTP {response.status}")
             content = response.read(limit if segment else limit + 1)
@@ -112,8 +130,15 @@ def hls_child(url, child):
 
 def probe(url, request=read_https):
     """Check a media playlist and a prefix of its first full segment."""
-    for _ in range(3):
-        lines = playlist_lines(request(url, limit=PLAYLIST_LIMIT))
+    for depth in range(3):
+        try:
+            content = request(url, limit=PLAYLIST_LIMIT)
+        except HTTPRedirect as redirect:
+            if depth or redirect.location not in SPORTITALIA_REDIRECTS.get(url, ()):
+                raise
+            url = redirect.location
+            content = request(url, limit=PLAYLIST_LIMIT)
+        lines = playlist_lines(content)
         for tag, child in zip(lines, lines[1:]):
             if child.startswith("#"):
                 continue

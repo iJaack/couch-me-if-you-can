@@ -1,14 +1,21 @@
 import copy
+from http.client import HTTPMessage
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import live_catalog as live
 
 STREAM = "https://tv.broadcaster.example/live/index.m3u8"
 LOGO = "https://images.broadcaster.example/live.png"
+SPORTITALIA_PATH = "/sportitalia/sihd_abr2/playlist.m3u8"
+SOLOCALCIO_PATH = "/sportitalia/sisolocalcio_abr/playlist.m3u8"
+SPORTITALIA = "https://distribution.sportitalialive.it" + SPORTITALIA_PATH
+SPORTITALIA_ORIGIN = "https://origin-001.streamup.eu" + SPORTITALIA_PATH
+LIVE_PLAYLIST = b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nchunk-1.ts\n"
+MEDIA = (b"\x47" + 187 * b"\0") * 2
 
 
 def channel(id="News.it", **overrides):
@@ -202,6 +209,18 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(self.read_feed()["channels"][0]["logo"])
         self.assertEqual(self.logo_checks, [])
 
+    def test_publishes_approved_sportitalia_url_after_probing_origin(self):
+        self.data["streams"][0]["url"] = SPORTITALIA
+        self.approve(self.approval(stream=SPORTITALIA))
+
+        def request(url, *, limit, segment=False):
+            if url == SPORTITALIA:
+                raise live.HTTPRedirect(SPORTITALIA_ORIGIN)
+            return MEDIA if segment else LIVE_PLAYLIST
+
+        self.assertEqual(self.build(probe_stream=lambda url: live.probe(url, request)), (1, 1, 0))
+        self.assertEqual(self.read_feed()["channels"][0]["stream"], SPORTITALIA)
+
 
 class ProbeTests(unittest.TestCase):
     def test_master_playlist_and_first_media_segment(self):
@@ -220,6 +239,99 @@ class ProbeTests(unittest.TestCase):
 
         live.probe(STREAM, request)
         self.assertEqual(seen, [(url, url.endswith(".ts")) for url in paths])
+
+    def test_approved_initial_302_rebases_relative_hls_to_verified_origin(self):
+        for path in (SPORTITALIA_PATH, SOLOCALCIO_PATH):
+            for host in ("origin-001.streamup.eu", "origin-003.b-cdn.net"):
+                with self.subTest(path=path, host=host):
+                    source = "https://distribution.sportitalialive.it" + path
+                    target = "https://" + host + path
+                    directory = target.rsplit("/", 1)[0]
+                    responses = {
+                        target: b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000\n720.m3u8\n",
+                        directory + "/720.m3u8": LIVE_PLAYLIST,
+                        directory + "/chunk-1.ts": MEDIA,
+                    }
+                    seen = []
+
+                    def request(url, *, limit, segment=False):
+                        seen.append((url, segment))
+                        if url == source:
+                            raise live.HTTPRedirect(target)
+                        return responses[url]
+
+                    live.probe(source, request)
+                    self.assertEqual(seen, [
+                        (source, False), (target, False),
+                        (directory + "/720.m3u8", False), (directory + "/chunk-1.ts", True),
+                    ])
+
+    def test_other_redirect_targets_and_initial_urls_are_rejected(self):
+        pairs = [
+            (SPORTITALIA, target) for target in (
+                "//origin-001.streamup.eu" + SPORTITALIA_PATH,
+                "http://origin-001.streamup.eu" + SPORTITALIA_PATH,
+                "https://origin-002.streamup.eu" + SPORTITALIA_PATH,
+                "https://origin-001.streamup.eu:443" + SPORTITALIA_PATH,
+                "https://origin-001.streamup.eu:8443" + SPORTITALIA_PATH,
+                "https://origin-001.streamup.eu" + SOLOCALCIO_PATH,
+                SPORTITALIA_ORIGIN + "?",
+                SPORTITALIA_ORIGIN + "?token=1",
+                SPORTITALIA_ORIGIN + "#fragment",
+            )
+        ] + [
+            (source, SPORTITALIA_ORIGIN) for source in (STREAM, SPORTITALIA_ORIGIN, SPORTITALIA + "?token=1")
+        ]
+        for source, target in pairs:
+            with self.subTest(source=source, target=target):
+                request = MagicMock(side_effect=live.HTTPRedirect(target))
+                with self.assertRaises(live.HTTPRedirect):
+                    live.probe(source, request)
+                request.assert_called_once_with(source, limit=live.PLAYLIST_LIMIT)
+
+    def test_second_hop_nested_and_segment_redirects_are_rejected(self):
+        redirected = live.HTTPRedirect(SPORTITALIA_ORIGIN)
+        master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000\n720.m3u8\n"
+        for responses in (
+            [redirected, redirected],
+            [redirected, master, redirected],
+            [redirected, LIVE_PLAYLIST, redirected],
+            [master.replace(b"720.m3u8", b"playlist.m3u8"), redirected],
+        ):
+            with self.subTest(responses=responses):
+                request = MagicMock(side_effect=responses)
+                with self.assertRaises(live.HTTPRedirect):
+                    live.probe(SPORTITALIA, request)
+                self.assertEqual(request.call_count, len(responses))
+
+    def test_redirected_playlist_children_cannot_leave_the_verified_origin(self):
+        playlist = LIVE_PLAYLIST.replace(b"chunk-1.ts", SPORTITALIA.encode())
+        request = MagicMock(side_effect=[live.HTTPRedirect(SPORTITALIA_ORIGIN), playlist])
+        with self.assertRaisesRegex(ValueError, "leaves the approved hostname"):
+            live.probe(SPORTITALIA, request)
+        self.assertEqual(request.call_count, 2)
+
+    def test_public_reader_surfaces_only_unambiguous_302_without_following_it(self):
+        for status, locations, error in (
+            (302, [SPORTITALIA_ORIGIN], live.HTTPRedirect),
+            (302, [], ValueError),
+            (302, [SPORTITALIA_ORIGIN, STREAM], ValueError),
+            (307, [SPORTITALIA_ORIGIN], ValueError),
+        ):
+            with self.subTest(status=status, locations=locations):
+                response = MagicMock(status=status, headers=HTTPMessage())
+                for location in locations:
+                    response.headers.add_header("Location", location)
+                connection = MagicMock()
+                connection.getresponse.return_value.__enter__.return_value = response
+                with patch.object(live, "PublicHTTPSConnection", return_value=connection) as opener:
+                    with self.assertRaises(error) as failure:
+                        live.read_https(SPORTITALIA, limit=live.PLAYLIST_LIMIT)
+                self.assertIs(type(failure.exception), error)
+                opener.assert_called_once()
+                connection.request.assert_called_once_with("GET", SPORTITALIA_PATH, headers={})
+                response.read.assert_not_called()
+                connection.close.assert_called_once()
 
     def test_probe_rejects_bad_playlist_segment_and_off_host_references(self):
         media = b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n"
