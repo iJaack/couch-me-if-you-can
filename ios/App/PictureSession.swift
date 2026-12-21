@@ -9,6 +9,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
   @ObservationIgnored private var observation: NSKeyValueObservation?
   @ObservationIgnored weak var model: Screening?
   @ObservationIgnored var restoreStandalone: (() -> Bool)?
+  @ObservationIgnored private var automatic = false
   @ObservationIgnored private var restoring = false
   @ObservationIgnored private var backgroundCheck: Task<Void, Never>?
   private(set) var possible = false
@@ -21,6 +22,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
     else { return }
     pip.delegate = self
     controller = pip
+    allowAutomatic(automatic)
     observation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) {
       [weak self] _, _ in
       Task { @MainActor in
@@ -31,6 +33,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
 
   func allowAutomatic(_ allow: Bool) {
     #if os(iOS)
+    automatic = allow
     controller?.canStartPictureInPictureAutomaticallyFromInline = allow
     #endif
   }
@@ -60,6 +63,7 @@ final class PictureSession: NSObject, @preconcurrency AVPictureInPictureControll
     controller = nil
     model = nil
     restoreStandalone = nil
+    automatic = false
   }
 
   func scene(_ phase: ScenePhase, pause: @escaping @MainActor () -> Void) {

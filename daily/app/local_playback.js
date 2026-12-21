@@ -167,6 +167,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       var date=new Date(seconds*1000);
       return ('0'+date.getHours()).slice(-2)+':'+('0'+date.getMinutes()).slice(-2);
     }
+    channelName.hidden=!listing.current;
     heading.textContent=listing.current?listing.current[2]:title;
     liveProgramme.hidden=!listing.current;
     if(listing.current){
@@ -579,6 +580,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     e.stopImmediatePropagation();
     showControls();
     if(zap){
+      if(e.repeat)return;
       var step=key===33||e.key==='ChannelUp'?-1:1;
       tune((live.index+step+live.channels.length)%live.channels.length);
     } else if (media) {
@@ -602,7 +604,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if (key===13 && current>=0 && !e.repeat) buttons[current].click();
       if (key===38 || key===40) buttons[Math.max(0,Math.min(buttons.length-1,current+(key===38?-1:1)))].focus();
     } else if(live){
-      if(key===38||key===40){
+      if((key===38||key===40)&&!e.repeat){
         var shift=key===38?-1:1;
         tune((live.index+shift+live.channels.length)%live.channels.length);
       }else if(key===13&&!e.repeat){

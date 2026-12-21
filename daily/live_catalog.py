@@ -376,7 +376,10 @@ def build(feed, report, allowlist=None, *, get_dataset=fetch, probe_stream=probe
             "schema": 1, "generated_at": generated_at, "candidates": reported,
             "missing_approvals": removed,
         })
-        atomic_json(feed, {"schema": 1, "generated_at": generated_at, "channels": selected})
+        snapshot = {"schema": 1, "generated_at": generated_at, "channels": selected}
+        if any(row["probe"] == "failed" for row in reported):
+            snapshot["retry_failed_probes"] = True
+        atomic_json(feed, snapshot)
         return len(reported), len(selected), len(removed)
 
 

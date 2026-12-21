@@ -77,26 +77,32 @@ async function verify(browser, channels) {
     assert.ok((await page.locator('.heroAction').textContent()).includes('Sportitalia'))
     const unguided = streams.and(page.getByRole('button', { name: 'Watch live Sportitalia Solocalcio', exact: true }))
     assert.equal(await unguided.locator('.label').textContent(), '')
-    assert.equal(await unguided.locator('small').textContent(), '')
+    assert.equal(await unguided.locator('.cardText').isVisible(), false)
     assert.equal(await unguided.locator('.station').textContent(), 'Sportitalia Solocalcio')
+    assert.ok(await unguided.evaluate(card => {
+      const box = selector => card.querySelector(selector).getBoundingClientRect()
+      const name = box('.station'), live = box('.live'), tag = box('.streamTag')
+      return live.right < tag.left && live.bottom < name.top && tag.bottom < name.top &&
+        name.bottom < box('.cardArtwork').bottom && card.querySelector('.station').scrollHeight <= name.height + 1
+    }))
     await page.keyboard.press('Enter')
     const player = page.locator('#lettoLocalPlayer')
     await player.getByRole('heading', { name: 'Fixture now' }).waitFor()
     assert.equal(await player.locator('.liveNext').evaluate(el => getComputedStyle(el).marginLeft), '0px')
     assert.equal(await player.getByRole('slider').count(), 0)
-    for (const key of ['ArrowUp', 'PageDown']) {
-      await page.evaluate(key => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, repeat: true })), key)
+    for (const keyCode of [38, 34]) {
+      await page.evaluate(keyCode => window.dispatchEvent(new KeyboardEvent('keydown', { keyCode, repeat: true })), keyCode)
       assert.equal(await player.getByRole('heading', { name: 'Fixture now' }).count(), 1)
     }
     assert.equal(await player.locator('.playerNext').isVisible(), false)
 
     await page.keyboard.press('ArrowUp')
-    await player.getByText('Audio fixture', { exact: true }).first().waitFor()
+    await player.getByRole('heading', { name: 'Audio fixture', exact: true }).waitFor()
     await page.keyboard.press('PageDown')
     await page.keyboard.press('ArrowDown')
     await player.getByText('Channel unavailable').waitFor()
     await page.keyboard.press('ArrowDown')
-    await player.getByText('Stalled fixture', { exact: true }).first().waitFor()
+    await player.getByRole('heading', { name: 'Stalled fixture', exact: true }).waitFor()
     await player.getByText('Channel unavailable').waitFor({ timeout: 10000 })
     await page.keyboard.press('Escape')
     assert.ok(await station.evaluate(button => button === document.activeElement))
@@ -120,7 +126,7 @@ async function main() {
       channel('Canale5.it', 'Canale 5 HD'),
       channel('duplicate', 'Number duplicate', { number: '5' }),
       channel('good', 'Sportitalia', { schedule: [[now - 60, now + 60, 'Fixture now'], [now + 60, now + 120, 'Fixture next']] }),
-      channel('broken', 'Sportitalia Solocalcio'),
+      channel('broken', 'Sportitalia Solocalcio', { quality: '1080p' }),
       channel('stalled', 'Stalled fixture'),
       channel('audio', 'Audio fixture', { country: 'US', categories: ['sports'] }),
       channel('expired', 'Expired', { expiresAt: now - 1 }),

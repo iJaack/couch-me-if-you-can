@@ -368,7 +368,10 @@ window.createViewer = function (api) {
       });
       library.filter(function(t){return t.stream;}).forEach(function(t){
         var listing=window.lettoLiveGuide(t.schedule,at/1000);
-        if(t.label)setText(t.label,listing.current?listing.current[2]:'');
+        if(t.label){
+          setText(t.label,listing.current?listing.current[2]:'');
+          t.label.parentNode.hidden=!listing.current&&!listing.next;
+        }
         if(t.subLabel)setText(t.subLabel,listing.next?'Next · '+listing.next[2]:'');
       });
       if(shelves[page]&&(shelves[page].items[selected].number||shelves[page].items[selected].stream))feature();

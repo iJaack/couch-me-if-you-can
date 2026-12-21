@@ -555,7 +555,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 #viewer .topicActions { display: flex; justify-content: flex-end; margin-top: 32px; }
 #viewer .topicActions button { margin: 0 0 0 14px; }
 
-#viewer .showCard .streamLogo, #viewer .streamBackdrop {
+#viewer .showCard .streamLogo, #viewer .streamBackdrop img {
   object-fit: contain;
   box-sizing: border-box;
   background: #f4f6f8;
@@ -564,19 +564,25 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 }
 #viewer .showCard .streamLogo {
   position: absolute;
-  top: 19px;
+  top: 55%;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate(-50%, -50%);
   width: 140px;
   height: 65px;
   padding: 8px 14px;
 }
 #viewer .showCard .streamTag {
   position: absolute;
-  top: 4px;
-  right: 6px;
+  top: 12px;
+  right: 12px;
+  max-width: 120px;
+  box-sizing: border-box;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   z-index: 1;
-  font-size: 15px;
+  font-size: 14px;
+  line-height: 22px;
   color: #dcf4ef;
   background: #000c;
   border-radius: 6px;
@@ -592,19 +598,41 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   border-radius: 32px;
   display: grid;
   place-items: center;
-  font-size: 46px;
+  font-size: 28px;
   font-weight: 700;
   line-height: 1.08;
   text-align: center;
-  color: #14171d;
+  color: #aab4bf;
 }
-#viewer .streamBackdrop img { width: 100%; height: 100%; object-fit: contain; }
-#viewer .streamCard .station { color: #f5f6fb; }
+#viewer .streamBackdrop img { width: 100%; height: 100%; padding: 20px; }
+#viewer .streamCard .live {
+  top: 12px;
+  left: 12px;
+  padding: 2px 6px;
+  font-size: 16px;
+  line-height: 22px;
+  letter-spacing: 0;
+}
+#viewer .streamCard .station {
+  top: 55%;
+  transform: translateY(-50%);
+  left: 16px;
+  right: 16px;
+  color: #f5f6fb;
+  text-align: center;
+  font-size: 25px;
+  line-height: 1.25;
+  letter-spacing: 0;
+}
+#viewer .streamCard .station,
+#viewer .streamCard .cardText .label,
+#viewer .streamCard .cardText small {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 #viewer .streamCard .station[hidden], #viewer .streamBackdrop span[hidden] { display: none; }
 
-/* Keep station names clear of the badges on logo-less live cards. */
-#viewer .streamCard .station { top: 38px; left: 18px; right: 18px; text-align: center; font-size: 25px; line-height: 1.1; letter-spacing: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-#viewer .streamCard .streamTag { top: 4px; right: 6px; max-width: 55%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#viewer .streamCard .cardText .label, #viewer .streamCard .cardText small { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-#viewer .streamBackdrop { background: transparent; box-shadow: none; color: #aab4bf; font-size: 28px; }
-#viewer .streamBackdrop img { background: #f4f6f8; border-radius: 14px; padding: 20px; box-sizing: border-box; }
+#viewer .streamCard .cardText[hidden] { display: none; }
+#viewer .rail .streamCard.active .cardArtwork { box-shadow: inset 0 0 0 5px #f5f6fb; }

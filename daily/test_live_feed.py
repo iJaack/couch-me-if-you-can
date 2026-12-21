@@ -83,3 +83,18 @@ class LiveFeed(unittest.TestCase):
             live.refresh(self.root)
             self.assertEqual(job.call_count, 1)
         self.assertEqual(json.loads(self.feed.read_bytes())['channels'][0]['guide_site'], 'tv.blue.ch')
+
+    def test_failed_probe_hidden_until_next_scheduled_run_recovers(self):
+        self.feed.unlink()
+        data = fixtures()
+        build = live.catalog.build
+        with patch.object(live.catalog, 'probe', side_effect=[TimeoutError(), None]) as probe:
+            def run(*args, **kwargs):
+                return build(*args, **kwargs, get_dataset=data.get, probe_stream=probe)
+            with patch.object(live.catalog, 'build', side_effect=run), patch.object(live, 'schedule', return_value=[]):
+                live.refresh(self.root)
+                self.assertEqual(live.channels(self.root, {}), [])
+                live.refresh(self.root)
+                self.assertEqual([row['id'] for row in live.channels(self.root, {})], ['News.it'])
+                live.refresh(self.root)
+                self.assertEqual(probe.call_count, 2)

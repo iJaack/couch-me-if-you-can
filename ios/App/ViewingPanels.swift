@@ -470,6 +470,9 @@ struct LiveGuide: View {
         picture.scene(value) { player.pause() }
         if value == .active && !failed { player.play() }
       }
+      .onChange(of: picture.presenting) { _, presenting in
+        if !presenting && phase == .background { player.pause() }
+      }
       .onDisappear {
         player.pause()
         player.replaceCurrentItem(with: nil)
