@@ -143,7 +143,7 @@ window.createViewer = function (api) {
     if(rows[y][x].hidden&&x>0)x--;
     var next=rows[y][x];
     var onShelf=mode==='cinema'&&y>0&&y<=shelves.length;
-    if(next===active && (!onShelf||shelves[y-1].offset===shelves[y-1].left))return;
+    if(next===active && next===document.activeElement && (!onShelf||shelves[y-1].offset===shelves[y-1].left))return;
     if(active)active.classList.remove('active');
     active=next;
     if(mode==='cinema'||mode==='apps'){
@@ -302,9 +302,10 @@ window.createViewer = function (api) {
       mark.setAttribute('aria-pressed',String(trakt.saved(item)));
       mark.setAttribute('aria-label',trakt.saved(item)?'Remove from Watchlist':'Add to Watchlist');
     }
-    hero.resume.setAttribute('aria-label',item.youtubeTopics?'Edit topics':(item.progress?'Resume ':'Play ')+item.name);
-    hero.action.hidden=!!item.progress;
-    setText(hero.remaining,item.youtubeTopics?'Edit topics':item.youtubeID||item.youtubeHome?'Open in YouTube':item.progress?'Resume':item.number?'Watch live':cached?'Play':'Open');
+    var playLabel=item.youtubeTopics?'Edit topics':item.youtubeID||item.youtubeHome?'Open in YouTube':
+      item.progress?'Resume':item.number?'Watch live':cached&&cached.status==='Ready'?'Play':'Open';
+    hero.resume.setAttribute('aria-label',item.youtubeTopics?playLabel:playLabel+' '+item.name);
+    setText(hero.remaining,playLabel);
     if(item.progress){
       var minutes=Math.ceil((item.progress.duration-item.progress.position)/60);
       setText(hero.remaining,'Resume · '+minutes+' min left');
@@ -394,6 +395,9 @@ window.createViewer = function (api) {
       stack.style.transform='translate3d(0,'+(-start*railHeight())+'px,0)';
       stackIndex=start;
     }
+    // Older webOS engines can scroll the clipped shelf when a heading receives focus.
+    // The stack transform already positions the selected rail.
+    stack.parentNode.scrollTop=0;
     for(var i=start;i<Math.min(shelves.length,start+3);i++){
       var s=shelves[i];
       if(s.current!==(i===page)){
