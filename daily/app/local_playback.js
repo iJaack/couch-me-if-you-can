@@ -240,11 +240,11 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   if (subtitles && subtitles.length) video.crossOrigin = 'anonymous';
   (subtitles||[]).forEach(function (descriptor) {
     var code=languageCode(descriptor.code);
-    var label=code==='ita'?'Italian':code==='eng'?'English':'';
+    var label=code==='ita'?'Italian':code==='eng'?'English':code==='spa'?'Spanish':'';
     if (!label) return;
     var el = document.createElement('track');
     el.kind = 'subtitles';
-    el.srclang = code==='ita' ? 'it' : 'en';
+    el.srclang = code==='ita' ? 'it' : code==='spa' ? 'es' : 'en';
     el.label = label;
     el.src = descriptor.url;
     video.appendChild(el);

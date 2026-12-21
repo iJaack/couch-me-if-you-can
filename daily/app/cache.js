@@ -131,7 +131,7 @@ window.lettoCache = (function () {
     var id=cardId(item);
     var data=id&&view.items[id];
     if(!data||['Ready','Queued','Source unavailable'].indexOf(data.status)<0)return null;
-    var subtitles=Array.isArray(data.subtitles)?['ita','eng'].filter(function(code){
+    var subtitles=Array.isArray(data.subtitles)?['ita','eng','spa'].filter(function(code){
       return data.subtitles.indexOf(code)>=0;
     }):[];
     var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';

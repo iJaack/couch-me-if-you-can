@@ -39,7 +39,7 @@ async function verifyViewer(browser, app, nextEntry) {
         films: [{ id: film, name: 'Watchlist Film', year: 2026, service: 'netflix', providerId: '12345678' }],
         next: nextEntry ? { [episode]: nextEntry } : {},
         pins: [],
-        items: { [episode]: { status: 'Ready' }, [film]: { status: 'Queued' } },
+        items: { [episode]: { status: 'Ready', subtitles: ['spa', 'bad'] }, [film]: { status: 'Queued' } },
       })
       if (url.href === cache + '/api/trakt') return send({
         account: 'fixture', watchlist: [{ id: film, name: 'Watchlist Film' }], ratings: [], history: [],
@@ -83,6 +83,16 @@ async function verifyViewer(browser, app, nextEntry) {
     await page.locator('#rail0 .showCard:focus').filter({ hasText: 'Example' }).waitFor()
     await page.keyboard.press('Enter')
     await page.locator('#lettoLocalPlayer').waitFor()
+    const track = page.locator('track')
+    assert.equal(await track.count(), 1)
+    assert.equal(await track.getAttribute('srclang'), 'es')
+    assert.equal(await track.getAttribute('src'), cache + '/media/' + episode + '.spa.vtt')
+    await page.locator('.playerLanguages').click()
+    const spanish = page.locator('.playerMenu').getByRole('button', { name: 'Spanish' })
+    await spanish.click()
+    assert.equal(await spanish.getAttribute('aria-pressed'), 'true')
+    assert.equal(await track.evaluate(el => el.track.mode), 'hidden')
+    await page.keyboard.press('Escape')
     const next = page.locator('.playerNext')
     assert.equal(await next.isVisible(), Boolean(nextEntry))
     assert.equal(await page.locator('.playerNextLabel').isVisible(), Boolean(nextEntry))

@@ -153,6 +153,9 @@ class Fixture:
         for row in self.titles:
             if row.get("captions") and row["id"]!="m-1":
                 (self.media/(row["id"]+".ita.vtt")).write_bytes((self.media/"m-1.ita.vtt").read_bytes())
+        episode = self.titles[1]
+        episode["captions"] = ["ita", "spa"]
+        (self.media/(episode["id"]+".spa.vtt")).write_text("WEBVTT\n\n00:00:00.000 --> 00:00:41.000\nEl viaje continúa\n")
     def library(self):
         result=dict(up=self.titles[:4],library=self.titles[4:8],ready=self.titles[9:],
                     discover=[item for _,items in self.groups for item in items],

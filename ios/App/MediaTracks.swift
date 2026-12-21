@@ -155,12 +155,12 @@ final class MediaTracks {
     guard groups[.subtitles]?.allowsEmptySelection != false, let client = model.client else {
       return
     }
-    for code in ["ita", "eng"] where title.captions?.contains(code) == true {
+    for (code, name) in Caption.languages where title.captions?.contains(code) == true {
       guard let file = try? await Caption.load(title, code: code, movie: movie, client: client)
       else { continue }
       let parsed = await Task.detached(priority: .utility) { Caption.parse(file) }.value
       guard !parsed.isEmpty, self.item === item, !Task.isCancelled else { continue }
-      let choice = Choice(name: code == "ita" ? "Italiano" : "English", option: nil, sidecar: code)
+      let choice = Choice(name: name, option: nil, sidecar: code)
       if options[.subtitles] == nil {
         options[.subtitles] = [Choice(name: "Off", option: nil)]
         current[.subtitles] = "off"
