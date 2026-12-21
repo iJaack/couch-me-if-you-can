@@ -206,6 +206,9 @@ def load_dataset(name, rows):
 
 
 def match_assets(rows, channels, *, logos):
+    def rank(pair):
+        return (not logos and pair[0] not in ('tv.blue.ch', 'xumo.tv'), pair)
+
     result = {}
     for row in rows:
         if row["channel"] not in channels:
@@ -222,7 +225,7 @@ def match_assets(rows, channels, *, logos):
             (not row["in_use"], row["url"])
             if logos else (row["site"], row["site_id"])
         )
-        if key not in result or choice < result[key]:
+        if key not in result or rank(choice) < rank(result[key]):
             result[key] = choice
     return result
 
@@ -357,7 +360,8 @@ def prune_revoked(feed, approvals):
         atomic_json(feed, previous | {"channels": kept})
 
 
-def build(feed, report, allowlist=None, *, get_dataset=fetch, probe_stream=probe, check_logo=public_addresses):
+def build(feed, report, allowlist=None, *, get_dataset=fetch, probe_stream=probe,
+          check_logo=public_addresses, enrich=None):
     # The lock covers both outputs and the allowlist snapshot used by this run.
     with feed.with_name(feed.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -365,6 +369,8 @@ def build(feed, report, allowlist=None, *, get_dataset=fetch, probe_stream=probe
         prune_revoked(feed, approvals)
         rows = candidates(get_dataset)
         reported, selected, removed = evaluate(rows, approvals, probe_stream, check_logo)
+        if enrich is not None:
+            enrich(selected)
         generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         atomic_json(report, {
             "schema": 1, "generated_at": generated_at, "candidates": reported,
