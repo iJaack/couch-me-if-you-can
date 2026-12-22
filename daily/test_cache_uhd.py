@@ -393,3 +393,14 @@ class AutomaticTests(unittest.TestCase):
         self.assertEqual(self.run_pass(), 0)
         self.assertFalse(self.state.db.get('auto_uhd'))
         self.assertEqual(self.source.read_bytes(), b'another download')
+
+    def test_automatic_uhd_yields_when_up_next_or_urgent_is_queued(self):
+        self.state.update([dict(policy.episode(dict(title='Show', ids=dict(trakt=12, imdb='tt1234567', slug='show')), 1, 2), aired=True),
+                           dict(policy.episode(dict(title='Show', ids=dict(trakt=12, imdb='tt1234567', slug='show')), 1, 3), aired=True)],
+                          {}, [], [], set())
+        self.assertEqual(self.run_pass(), 0)
+        self.assertIn(self.identity, self.state.db['auto_uhd'])
+        # Clear pending up-next item; upscale proceeds.
+        other = self.state.file('e-12-1-3')
+        other.write_bytes(b'ready')
+        self.assertEqual(self.run_pass(), 1)

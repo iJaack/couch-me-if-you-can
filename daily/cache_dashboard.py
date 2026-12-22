@@ -11,9 +11,11 @@ import cache_policy as policy
 
 
 class Dashboard:
-    def __init__(self, state, worker_ready):
+    def __init__(self, state, worker_ready, *, work=None, clear_cooldowns=None):
         self.state = state
         self.worker_ready = worker_ready
+        self.work = work
+        self.clear_cooldowns = clear_cooldowns
         self.stages = {}
 
     def record(self, identity, message):
@@ -32,11 +34,12 @@ class Dashboard:
             self.stages[identity] = "Downloading"
             self.record(identity, "Worker started download")
 
-    def finish(self, identity, retry, *, language, message):
+    def finish(self, identity, retry, *, language, message, waiting_for_space=False):
         with self.state.lock:
             self.stages.pop(identity, None)
             self.record(identity, message)
-            self.state.finish(identity, retry, language=language)
+            self.state.finish(identity, retry, language=language,
+                              waiting_for_space=waiting_for_space)
 
     def can_retry(self, identity):
         state = self.state
@@ -62,10 +65,37 @@ class Dashboard:
             state.wake.notify_all()
             return {"ok": True}
 
+    def can_prioritize(self, identity, ordered):
+        state = self.state
+        return (identity in ordered and not state.ready(identity)
+                and not state.is_dropped(identity)
+                and identity not in state.db.get("urgent", ()))
+
+    def prioritize(self, identity):
+        state = self.state
+        with state.wake:
+            ordered = state.ordered()
+            if not self.can_prioritize(identity, ordered):
+                return {"ok": False}
+            previous = state.db.get("dashboard_history", {}).copy()
+            if not state.prioritize(identity):
+                return {"ok": False}
+            self.record(identity, "Prioritized by operator")
+            try:
+                state.persist()
+            except OSError:
+                state.db["dashboard_history"] = previous
+                raise
+            if self.clear_cooldowns is not None:
+                self.clear_cooldowns(identity)
+            state.wake.notify_all()
+            return {"ok": True}
+
     def snapshot(self):
         state = self.state
         with state.lock:
             ordered = state.ordered()
+            urgent = set(state.db.get("urgent", ()))
             local_files = {}
             picture_bytes = 0
             for file in state.media.glob("*.mp4"):
@@ -86,6 +116,8 @@ class Dashboard:
                 language = state.future_language(identity)
                 deadline = abs(state.db["retry"].get(identity, 0))
                 scheduled = identity in ordered and self.can_retry(identity)
+                prioritized = identity in urgent
+                can_prioritize = self.can_prioritize(identity, ordered)
                 worker_stage = self.stages.get(identity, "Downloading")
                 if identity in state.downloads and state.ready(identity) and (
                         identity in state.blends or identity in state.picture_reservations):
@@ -103,11 +135,15 @@ class Dashboard:
                 rows.append(dict(id=identity, name=item["name"], season=item.get("season"),
                                  episode=item.get("episode"), status=status, canRetry=scheduled,
                                  retryAt=deadline if scheduled else None, language=language,
+                                 prioritized=prioritized, canPrioritize=can_prioritize,
                                  attempts=state.db.get("dashboard_history", {}).get(identity, [])))
                 if len(rows) == 128:
                     break
-            return dict(bytes=picture_bytes + sum(meta.st_size for meta in local_files.values()),
-                        limit=policy.CAP, workerReady=self.worker_ready(), items=rows)
+            result = dict(bytes=picture_bytes + sum(meta.st_size for meta in local_files.values()),
+                          limit=policy.CAP, workerReady=self.worker_ready(), items=rows)
+            if self.work is not None:
+                result["health"] = state.health(self.work, trakt_ok=self.worker_ready())
+            return result
 
 
 class Control(socketserver.UnixStreamServer):
@@ -131,6 +167,9 @@ class Handler(socketserver.StreamRequestHandler):
             elif (isinstance(request, dict) and request.get("action") == "retry"
                   and isinstance(request.get("id"), str) and policy.ID.fullmatch(request["id"])):
                 result = self.server.dashboard.retry(request["id"])
+            elif (isinstance(request, dict) and request.get("action") == "prioritize"
+                  and isinstance(request.get("id"), str) and policy.ID.fullmatch(request["id"])):
+                result = self.server.dashboard.prioritize(request["id"])
             else:
                 result = {"ok": False}
             self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")

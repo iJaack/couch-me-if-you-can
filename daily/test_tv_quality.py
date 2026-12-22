@@ -92,6 +92,8 @@ class AutomaticDownloads(unittest.TestCase):
 
     def download(self, svc, item, *, accepted=True):
         identity = item['id']
+        if item['kind'] == 'movie':
+            svc.state.file(NEXT['id']).write_bytes(b'existing-next')
 
         def acquire(row, addon, work, commit, *args, **kwargs):
             self.assertEqual(row['id'], identity)

@@ -1,15 +1,34 @@
 import SwiftUI
 
+struct CacheHealthSnapshot: Decodable, Sendable {
+  let status: String
+  let code: String?
+  let message: String?
+  let freeBytes: Int64?
+  let reserveBytes: Int64?
+
+  var degraded: Bool { status == "degraded" }
+}
+
 struct CacheDashboardSnapshot: Decodable, Sendable {
   let bytes: Int64
   let limit: Int64
   let workerReady: Bool
+  let health: CacheHealthSnapshot?
   let items: [CacheQueueItem]
 
   var usage: String {
     let used = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     let capacity = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
     return "\(used) of \(capacity)"
+  }
+
+  var freeDisk: String {
+    guard let freeBytes = health?.freeBytes else { return "—" }
+    let free = ByteCountFormatter.string(fromByteCount: freeBytes, countStyle: .file)
+    guard let reserveBytes = health?.reserveBytes else { return free }
+    let reserve = ByteCountFormatter.string(fromByteCount: reserveBytes, countStyle: .file)
+    return "\(free) (\(reserve) floor)"
   }
 }
 
@@ -53,6 +72,8 @@ struct CacheQueueItem: Decodable, Identifiable, Sendable {
   let canRetry: Bool
   let retryAt: TimeInterval?
   let language: String?
+  let prioritized: Bool?
+  let canPrioritize: Bool?
   let attempts: [Attempt]
 
   var label: String {
@@ -120,10 +141,18 @@ struct ServerDashboard: View {
         let worker = refreshFailed ? "Unavailable" : snapshot.map {
           $0.workerReady ? "Running" : "Waiting for Trakt"
         } ?? "Checking…"
+        let lowDisk = snapshot?.health?.code == "low_disk"
         metric("Cache worker", worker, icon: "gearshape.2")
         metric("Media cache", snapshot?.usage ?? "—", icon: "internaldrive")
+        metric("Free disk", snapshot?.freeDisk ?? "—", icon: "externaldrive", tint: lowDisk ? .orange : nil)
         metric("Private connection", route.map { $0.origin == nil ? "Unavailable" : "Tailscale" } ?? "Checking…",
                icon: "lock.shield")
+      }
+
+      if let health = snapshot?.health, health.degraded, let message = health.message {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+          .font(.callout)
+          .foregroundStyle(.orange)
       }
 
       if refreshFailed {
@@ -229,14 +258,28 @@ struct ServerDashboard: View {
     await refresh()
   }
 
-  private func metric(_ name: String, _ value: String, icon: String) -> some View {
+  @MainActor private func prioritize(_ item: CacheQueueItem) async {
+    guard item.canPrioritize == true, !retrying, !refreshing, !refreshFailed else { return }
+    retrying = true
+    defer { retrying = false }
+    do {
+      let accepted = try await MacHost.prioritizeCacheItem(item.id)
+      retryFeedback[item.id] = accepted ? "Prioritized — moving to front" : "This item can’t be prioritized right now."
+    } catch {
+      retryFeedback[item.id] = "Couldn’t confirm prioritization. Check the queue."
+    }
+    retrying = false
+    await refresh()
+  }
+
+  private func metric(_ name: String, _ value: String, icon: String, tint: Color? = nil) -> some View {
     HStack(spacing: 10) {
       Image(systemName: icon)
-        .font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 24)
+        .font(.system(size: 17)).foregroundStyle(tint ?? .secondary).frame(width: 24)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 4) {
         Text(name).font(.caption).foregroundStyle(.secondary)
-        Text(value).font(.callout.weight(.semibold))
+        Text(value).font(.callout.weight(.semibold)).foregroundStyle(tint ?? .primary)
       }
       Spacer(minLength: 0)
     }
@@ -286,9 +329,20 @@ struct ServerDashboard: View {
         LabeledContent("Required audio", value: language)
         LabeledContent("Required captions", value: language)
       }
+      if item.prioritized == true {
+        Label("Prioritized — moving to front", systemImage: "arrow.up.circle.fill")
+          .foregroundStyle(.mint)
+      }
       if let message = retryFeedback[item.id] {
-        Label(message, systemImage: message == "Retry queued" ? "checkmark.circle" : "info.circle")
-          .foregroundStyle(message == "Retry queued" ? Color.mint : Color.secondary)
+        let ok = message == "Retry queued" || message == "Prioritized — moving to front"
+        Label(message, systemImage: ok ? "checkmark.circle" : "info.circle")
+          .foregroundStyle(ok ? Color.mint : Color.secondary)
+      }
+      if item.canPrioritize == true {
+        Button("Prioritize now", systemImage: "arrow.up.circle") { Task { await prioritize(item) } }
+          .buttonStyle(.borderedProminent)
+          .tint(.blue)
+          .disabled(retrying || refreshing || refreshFailed)
       }
       if item.canRetry {
         Button("Retry now", systemImage: "arrow.clockwise") { Task { await retry(item) } }

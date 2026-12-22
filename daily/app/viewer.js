@@ -467,9 +467,18 @@ window.createViewer = function (api) {
     var pill=host.querySelector('.connection');
     if(!pill)return;
     var state=window.lettoCache.connection();
-    pill.hidden=!state;
-    pill.classList.toggle('connected',state==='Mini connected');
-    setText(pill,trakt.status()||state);
+    var health=window.lettoCache.health&&window.lettoCache.health();
+    var degraded=health&&health.status==='degraded';
+    var label=trakt.status();
+    var warning=false;
+    if(!label&&degraded&&state==='Mini connected'){
+      warning=true;
+      label=health.code==='low_disk'?'Mini disk low':health.code==='rebuilding'?'Rebuilding cache':'Mini sync paused';
+    }
+    pill.hidden=!(label||state);
+    pill.classList.toggle('connected',!warning&&state==='Mini connected');
+    pill.classList.toggle('warning',warning);
+    setText(pill,label||state);
   }
   function closeDialog(){
     if(!dialog)return;
@@ -652,8 +661,23 @@ window.createViewer = function (api) {
     item=item&&item.name?item:currentItem();
     if(!item)return;
     var id=trakt.key(item), cache=window.lettoCache.info(item), actions=[], notes=[];
+    var health=window.lettoCache.health&&window.lettoCache.health();
     var playLabel=item.progress||(trakt.point(id)||{}).position?'Resume':item.number?'Watch live':cache&&cache.status==='Ready'?'Play':'Open';
     if(item.app||item.number||cache&&cache.status==='Ready')actions.push([playLabel,function(){play(item);}]);
+    if(cache&&cache.status!=='Ready'&&cache.status!=='Mini offline'){
+      if(cache.stage)notes.push(cache.stage);
+      if(health&&health.status==='degraded'&&health.message)notes.push(health.message);
+      if(cache.prioritized){
+        notes.push('Prioritized — downloading next');
+      }else if(window.lettoCache.prioritize){
+        actions.push(['Download first',function(){
+          window.lettoCache.prioritize(item,function(ok){
+            closeDialog();
+            api.toast(ok?'Prioritized — downloading next':'Could not prioritize right now');
+          });
+        }]);
+      }
+    }
     if(id){
       var family=trakt.family(id), recent=trakt.history(id), point=trakt.point(id);
       var tag=id.charAt(0)==='e'?'S'+id.split('-')[2]+' · E'+id.split('-')[3]:id.charAt(0)==='m'?'Movie':'Series';

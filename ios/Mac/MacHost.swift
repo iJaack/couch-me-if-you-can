@@ -162,6 +162,14 @@ enum MacHost {
     }.value
   }
 
+  static func prioritizeCacheItem(_ id: String) async throws -> Bool {
+    struct Response: Decodable { let ok: Bool }
+    return try await Task.detached(priority: .userInitiated) {
+      let response = try runCompanion(["cache-dashboard", "--base", cache.path, "--prioritize", id])
+      return try JSONDecoder().decode(Response.self, from: response).ok
+    }.value
+  }
+
   static func issue(local: Bool = false) async throws -> Invitation {
     try await Task.detached(priority: .userInitiated) {
       guard detected, let origin = privateOrigin() else { throw HubError.service }

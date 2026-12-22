@@ -248,4 +248,30 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(data["futureLanguages"],{"2":"eng"})
         self.assertEqual(data["library"][0]["status"],"Queued")
         self.assertEqual(data["discover"][0]["synopsis"],"hi")
+
+    def test_prioritize_and_health_forwarding(self):
+        payload = dict(id="e-2-2-1")
+        self.assertEqual(self.send("prioritize", payload)[0], 401)
+        self.pair()
+        self.assertEqual(self.send("prioritize", dict(id="bad"))[0], 400)
+        status, reply, _ = self.send("prioritize", payload)
+        self.assertEqual((status, reply), (200, {"ok": True, "prioritized": True}))
+        self.assertEqual(self.backend.events[-1], ("event", dict(id="e-2-2-1", action="prioritize")))
+        f = self.root
+        store(f/"lan-cache.json", {"token": "private"})
+        store(f/"daily.json", dict(up=[dict(name="Two", slug="two", season=2, episode=3)]))
+        (f/"media-cache").mkdir(exist_ok=True)
+        store(f/"media-cache/state.json", dict(items={"e-2-2-3": dict(name="Two", season=2, episode=3)}))
+        b = Companion(f)
+        b.call = lambda x: dict(
+            up={"two|2|3|Two": "e-2-2-3"}, films=[],
+            items={"e-2-2-3": dict(status="Queued", prioritized=True, stage="Downloading")},
+            health=dict(status="degraded", code="low_disk", message="Mini disk low"),
+        )
+        data = b.library()
+        self.assertIn("prioritize", data["capabilities"])
+        self.assertIn("health", data["capabilities"])
+        self.assertEqual(data["health"]["code"], "low_disk")
+        self.assertTrue(data["up"][0]["prioritized"])
+        self.assertEqual(data["up"][0]["stage"], "Downloading")
         self.assertNotIn("private",json.dumps(data))

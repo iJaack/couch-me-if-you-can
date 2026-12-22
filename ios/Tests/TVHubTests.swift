@@ -329,4 +329,27 @@ final class TVHubTests: XCTestCase {
       } catch HubError.expired {}
     }
   #endif
+
+  func testCacheHealthAndPrioritizedDecodingBackwardCompatible() throws {
+    let legacy =
+      #"{"up":[{"id":"e-1-2-9","name":"Legacy","season":2,"episode":9,"status":"Queued","synopsis":""}],"library":[],"ready":[],"discover":[]}"#
+    let legacyShelves = try JSONDecoder().decode(Shelves.self, from: Data(legacy.utf8))
+    XCTAssertNil(legacyShelves.health)
+    XCTAssertNil(legacyShelves.up[0].prioritized)
+    XCTAssertNil(legacyShelves.up[0].stage)
+    XCTAssertEqual(legacyShelves.up[0].availability, "Queued")
+
+    let rich = """
+      {"up":[
+        {"id":"e-1-2-9","name":"Downloading Ep","season":2,"episode":9,"status":"Queued","synopsis":"","prioritized":true,"stage":"Downloading"},
+        {"id":"e-1-2-10","name":"Prioritized Ep","season":2,"episode":10,"status":"Queued","synopsis":"","prioritized":true}
+      ],"library":[],"ready":[],"discover":[],"capabilities":["prioritize","health"],
+      "health":{"status":"degraded","code":"low_disk","message":"Mini disk low (0.5 GB above 30 GB reserve) — downloads paused","freeBytes":30500000000,"reserveBytes":30000000000}}
+      """
+    let shelves = try JSONDecoder().decode(Shelves.self, from: Data(rich.utf8))
+    XCTAssertEqual(shelves.health?.degraded, true)
+    XCTAssertEqual(shelves.health?.heading, "Mini disk low")
+    XCTAssertEqual(shelves.up[0].availability, "Downloading on Mini")
+    XCTAssertEqual(shelves.up[1].availability, "Prioritized")
+  }
 }
