@@ -135,8 +135,13 @@ window.lettoCache = (function () {
       return data.subtitles.indexOf(code)>=0;
     }):[];
     var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';
+    var stage=typeof data.stage==='string'?data.stage.trim().slice(0,60):'';
     return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
+      prioritized:data.prioritized===true,stage:stage,
       subtitles:subtitles,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
+  }
+  function health() {
+    return reachable&&view&&view.health&&typeof view.health.status==='string'?view.health:null;
   }
   function event(id,action,done,session){
     request('POST','event',{id:id,session:session,action:action},done||function(){});
@@ -192,6 +197,16 @@ window.lettoCache = (function () {
   function pin(item) {
     var data=info(item);
     if(data)event(data.id,'pin',refresh,'letto-pin-action');
+  }
+  function prioritize(item,done) {
+    var data=info(item);
+    if(!data||data.status==='Ready'||data.status==='Mini offline'){if(done)done(false);return;}
+    request('POST','event',{id:data.id,action:'prioritize'},function(reply){
+      var ok=!!(reply&&reply.ok);
+      if(ok&&view&&view.items&&view.items[data.id])view.items[data.id].prioritized=true;
+      refresh();
+      if(done)done(ok);
+    });
   }
   function next(id){
     var entry=view&&view.next&&view.next[id];
@@ -307,7 +322,7 @@ window.lettoCache = (function () {
     return started;
   }
   setInterval(refresh,15000);
-  return {configure:configure,refresh:refresh,info:info,pin:pin,play:play,cards:cards,
+  return {configure:configure,refresh:refresh,info:info,pin:pin,prioritize:prioritize,health:health,play:play,cards:cards,
     cardId:cardId,progress:progress,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
     youtubeTopics:youtubeTopics,saveYoutubeTopics:saveYoutubeTopics,

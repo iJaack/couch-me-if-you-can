@@ -16,15 +16,27 @@ from source import key
 from trakt_api import stamp
 from discover import SERVICES
 import cache_subtitles
-from cache_media import SOURCE_LIMIT, matches_movie_runtime, movie_runtime
+from cache_media import (
+    ISO639_1_TO_2,
+    ISO639_2_ALIASES,
+    SOURCE_LIMIT,
+    matches_movie_runtime,
+    movie_runtime,
+    normalize_language,
+)
 
 
 CAP = 50_000_000_000
 FREE = 30_000_000_000
+DISK_LOW_HEADROOM = 2_000_000_000
+DISK_RECOVERY_HEADROOM = 4_000_000_000
 RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
 QUALITY_RETRY = 6 * 60 * 60
 QUALITY_ATTEMPTS = 3
+BLEND_RETRY = 24 * 60 * 60
+MAX_URGENT = 5
+DEFAULT_LANGUAGES = ('ita', 'eng')
 ID = re.compile(r'(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})')
 REJECTED = re.compile(r'(m-[1-9][0-9]{0,11})-[a-z0-9_]{8}')
 IMDB = re.compile(r'tt[0-9]{7,10}')
@@ -70,9 +82,13 @@ def episode(show, season, number):
     if not ID.fullmatch(identity) or not SLUG.fullmatch(slug):
         raise ValueError('Invalid episode identifier')
     imdb = show['ids'].get('imdb')
-    return dict(id=identity,kind='series',trakt=int(trakt),slug=slug,name=show['title'][:110],
+    item = dict(id=identity,kind='series',trakt=int(trakt),slug=slug,name=show['title'][:110],
                 imdb=imdb if isinstance(imdb,str) and IMDB.fullmatch(imdb) else None,
                 season=int(season),episode=int(number))
+    original = normalize_language(show.get('language') or show.get('original_language'))
+    if original:
+        item['original_language'] = original
+    return item
 
 
 def movie(show):
@@ -80,10 +96,14 @@ def movie(show):
     if not ID.fullmatch(ID_):
         raise ValueError('Invalid film identifier')
     imdb = show['ids'].get('imdb')
-    return dict(id=ID_,kind='movie',trakt=int(show['ids']['trakt']),name=show['title'][:110],
+    item = dict(id=ID_,kind='movie',trakt=int(show['ids']['trakt']),name=show['title'][:110],
                 year=show.get('year'),tmdb=show['ids'].get('tmdb'),
                 runtime=movie_runtime(show.get('runtime')),
                 imdb=imdb if isinstance(imdb,str) and IMDB.fullmatch(imdb) else None)
+    original = normalize_language(show.get('language') or show.get('original_language'))
+    if original:
+        item['original_language'] = original
+    return item
 
 
 def release(value, now):
@@ -131,27 +151,53 @@ def next_episode(show, detail, now):
     if not after or not release(after.get('first_aired'),now):
         return None
     ids = dict(trakt=show['trakt'],imdb=show['imdb'],slug=show['slug'])
-    item = episode(dict(ids=ids,title=show['name']),after['season'],after['number'])
+    payload = dict(ids=ids,title=show['name'])
+    if show.get('original_language'):
+        payload['original_language'] = show['original_language']
+    item = episode(payload,after['season'],after['number'])
     item['aired'] = True
     item.update(episode_metadata(after.get('title')))
     return item
 
 
 class State:
-    def __init__(self, path, media, now=time.time):
+    def __init__(self, path, media, now=time.time, *, default_languages=DEFAULT_LANGUAGES):
         self.path,self.media,self.now = Path(path),Path(media),now
+        self.default_languages = tuple(
+            code for code in (normalize_language(c) for c in default_languages) if code
+        ) or DEFAULT_LANGUAGES
         self.lock = threading.RLock()
         self.wake = threading.Condition(self.lock)
         self.downloads = {}
         self.picture_reservations = {}
         self.quality_repairs = set()
-        self.pending_blends = {}
         self.blends = set()
         self.episode_started = {}
         self.movie_checks = {}
         self.movie_repairs = set()
+        self._planned_removals = 0
+        self._was_low_disk = False
+        self._stages = None
         self.db = load(self.path, {'items':{},'leases':{},'links':{},'films':[],
-                                  'up':[],'hot':[],'pins':[],'watched':[],'retry':{}})
+                                  'up':[],'hot':[],'prefetch':[],'urgent':[],
+                                  'pins':[],'watched':[],'retry':{},
+                                  'pending_blends':{},'blend_checked':{},'space_waiters':[]})
+        self.db.setdefault('urgent', [])
+        self.db.setdefault('prefetch', [])
+        self.db.setdefault('pending_blends', {})
+        self.db.setdefault('blend_checked', {})
+        self.db.setdefault('space_waiters', [])
+        self._was_low_disk = bool(self.db.get('disk_low'))
+        if self.detect_external_wipe():
+            self.persist()
+
+    @property
+    def pending_blends(self):
+        return self.db.setdefault('pending_blends', {})
+
+    @pending_blends.setter
+    def pending_blends(self, value):
+        self.db['pending_blends'] = value
 
     def file(self, identity):
         if not isinstance(identity,str) or not ID.fullmatch(identity):
@@ -258,7 +304,7 @@ class State:
 
     def take_quality_repair(self):
         with self.lock:
-            if self.quality_repairs:
+            if self.quality_repairs or self.has_foreground_queue():
                 return None
             for identity in self.ordered():
                 if (not identity.startswith('e-') or identity in self.downloads
@@ -281,15 +327,17 @@ class State:
                 self.quality_repairs.add(identity)
                 return self.db['items'][identity].copy(), signature
 
-    def finish_quality_repair(self, identity, signature, *, preempted):
+    def finish_quality_repair(self, identity, signature, *, preempted=False, refund=False, retry_after=None):
         with self.wake:
             self.quality_repairs.discard(identity)
             self.downloads.pop(identity, None)
             self.wake.notify_all()
             retries = self.db.get('quality_retries', {})
             retry = retries.get(identity)
-            if preempted and retry and retry[0] == list(signature):
-                retries[identity] = [retry[0], retry[1] - 1, self.now() + 60]
+            if retry and retry[0] == list(signature) and (preempted or refund or retry_after is not None):
+                attempts = max(0, retry[1] - 1) if (preempted or refund) else retry[1]
+                delay = (60 if (preempted or refund) else QUALITY_RETRY) if retry_after is None else retry_after
+                retries[identity] = [retry[0], attempts, self.now() + delay]
                 self.persist()
 
     def commit_quality_repair(self, identity, original, staged, verified, quality):
@@ -353,21 +401,27 @@ class State:
         self.db['leases']={k:v for k,v in self.db['leases'].items() if v['until']>self.now()}
         if 'episode_sessions' in self.db:
             self.db['episode_sessions']={k:v for k,v in self.db['episode_sessions'].items() if v['until']>self.now()}
-        save(self.path,self.db)
+        snapshot = self.db
+        pending = self.db.get('pending_blends')
+        if isinstance(pending, dict) and any(not isinstance(value, dict) for value in pending.values()):
+            snapshot = dict(self.db, pending_blends={k: v for k, v in pending.items() if isinstance(v, dict)})
+        save(self.path, snapshot)
 
     def update(self, episodes, links, movies, hot, watched, audits=(), successors=None, *,
-               watchlist_shows=(), complete_feed=True, dropped_shows=()):
+               watchlist_shows=(), complete_feed=True, dropped_shows=(), prefetch=()):
         """Only call after a complete, successful Trakt snapshot."""
         with self.lock:
             self.db['dropped_shows']=sorted(dropped_shows)
             episodes=[item for item in episodes if not self.is_dropped(item['id'])]
             hot=[item for item in hot if not self.is_dropped(item['id'])]
+            prefetch=[item for item in prefetch if not self.is_dropped(item['id'])]
             watchlist_shows=[item for item in watchlist_shows if not self.is_dropped(item['id'])]
             links={key:identity for key,identity in links.items() if not self.is_dropped(identity)}
-            self.db['items'].update({x['id']:x for x in (*episodes,*movies,*hot,*watchlist_shows)})
+            self.db['items'].update({x['id']:x for x in (*episodes,*movies,*hot,*prefetch,*watchlist_shows)})
             self.db.update(links=links,up=[x['id'] for x in episodes],films=[x['id'] for x in movies],
                            watchlist_shows=[x['id'] for x in watchlist_shows],
-                           hot=[x['id'] for x in hot],watched=sorted(watched))
+                           hot=[x['id'] for x in hot],prefetch=[x['id'] for x in prefetch],
+                           watched=sorted(watched))
             if successors is not None:
                 self.db['successors']=successors
             if 'successors' in self.db:
@@ -378,7 +432,8 @@ class State:
             self.db['pins'] = [i for i in self.db['pins'] if not self.is_dropped(i)
                                and not (i.startswith('e-') and i in idle_watched)]
             pins = set(self.db['pins'])
-            keep=set(self.db['up']+self.db['films']+self.db['watchlist_shows']+self.db['hot'])|pins|busy
+            keep=(set(self.db['up']+self.db['films']+self.db['watchlist_shows']
+                      +self.db['hot']+self.db['prefetch'])|pins|busy)
             with cache_subtitles.media_lock(self.media):
                 self.evict_dropped(busy)
                 for identity in idle_watched-pins:
@@ -400,10 +455,21 @@ class State:
                 else:
                     # A missing Up Next snapshot breaks the observed absence streak.
                     self.db.pop('off_queue_since',None)
+                self.detect_external_wipe()
+            ordered_set = set(self.ordered())
+            self.db['urgent'] = [i for i in self.db.get('urgent', [])
+                                 if i in ordered_set and not self.is_dropped(i) and not self.ready(i)]
+            for identity in tuple(self.pending_blends):
+                if self.is_dropped(identity) or identity not in ordered_set:
+                    del self.pending_blends[identity]
             for identity in self.db['items'].keys()-keep:
                 if not self.file_signature(identity):
                     del self.db['items'][identity]
                     self.db['retry'].pop(identity,None)
+                    self.db.get('blend_checked',{}).pop(identity,None)
+                    self.pending_blends.pop(identity,None)
+                    if identity in self.db.get('space_waiters',[]):
+                        self.db['space_waiters'].remove(identity)
             self.persist()
 
     def evict_dropped(self, busy):
@@ -423,6 +489,8 @@ class State:
 
     def remove_media(self, identity):
         video = self.file(identity)
+        if not video.is_symlink() and video.is_file():
+            self._planned_removals += 1
         self.discard_picture(identity)
         video.unlink(missing_ok=True)
         for code in cache_subtitles.CODES:
@@ -431,6 +499,116 @@ class State:
         self.db.get('language_versions',{}).pop(identity,None)
         self.db.get('auto_uhd', {}).pop(identity, None)
         self.db.get('quality_retries', {}).pop(identity, None)
+        self.db.get('blend_checked', {}).pop(identity, None)
+        self.db.get('pending_blends', {}).pop(identity, None)
+
+    def detect_external_wipe(self):
+        with self.lock:
+            if not self.media.is_dir():
+                return False
+            current_ready = sum(
+                1 for p in self.media.glob('*.mp4')
+                if not p.is_symlink() and p.is_file() and ID.fullmatch(p.stem)
+            )
+            previous = self.db.get('last_ready_count', 0)
+            planned = self._planned_removals
+            self._planned_removals = 0
+            wiped = False
+            if previous >= 3 and current_ready == 0 and planned < previous:
+                print('Cache unexpected media loss detected; rebuilding Up Next first', previous, flush=True)
+                self.db['rebuilding'] = {'at': self.now(), 'lost': previous}
+                for identity in self.db.get('up', []):
+                    self.db['retry'].pop(identity, None)
+                self.db['space_waiters'] = []
+                wiped = True
+            elif self.db.get('rebuilding'):
+                ordered_set = set(self.ordered())
+                eligible_up = [i for i in self.db.get('up', []) if i in ordered_set]
+                if all(self.ready(i) for i in eligible_up):
+                    self.db.pop('rebuilding', None)
+            self.db['last_ready_count'] = current_ready
+            return wiped
+
+    def note_space_wait(self, identity, work=None):
+        with self.lock:
+            if work is not None:
+                try:
+                    free = shutil.disk_usage(work).free
+                except OSError:
+                    free = 0
+                if free >= FREE + DISK_RECOVERY_HEADROOM:
+                    return False
+            self._was_low_disk = True
+            self.db['disk_low'] = True
+            waiters = self.db.setdefault('space_waiters', [])
+            if identity not in waiters:
+                waiters.append(identity)
+            return True
+
+    def check_disk_recovery(self, work):
+        with self.wake:
+            try:
+                free = shutil.disk_usage(work).free
+            except OSError:
+                return False
+            if free < FREE + DISK_LOW_HEADROOM:
+                self._was_low_disk = True
+                if not self.db.get('disk_low'):
+                    self.db['disk_low'] = True
+                    try:
+                        self.persist()
+                    except OSError as error:
+                        print('Cache low disk save deferred', type(error).__name__, flush=True)
+                return False
+            if free >= FREE + DISK_RECOVERY_HEADROOM and self._was_low_disk:
+                waiters = list(self.db.get('space_waiters', []))
+                self._was_low_disk = False
+                self.db.pop('disk_low', None)
+                qretries = self.db.get('quality_retries', {})
+                for identity in waiters:
+                    self.db['retry'].pop(identity, None)
+                    if identity in qretries:
+                        row = qretries[identity]
+                        qretries[identity] = [row[0], row[1], 0]
+                self.db['space_waiters'] = []
+                try:
+                    self.persist()
+                except OSError as error:
+                    print('Cache disk recovery save deferred', type(error).__name__, flush=True)
+                self.wake.notify_all()
+                return True
+            return False
+
+    def health(self, work, *, trakt_ok=True):
+        with self.lock:
+            free_bytes = shutil.disk_usage(work).free
+            cache_bytes = (sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())
+                           if self.media.is_dir() else 0)
+            headroom = free_bytes - FREE
+            ordered_set = set(self.ordered())
+            queued_up = sum(1 for i in self.db.get('up', []) if i in ordered_set and not self.ready(i))
+            active_downloads = len(self.downloads)
+            if free_bytes < FREE + DISK_LOW_HEADROOM or (
+                    self._was_low_disk and free_bytes < FREE + DISK_RECOVERY_HEADROOM):
+                status = 'degraded'
+                code = 'low_disk'
+                message = f'Mini disk low ({max(0, headroom) / 1e9:.1f} GB above 30 GB reserve) — downloads paused'
+            elif self.db.get('rebuilding'):
+                status = 'degraded'
+                code = 'rebuilding'
+                message = 'Media cache rebuilding — Up Next prioritized'
+            elif not trakt_ok:
+                status = 'degraded'
+                code = 'sync_paused'
+                message = 'Waiting for Trakt sync'
+            else:
+                status = 'ok'
+                code = None
+                message = None
+            return dict(status=status, code=code, message=message,
+                        freeBytes=free_bytes, reserveBytes=FREE,
+                        cacheBytes=cache_bytes, cacheLimit=CAP,
+                        activeDownloads=active_downloads, queuedUpNext=queued_up)
 
     def expire_off_queue(self, keep, now):
         previous=self.db.get('off_queue_since',{})
@@ -472,11 +650,118 @@ class State:
     def ordered(self):
         blocked=set(self.db['watched'])-set(self.db['pins'])
         repairs = [i for i in self.db['films'] if i in self.movie_repairs]
-        ordered = dict.fromkeys(self.db['hot']+self.db['up']+repairs+self.db['films']+
-                                self.db.get('watchlist_shows',[])+self.db['pins'])
-        return [i for i in ordered if i not in blocked and self.db['items'][i].get('aired')
+        ordered = dict.fromkeys(
+            self.db.get('urgent', [])
+            + self.db['hot']
+            + self.db['up']
+            + repairs
+            + self.db.get('prefetch', [])
+            + self.db['films']
+            + self.db.get('watchlist_shows', [])
+            + self.db['pins']
+        )
+        return [i for i in ordered if i in self.db['items'] and i not in blocked
+                and self.db['items'][i].get('aired')
                 and self.db['items'][i].get('imdb')
                 and (not i.startswith('m-') or movie_runtime(self.db['items'][i].get('runtime')))]
+
+    def priority_tier(self, identity):
+        if identity in self.db.get('urgent', ()):
+            return 0
+        if identity in self.db['hot']:
+            return 1
+        if identity in self.db['up']:
+            return 2
+        if identity in self.movie_repairs:
+            return 3
+        if identity in self.db.get('prefetch', ()):
+            return 4
+        return 5
+
+    def has_foreground_queue(self, *, exclude=None):
+        with self.lock:
+            now = self.now()
+            for identity in self.ordered():
+                if identity == exclude or self.priority_tier(identity) > 2:
+                    continue
+                if identity in self.downloads and identity not in self.picture_reservations and identity not in self.blends:
+                    return True
+                if not self.ready(identity) and abs(self.db['retry'].get(identity, 0)) <= now:
+                    return True
+            return False
+
+    def prioritize(self, identity):
+        with self.wake:
+            if (not isinstance(identity, str) or not ID.fullmatch(identity)
+                    or self.is_dropped(identity) or self.ready(identity)
+                    or identity not in self.ordered()):
+                return False
+            previous_urgent = list(self.db.get('urgent', []))
+            had_retry = identity in self.db['retry']
+            previous_retry = self.db['retry'].pop(identity, None)
+            previous_waiters = list(self.db.get('space_waiters', []))
+            self.db['urgent'] = [identity, *[i for i in previous_urgent if i != identity]][:MAX_URGENT]
+            if identity in previous_waiters:
+                self.db['space_waiters'] = [i for i in previous_waiters if i != identity]
+            try:
+                self.persist()
+            except OSError:
+                self.db['urgent'] = previous_urgent
+                self.db['space_waiters'] = previous_waiters
+                if had_retry:
+                    self.db['retry'][identity] = previous_retry
+                raise
+            self.wake.notify_all()
+            return True
+
+    def target_languages(self, identity, default_languages=None):
+        explicit = self.future_language(identity)
+        if explicit:
+            return [explicit]
+        base = list(default_languages or self.default_languages)
+        native = normalize_language(self.db['items'].get(identity, {}).get('original_language'))
+        if native and native not in base:
+            base.append(native)
+        return base
+
+    def enqueue_blend(self, identity, primary, signature):
+        if not signature:
+            return
+        with self.lock:
+            pair = list(primary[1:3]) if isinstance(primary, (tuple, list)) and len(primary) >= 3 else []
+            self.db.setdefault('pending_blends', {})[identity] = {
+                'signature': list(signature),
+                'primary': pair,
+            }
+
+    def mark_blend_checked(self, identity, signature, *, retry_after=None):
+        if not signature:
+            return
+        with self.lock:
+            self.db.setdefault('blend_checked', {})[identity] = {
+                'signature': list(signature),
+                'next': None if retry_after is None else self.now() + retry_after,
+            }
+
+    def backfill_pending_blends(self):
+        with self.lock:
+            now = self.now()
+            for identity in dict.fromkeys(self.db['hot'] + self.db['up']):
+                if (self.is_dropped(identity) or not self.ready(identity)
+                        or identity in self.blends or identity in self.pending_blends
+                        or self.future_language(identity)):
+                    continue
+                sig = self.file_signature(identity)
+                if not sig:
+                    continue
+                entry = self.db.get('blend_checked', {}).get(identity)
+                if entry == list(sig):
+                    continue
+                if isinstance(entry, dict) and entry.get('signature') == list(sig):
+                    next_try = entry.get('next')
+                    if next_try is None or next_try > now:
+                        continue
+                self.enqueue_blend(identity, (), sig)
 
     def future_language(self, identity):
         if not identity.startswith('e-'):
@@ -530,17 +815,26 @@ class State:
     def task(self, prefer_movies=False):
         with self.lock:
             ordered = self.ordered()
-            if prefer_movies:
-                ordered.sort(key=lambda i: self.db['items'][i]['kind'] != 'movie')
+            eligible = []
+            now = self.now()
             for i in ordered:
-                if i in self.downloads or abs(self.db['retry'].get(i,0))>self.now():
+                if i in self.downloads or abs(self.db['retry'].get(i,0))>now:
                     continue
                 signature, code = self.file_signature(i), self.future_language(i)
                 if not signature or self.replacement(i,signature,code):
-                    item = self.db['items'][i].copy()
-                    if code:
-                        item.update(preferred_language=code,cache_signature=signature)
-                    return item
+                    eligible.append((i, signature, code))
+            if not eligible:
+                return None
+            chosen = eligible[0]
+            # Movie preference only skips speculative/background items (tier >= 3),
+            # never urgent, actively watching next, or visible Up Next episodes.
+            if prefer_movies and self.priority_tier(chosen[0]) >= 3:
+                chosen = next((row for row in eligible if self.db['items'][row[0]]['kind'] == 'movie'), chosen)
+            i, signature, code = chosen
+            item = self.db['items'][i].copy()
+            if code:
+                item.update(preferred_language=code,cache_signature=signature)
+            return item
 
     def take(self, prefer_movies=False):
         with self.lock:
@@ -570,10 +864,19 @@ class State:
                     or self.file_signature(identity)!=signature
                     or (signature and not self.replacement(identity,signature,language))):
                 return True
-            if not prioritize_next or identity in self.db['hot']:
+            my_tier = self.priority_tier(identity)
+            if my_tier == 0:
                 return False
             todo = self.task()
-            return bool(todo and todo['id']!=identity and todo['id'] in self.db['hot'])
+            if not todo or todo['id'] == identity:
+                return False
+            todo_tier = self.priority_tier(todo['id'])
+            # Always preempt background/prefetch/movie work for urgent, hot, or Up Next.
+            if my_tier >= 3 and todo_tier <= 2:
+                return True
+            if not prioritize_next:
+                return False
+            return todo_tier < my_tier and todo_tier <= 1
 
     def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None, *,
                language=None, signature=None, fallback_for=None):
@@ -616,9 +919,17 @@ class State:
                         raise
                 self.discard_picture(identity)
                 self.record_language(identity,self.file_signature(identity),language)
+                if identity in self.db.get('urgent', []):
+                    self.db['urgent'].remove(identity)
+                if identity in self.db.get('space_waiters', []):
+                    self.db['space_waiters'].remove(identity)
                 return True
             os.replace(staged,video)
             self.discard_picture(identity)
+            if identity in self.db.get('urgent', []):
+                self.db['urgent'].remove(identity)
+            if identity in self.db.get('space_waiters', []):
+                self.db['space_waiters'].remove(identity)
             if film:
                 self.movie_checks[identity] = self.file_signature(identity),runtime
                 self.movie_repairs.discard(identity)
@@ -644,7 +955,8 @@ class State:
 
     def commit_blend(self, identity, staged, code, caption, duration, *, language, signature):
         with self.lock, cache_subtitles.media_lock(self.media):
-            if (identity not in self.ordered() or identity in self.live()
+            if (staged is None and caption is None
+                    or identity not in self.ordered() or identity in self.live()
                     or self.future_language(identity) != language
                     or self.file_signature(identity) != signature):
                 return False
@@ -653,22 +965,25 @@ class State:
             if film and not matches_movie_runtime(runtime, duration):
                 return False
             video = self.file(identity)
-            target = cache_subtitles.sidecar(video, code)
-            with tempfile.TemporaryDirectory(dir=self.media) as backup:
-                previous = Path(backup)/target.name
-                had_caption = target.is_symlink() or target.exists()
-                if had_caption:
-                    os.replace(target, previous)
-                try:
-                    os.replace(caption, target)
-                    if staged is not None:
-                        os.replace(staged, video)
-                except OSError:
+            if caption is None:
+                os.replace(staged, video)
+            else:
+                target = cache_subtitles.sidecar(video, code)
+                with tempfile.TemporaryDirectory(dir=self.media) as backup:
+                    previous = Path(backup)/target.name
+                    had_caption = target.is_symlink() or target.exists()
                     if had_caption:
-                        os.replace(previous, target)
-                    else:
-                        target.unlink(missing_ok=True)
-                    raise
+                        os.replace(target, previous)
+                    try:
+                        os.replace(caption, target)
+                        if staged is not None:
+                            os.replace(staged, video)
+                    except OSError:
+                        if had_caption:
+                            os.replace(previous, target)
+                        else:
+                            target.unlink(missing_ok=True)
+                        raise
             if staged is not None:
                 self.discard_picture(identity)
             if language:
@@ -686,6 +1001,8 @@ class State:
         directory.mkdir(mode=0o700,exist_ok=True)
         target = Path(tempfile.mkdtemp(prefix=identity+'-',dir=directory))
         video = self.file(identity)
+        if not video.is_symlink() and video.is_file():
+            self._planned_removals += 1
         video.replace(target/video.name)
         self.db.get('auto_uhd', {}).pop(identity, None)
         self.discard_picture(identity)
@@ -816,11 +1133,23 @@ class State:
                                   if not receipt.get('confirmed') or self.now()-receipt['at']<7*86400}
             self.persist()
 
-    def finish(self, identity, retry=0, *, language=None):
+    def finish(self, identity, retry=0, *, language=None, waiting_for_space=False):
         with self.lock:
             self.downloads.pop(identity,None)
             self.picture_reservations.pop(identity,None)
             self.episode_started.pop(identity,None)
+            waiters = self.db.setdefault('space_waiters', [])
+            if waiting_for_space and not self.ready(identity):
+                if identity not in waiters:
+                    waiters.append(identity)
+            elif identity in waiters:
+                waiters.remove(identity)
+            if self.ready(identity) and identity in self.db.get('urgent', []):
+                self.db['urgent'].remove(identity)
+            if self.db.get('rebuilding'):
+                ordered_set = set(self.ordered())
+                if all(self.ready(i) for i in self.db.get('up', []) if i in ordered_set):
+                    self.db.pop('rebuilding', None)
             if (retry and identity in self.db['items'] and not self.is_dropped(identity)
                     and self.future_language(identity)==language):
                 self.db['retry'][identity]=(self.now()+abs(retry))*(1 if retry>0 else -1)
@@ -838,14 +1167,19 @@ class State:
             return 'Source unavailable'
         return 'Queued'
 
-    def public(self, *, tv_picture=True, upscale=False):
+    def public(self, *, tv_picture=True, upscale=False, work=None, trakt_ok=True, stages=None):
         with self.lock:
+            urgent = set(self.db.get('urgent', ()))
+            stage_map = stages if stages is not None else self._stages
             statuses = {}
             for identity, metadata in self.db['items'].items():
                 if self.is_dropped(identity):
                     continue
                 status = self.status(identity)
-                item = {'status':status,'pinned':identity in self.db['pins']}
+                item = {'status':status,'pinned':identity in self.db['pins'],
+                        'prioritized':identity in urgent}
+                if status != 'Ready' and stage_map and identity in stage_map:
+                    item['stage'] = stage_map[identity]
                 item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
                     if found := self.quality(identity):
@@ -878,12 +1212,15 @@ class State:
                 successors[identity]=dict(next_item,status=status)
             resume={identity:entry['point'] for identity,entry in self.db.get('resume',{}).items()
                     if 'point' in entry and statuses.get(identity,{}).get('status')=='Ready'}
-            return dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
-                        items=statuses,next=successors,resume=resume,
-                        futureLanguageAfter={show:saved['after'] for show,saved
-                                             in self.db.get('future_languages',{}).items()},
-                        futureLanguages={show:saved['language'] for show,saved
-                                         in self.db.get('future_languages',{}).items()})
+            result = dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
+                          items=statuses,next=successors,resume=resume,
+                          futureLanguageAfter={show:saved['after'] for show,saved
+                                               in self.db.get('future_languages',{}).items()},
+                          futureLanguages={show:saved['language'] for show,saved
+                                           in self.db.get('future_languages',{}).items()})
+            if work is not None:
+                result['health'] = self.health(work, trakt_ok=trakt_ok)
+            return result
 
     def budget(self, temporary_bytes, outputs, work, extra=0, *, reclaimable=0):
         cached=sum(p.stat().st_size for p in self.media.glob('*.mp4') if not p.is_symlink())

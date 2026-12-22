@@ -79,6 +79,11 @@ struct Hero: View {
           primary
           actions
         }
+        if let error = model.prioritizeErrors[title.id] {
+          Text(error)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+        }
         if title.ready || downloads.files[title.id] != nil || missing {
           Button {
             if !missing && job == nil && !damaged {
@@ -276,8 +281,46 @@ struct Hero: View {
     }
   }
 
+  private var canPrioritize: Bool {
+    !local && !title.ready && !missing
+      && (title.queued || title.status == "Source unavailable")
+      && (title.id.hasPrefix("e-") || title.id.hasPrefix("m-"))
+      && model.shelves.capabilities?.contains("prioritize") == true
+  }
+
   private var actions: some View {
     HStack(spacing: 10) {
+      if canPrioritize {
+        let done = model.isPrioritized(title)
+        let busy = model.prioritizing.contains(title.id)
+        if compactActions {
+          GlassIconButton(
+            done ? "Prioritized" : "Download first",
+            symbol: done ? "checkmark.circle.fill" : "arrow.up.circle", size: 44
+          ) {
+            Task { await model.prioritize(title) }
+          }
+          .foregroundStyle(done ? Color.mint : Color.white)
+          .disabled(done || busy)
+        } else {
+          Button {
+            Task { await model.prioritize(title) }
+          } label: {
+            Label(
+              done ? "Prioritized" : "Download first",
+              systemImage: done ? "checkmark.circle.fill" : "arrow.up.circle"
+            )
+            .foregroundStyle(done ? Color.mint : Color.white)
+            .font(.headline).frame(minHeight: 28)
+          }
+          #if os(macOS)
+          .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
+          #else
+          .buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.large)
+          #endif
+          .disabled(done || busy)
+        }
+      }
       if !missing && (title.ready || local || damaged) {
         transferButton
       }

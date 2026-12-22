@@ -458,6 +458,18 @@ private struct Browser: View {
             }
           }.padding(.horizontal, 18)
         }
+        if (tab == .home || tab == .library),
+          let health = model.shelves.health, health.degraded, let message = health.message
+        {
+          VStack(alignment: .leading, spacing: 6) {
+            Label(health.heading, systemImage: "exclamationmark.triangle")
+              .font(.headline)
+              .foregroundStyle(.orange)
+            Text(message).font(.subheadline)
+            Button("Refresh") { Task { await model.refresh() } }.buttonStyle(.glass).disabled(
+              model.busy)
+          }.padding(.horizontal, 18)
+        }
         if tab == .home {
           if !model.continuing.isEmpty {
             shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)

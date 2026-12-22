@@ -141,6 +141,7 @@ class Fixture:
              extra("Slow Horses","5875444",2022,kind="show"),self.dune[1],extra("Heat","0113277",1995)])]
         self.index=None
         self.parity=False
+        self.low_disk=False
         self.youtube=YouTube(media)
         self.rooms=FixtureRooms(None)
         self.now=int(time.time())
@@ -171,10 +172,18 @@ class Fixture:
                     discover=[item for _,items in self.groups for item in items],
                     recommendations=[dict(heading=heading,ids=[i["id"] for i in items]) for heading,items in self.groups])
         if self.parity:
-            result.update(capabilities=["guide","providers","retention","captions"],
+            result.update(capabilities=["guide","providers","retention","captions","prioritize","health"],
                           releases=[self.titles[-1]],following={"e-2-2-1":self.titles[-1]},
                           guide=[dict(id="channel-1",name="Rai 1",number=1,program="Il viaggio",
                                       start=self.now-900,end=self.now+3600)])
+        if self.low_disk:
+            result["health"]=dict(
+                status="degraded",code="low_disk",
+                message="Mini disk low (0.5 GB above 30 GB reserve) — downloads paused",
+                freeBytes=30_500_000_000,reserveBytes=30_000_000_000)
+        elif self.parity:
+            result["health"]=dict(status="ok",code=None,message=None,
+                                  freeBytes=120_000_000_000,reserveBytes=30_000_000_000)
         if self.live:
             channel = dict(
                 stream="https://127.0.0.1:1/fixture.m3u8", country="IT", categories=[],
@@ -220,6 +229,13 @@ class Fixture:
                 progress={"m-4":dict(position=13,duration=42,source="TV",at=time.time()-3600)})
 
     def call(self,path,payload=None):
+        if path=="event" and isinstance(payload,dict) and payload.get("action")=="prioritize":
+            for row in self.titles:
+                if row["id"]==payload.get("id") and row["status"]!="Ready":
+                    row["prioritized"]=True
+                    print("fixture prioritize",row["id"],flush=True)
+                    return dict(ok=True)
+            return dict(ok=False)
         assert path=="trakt"
         state=self.snapshot
         if payload is None:return state
@@ -264,12 +280,14 @@ if __name__=="__main__":
     parser.add_argument("--trakt",action="store_true",help="Use synthetic, memory-only Trakt activity")
     parser.add_argument("--parity",action="store_true",help="Serve local track, storage and television examples")
     parser.add_argument("--live",action="store_true",help="Serve Live TV listings and an intentionally unavailable stream")
+    parser.add_argument("--low-disk",action="store_true",help="Expose a degraded low-disk Mini health banner")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         store(root/"owner.json",{"owner":digest("fixture")})
         backend=Fixture(root)
         backend.live=args.live
+        backend.low_disk=args.low_disk
         if args.parity:backend.add_controls()
         if args.youtube:
             backend.youtube=YouTubeFixture(root)

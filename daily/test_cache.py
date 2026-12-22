@@ -835,23 +835,28 @@ class MediaCache(unittest.TestCase):
             svc.sync()
             self.assertTrue(svc.trakt_ok.is_set())
             immediate=[NEXT['id'],'e-13-2-12']
-            additional=[f'e-12-3-{n}' for n in range(1,5)]
+            additional=['e-12-3-1', 'e-12-3-2']
             self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],[])
             self.assertEqual(self.cache.take(),NEXT)
             self.now += policy.SLOW_EPISODE_SECONDS - 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],[])
             self.now += 1
             svc.sync()
-            self.assertEqual(self.cache.db['hot'],immediate+additional)
+            self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],additional)
             self.cache.finish(NEXT['id'],retry=3600)
             # Do not jump over an unaired episode even when the head has stalled.
             seasons[0]['episodes'][0]['first_aired']='2027-01-01'
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],[])
             seasons[0]['episodes'][0]['first_aired']='2026-12-01'
             svc.sync()
-            self.assertEqual(self.cache.db['hot'],immediate+additional)
+            self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],additional)
             self.assertEqual(self.cache.take()['id'],immediate[1])
             self.assertEqual(self.cache.take()['id'],additional[0])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
@@ -862,11 +867,16 @@ class MediaCache(unittest.TestCase):
             self.cache.finish(NEXT['id'])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
             svc.sync()
-            self.assertEqual(self.cache.db['hot'],immediate+additional[:1])
+            self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],additional[:1])
+            # Speculative prefetch yields while an active hot episode is still waiting.
+            self.assertTrue(self.cache.should_stop(additional[0]))
+            self.cache.file(immediate[1]).write_bytes(b'ready')
             self.assertFalse(self.cache.should_stop(additional[0]))
             self.cache.finish(additional[0])
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
+            self.assertEqual(self.cache.db['prefetch'],[])
             # Move forward one episode, with only the local session remaining.
             playback.clear()
             self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
@@ -908,7 +918,9 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(self.cache.take(),NEXT)
             self.cache.finish(NEXT['id'],retry=3600)
             svc.sync()
-            self.assertEqual(self.cache.db['hot'],[NEXT['id'],'e-12-3-1'])
+            self.assertEqual(self.cache.db['up'],[NEXT['id']])
+            self.assertEqual(self.cache.db['hot'],[])
+            self.assertEqual(self.cache.db['prefetch'],['e-12-3-1'])
             self.assertEqual(self.cache.take()['id'],'e-12-3-1')
 
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
@@ -1014,10 +1026,279 @@ class MediaCache(unittest.TestCase):
         self.assertIsNone(self.cache.take())
         self.sync(hot=[NEXT])
         self.assertTrue(self.cache.should_stop(CURRENT['id']))
-        self.assertFalse(self.cache.should_stop(FILM_ITEM['id'],prioritize_next=False))
+        # Background films always yield to urgent, hot, or Up Next episodes.
+        self.assertTrue(self.cache.should_stop(FILM_ITEM['id'],prioritize_next=False))
         self.cache.finish(CURRENT['id'])
         self.assertEqual(self.cache.take(),NEXT)
         self.assertFalse(self.cache.should_stop(NEXT['id']))
+
+    def test_up_next_outranks_speculative_prefetch_and_movies(self):
+        prefetch_ep = dict(policy.episode(SHOW, 2, 13), aired=True)
+        self.cache.update([CURRENT], {'card': CURRENT['id']}, [FILM_ITEM], [], set(), prefetch=[prefetch_ep])
+        self.assertEqual(self.cache.take(prefer_movies=True), CURRENT)
+        # Once Up Next is claimed, prefer_movies picks the movie ahead of prefetch.
+        self.assertEqual(self.cache.take(prefer_movies=True), FILM_ITEM)
+        self.assertEqual(self.cache.take(prefer_movies=False), prefetch_ep)
+        self.cache.finish(CURRENT['id'])
+        self.cache.finish(FILM_ITEM['id'])
+        self.cache.finish(prefetch_ep['id'])
+        self.assertTrue(self.cache.should_stop(prefetch_ep['id'], prioritize_next=False))
+        self.assertTrue(self.cache.should_stop(FILM_ITEM['id'], prioritize_next=False))
+
+    def test_prioritize_preempts_background_and_clears_backoff_and_cooldowns(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc = Service(self.root, dict(lan='10.77.0.21', clients=['10.77.0.22'], token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state = self.cache
+        other = dict(policy.episode(SHOW, 2, 13), aired=True)
+        svc.state.update([CURRENT, other], {}, [FILM_ITEM], [], set())
+        svc.state.finish(other['id'], retry=3600)
+        choice = ((1, 1080, 3, True, True, 1000, 10), 'a'*40, 0, 1000)
+        svc.failed_sources.defer(other['id'], choice, 1800)
+        self.assertFalse(svc.failed_sources.eligible(other['id'], [choice], 'primary:'))
+        self.assertTrue(svc.event({'id': other['id'], 'action': 'prioritize'}))
+        self.assertEqual(svc.state.db['urgent'], [other['id']])
+        self.assertNotIn(other['id'], svc.state.db['retry'])
+        self.assertEqual(svc.failed_sources.eligible(other['id'], [choice], 'primary:'), [choice])
+        self.assertEqual(svc.state.task(), other)
+        self.assertTrue(svc.state.should_stop(CURRENT['id'], prioritize_next=True))
+        self.assertFalse(svc.state.should_stop(other['id'], prioritize_next=True))
+        self.assertTrue(svc.event({'id': other['id'], 'action': 'prioritize'}))
+        self.complete(other)
+        self.assertFalse(svc.event({'id': other['id'], 'action': 'prioritize'}))
+        self.assertNotIn(other['id'], svc.state.db['urgent'])
+
+    def test_audio_hints_ignores_subtitle_flag_dumps_and_prefers_dual_ita_eng(self):
+        mem = dict(
+            name='Torrentio\n1080p',
+            title='Only.Murders.S06E05.ITA.ENG.1080p.DSNP.WEB-DL.DDP5.1.H.264-MeM.GP.mkv\n👤 328 💾 1.42 GB ⚙️ 1337x\n🇬🇧 / 🇮🇹',
+            infoHash='1'*40, fileIdx=0,
+            behaviorHints=dict(filename='Only.Murders.S06E05.ITA.ENG.1080p.DSNP.WEB-DL.DDP5.1.H.264-MeM.GP.mkv'),
+        )
+        flux = dict(
+            name='Torrentio\n1080p',
+            title='Only Murders S06E05 1080p DSNP WEB-DL DDP5 1 H 264-FLUX\n👤 230 💾 1.35 GB ⚙️ EXT\n🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇨🇳 / 🇫🇷 / 🇩🇪',
+            infoHash='2'*40, fileIdx=0,
+            behaviorHints=dict(filename='Only Murders S06E05 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv'),
+        )
+        poolted = dict(
+            name='Torrentio\n1080p',
+            title='Only Murders S06E05 1080P DSNP WEBRip DD+5.1 X265-POOLTED\n👤 47 💾 704.57 MB ⚙️ EXT\n🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷',
+            infoHash='3'*40, fileIdx=0,
+            behaviorHints=dict(filename='Only Murders S06E05 1080P DSNP WEBRip DD+5.1 X265-POOLTED.mkv'),
+        )
+        hevc_dual = dict(
+            name='Torrentio\n1080p',
+            title='Only.Murders.S06E05.ITA.ENG.1080p.WEB-DL.x265.mkv\n👤 400 💾 1.42 GB ⚙️ EXT\n🇬🇧 / 🇮🇹',
+            infoHash='4'*40, fileIdx=0,
+            behaviorHints=dict(filename='Only.Murders.S06E05.ITA.ENG.1080p.WEB-DL.x265.mkv'),
+        )
+        ep = dict(policy.episode(dict(title='Only Murders', ids=dict(trakt=99, imdb='tt12851524', slug='only-murders')), 6, 5), aired=True)
+        ranked = media.select(ep, [flux, poolted, hevc_dual, mem])
+        self.assertEqual([c[1] for c in ranked], ['1'*40, '4'*40, '2'*40, '3'*40])
+        self.assertEqual(media.audio_hints(flux['name'] + ' ' + flux['title'], flux['behaviorHints']['filename']), set())
+
+    def test_audio_plan_keeps_ita_eng_and_native_language(self):
+        jpn = dict(index=0, codec_name='aac', tags={'language': 'ja'}, disposition={'default': 1})
+        eng = dict(index=1, codec_name='aac', tags={'language': 'eng'})
+        ita = dict(index=2, codec_name='aac', tags={'language': 'ita'})
+        fra = dict(index=3, codec_name='aac', tags={'language': 'fra'})
+        plan = media.audio_plan([jpn, eng, ita, fra], native_language='jpn')
+        self.assertEqual([lang for _, lang in plan], ['jpn', 'eng', 'ita'])
+        show = dict(title='Tokyo Show', language='ja', ids=dict(trakt=55, imdb='tt1111111', slug='tokyo-show'))
+        ep1 = dict(policy.episode(show, 1, 1), aired=True)
+        ep2 = dict(policy.episode(show, 1, 2), aired=True)
+        ep3 = dict(policy.episode(show, 1, 3), aired=True)
+        self.cache.update([ep1, ep2, ep3], {}, [], [], set())
+        self.assertEqual(self.cache.target_languages(ep2['id']), ['ita', 'eng', 'jpn'])
+        self.assertTrue(self.cache.set_future_language(ep1['id'], 'eng'))
+        self.assertEqual(self.cache.target_languages(ep3['id']), ['eng'])
+
+    def test_pending_blends_persist_across_reload(self):
+        self.sync()
+        self.complete(CURRENT)
+        sig = self.cache.file_signature(CURRENT['id'])
+        self.cache.enqueue_blend(CURRENT['id'], ((), 'a'*40, 0, 100), sig)
+        self.cache.pending_blends['legacy-sentinel'] = object()
+        self.cache.persist()
+        self.assertIn('legacy-sentinel', self.cache.pending_blends)
+        reloaded = policy.State(self.cache.path, self.cache.media, lambda: self.now)
+        self.assertIn(CURRENT['id'], reloaded.pending_blends)
+        self.assertNotIn('legacy-sentinel', reloaded.pending_blends)
+        self.assertEqual(reloaded.pending_blends[CURRENT['id']]['signature'], list(sig))
+        self.assertEqual(reloaded.pending_blends[CURRENT['id']]['primary'], ['a'*40, 0])
+
+    def test_commit_blend_supports_audio_only_without_caption(self):
+        self.sync()
+        self.complete(CURRENT)
+        identity = CURRENT['id']
+        video = self.cache.file(identity)
+        existing_sub = subtitles.sidecar(video, 'eng')
+        existing_sub.write_text('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n')
+        sig = self.cache.file_signature(identity)
+        staged = self.root/'audio_only.mp4'
+        staged.write_bytes(b'new-multitrack-mp4')
+        self.assertFalse(self.cache.commit_blend(identity, None, 'jpn', None, 1200,
+                                                 language=None, signature=sig))
+        self.assertTrue(self.cache.commit_blend(identity, staged, 'jpn', None, 1200,
+                                                language=None, signature=sig))
+        self.assertEqual(video.read_bytes(), b'new-multitrack-mp4')
+        self.assertIn('Hello', existing_sub.read_text())
+
+    def test_blend_tracks_returns_audio_only_for_native_language_or_missing_subs(self):
+        base_video = {'codec_name': 'h264', 'width': 1920, 'height': 1080, 'pix_fmt': 'yuv420p',
+                      'avg_frame_rate': '24/1', 'bit_rate': '2000000'}
+        base_audio = [{'index': 1, 'codec_name': 'aac', 'tags': {'language': 'eng'}}]
+        base = self.root/'base_native.mp4'
+        raw = self.root/'donor_native.mkv'
+        base.write_bytes(b'base')
+        raw.write_bytes(b'raw')
+        trial = self.root/'trial_native'
+        trial.mkdir()
+        for missing_lang in ('jpn', 'ita'):
+            donor_audio = [{'index': 1, 'codec_name': 'aac', 'tags': {'language': missing_lang},
+                            'bit_rate': '192000'}]
+            def fake_run(cmd, *_args, **_kwargs):
+                Path(cmd[-1]).write_bytes(b'x' * 1024)
+                return True
+            with patch.object(media, 'probe', side_effect=[
+                    (base_video, donor_audio, [], 1200.0),
+                    (base_video, base_audio + donor_audio, [], 1200.0),
+                ]), \
+                    patch.object(media, 'alignment', return_value=(1.0, 0.0)), \
+                    patch.object(media, 'run', side_effect=fake_run), \
+                    patch.object(media, 'copied_video', return_value=True), \
+                    patch.object(media, 'decode_sample', return_value=True), \
+                    patch.object(media, '_track_has_audio', return_value=True), \
+                    patch.object(subtitles, 'sync_verifier', return_value=Mock(return_value=True)) as sv, \
+                    patch.object(subtitles, 'extract', return_value={}) as ext, \
+                    patch.object(subtitles, 'find_missing', return_value={}) as fm:
+                result = media.blend_tracks(base, raw, trial, dict(CURRENT, original_language='jpn'),
+                                            missing_lang, lambda: False,
+                                            (base_video, base_audio, [], 1200.0))
+                self.assertIsNotNone(result)
+                self.assertEqual(result[0], trial/'blend.mp4')
+                self.assertIsNone(result[1])
+                self.assertEqual(result[2], 1200.0)
+                if missing_lang == 'jpn':
+                    sv.assert_not_called()
+                    ext.assert_not_called()
+                    fm.assert_not_called()
+                else:
+                    sv.assert_called_once()
+                    ext.assert_called_once()
+                    fm.assert_called_once()
+
+    @unittest.skipUnless(Path(media.FFMPEG).is_file() and Path(media.FFPROBE).is_file(),
+                         'Requires the cache worker media tools')
+    def test_audio_alignment_handles_5s_offset(self):
+        base, donor = self.root/'base_align.mp4', self.root/'donor_align.mkv'
+        common = [media.FFMPEG, '-nostdin', '-v', 'error']
+        expr = "sin(2*PI*(240+160*sin(0.17*t))*t)*max(0,sin(2*PI*0.37*t)*sin(2*PI*0.61*t)+0.6*sin(2*PI*1.13*t+0.4)*cos(2*PI*0.23*t))"
+        subprocess.run([*common, '-f', 'lavfi', '-i', 'color=c=black:s=64x48:r=8',
+                        '-f', 'lavfi', '-i', f"aevalsrc='{expr}':s=48000",
+                        '-t', '120', '-c:v', 'libx264', '-c:a', 'aac',
+                        '-metadata:s:a:0', 'language=eng', str(base)], check=True, timeout=40)
+        # Re-encode after seeking so the cut lands at 5.01s instead of the GOP keyframe at 0s.
+        subprocess.run([*common, '-ss', '5.01', '-i', str(base),
+                        '-c:v', 'libx264', '-c:a', 'aac',
+                        '-metadata:s:a:0', 'language=eng', str(donor)],
+                       check=True, timeout=40)
+        bp = media.probe(base)
+        dp = media.probe(donor)
+        found = media.audio_alignment(base, donor, bp[1], dp[1], bp[3], dp[3], lambda: False)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], 1.0)
+        self.assertAlmostEqual(found[1], -5.01, delta=0.15)
+
+    def test_unexpected_media_wipe_sets_rebuilding_health_and_clears_after_up_ready(self):
+        eps = [dict(policy.episode(SHOW, 2, n), aired=True) for n in (11, 12, 13)]
+        self.cache.update(eps, {}, [], [], set())
+        for ep in eps:
+            self.complete(ep)
+        self.cache.update(eps, {}, [], [], set())
+        self.assertEqual(self.cache.db['last_ready_count'], 3)
+        self.assertIsNone(self.cache.db.get('rebuilding'))
+        for ep in eps:
+            self.cache.file(ep['id']).unlink()
+        self.cache.update(eps, {}, [], [], set())
+        self.assertIsNotNone(self.cache.db.get('rebuilding'))
+        with patch.object(policy.shutil, 'disk_usage', return_value=type('D', (), {'free': policy.FREE + 20_000_000_000})()):
+            health = self.cache.health(self.root, trakt_ok=True)
+            self.assertEqual((health['status'], health['code']), ('degraded', 'rebuilding'))
+        for ep in eps:
+            self.complete(ep)
+        self.cache.update(eps, {}, [], [], set())
+        self.assertIsNone(self.cache.db.get('rebuilding'))
+        with patch.object(policy.shutil, 'disk_usage', return_value=type('D', (), {'free': policy.FREE + 20_000_000_000})()):
+            self.assertEqual(self.cache.health(self.root, trakt_ok=True)['status'], 'ok')
+
+    def test_foreground_download_prevents_idle_blend_and_quality_repair_spin(self):
+        self.sync()
+        self.complete(CURRENT)
+        self.sync(hot=[NEXT])
+        sig = self.cache.file_signature(CURRENT['id'])
+        self.cache.enqueue_blend(CURRENT['id'], ((), 'a'*40, 0, 100), sig)
+        self.cache.db.setdefault('quality', {})[CURRENT['id']] = dict(file=list(sig), height=576, hdr=False)
+        self.cache.downloads[NEXT['id']] = 0
+        svc = Service.__new__(Service)
+        svc.state = self.cache
+        with patch.object(self.cache, 'persist') as persist:
+            self.assertIsNone(svc.take_blend())
+            self.assertIsNone(self.cache.take_quality_repair())
+            persist.assert_not_called()
+        self.assertIn(CURRENT['id'], self.cache.pending_blends)
+
+    def test_cap_bound_space_wait_does_not_hot_loop_while_low_disk_recovers(self):
+        self.cache.update([CURRENT], {}, [], [], set())
+        plenty = type('D', (), {'free': policy.FREE + 10_000_000_000})()
+        low = type('D', (), {'free': policy.FREE + 500_000_000})()
+        with patch.object(policy.shutil, 'disk_usage', return_value=plenty):
+            waiting = self.cache.note_space_wait(CURRENT['id'], self.root)
+            self.assertFalse(waiting)
+            self.cache.finish(CURRENT['id'], -900, waiting_for_space=waiting)
+            self.assertFalse(self.cache.check_disk_recovery(self.root))
+            self.assertLess(self.cache.db['retry'][CURRENT['id']], 0)
+            self.assertIsNone(self.cache.task())
+        with patch.object(policy.shutil, 'disk_usage', return_value=low):
+            self.assertTrue(self.cache.note_space_wait(CURRENT['id'], self.root))
+            self.cache.finish(CURRENT['id'], -900, waiting_for_space=True)
+            self.assertTrue(self.cache.db.get('disk_low'))
+            self.assertFalse(self.cache.check_disk_recovery(self.root))
+        with patch.object(policy.shutil, 'disk_usage', return_value=plenty):
+            self.assertTrue(self.cache.check_disk_recovery(self.root))
+            self.assertIsNone(self.cache.db.get('disk_low'))
+            self.assertEqual(self.cache.db['space_waiters'], [])
+            self.assertEqual(self.cache.task(), CURRENT)
+
+    def test_blend_checked_cooldown_prevents_immediate_backfill_requeue(self):
+        self.sync()
+        self.complete(CURRENT)
+        sig = self.cache.file_signature(CURRENT['id'])
+        self.cache.mark_blend_checked(CURRENT['id'], sig, retry_after=policy.BLEND_RETRY)
+        self.cache.backfill_pending_blends()
+        self.assertNotIn(CURRENT['id'], self.cache.pending_blends)
+        self.now += policy.BLEND_RETRY + 1
+        self.cache.backfill_pending_blends()
+        self.assertIn(CURRENT['id'], self.cache.pending_blends)
+
+    def test_health_emits_sync_paused_code_when_trakt_offline(self):
+        with patch.object(policy.shutil, 'disk_usage', return_value=type('D', (), {'free': policy.FREE + 20_000_000_000})()):
+            health = self.cache.health(self.root, trakt_ok=False)
+        self.assertEqual((health['status'], health['code']), ('degraded', 'sync_paused'))
+
+    def test_language_aliases_shared_between_policy_and_media(self):
+        self.assertIs(policy.ISO639_2_ALIASES, media.ISO639_2_ALIASES)
+        self.assertEqual(policy.normalize_language('fas'), 'per')
+        self.assertEqual(media.audio_language({'tags': {'language': 'fas'}}), 'per')
+
+    def test_prioritize_caps_urgent_list(self):
+        eps = [dict(policy.episode(SHOW, 2, n), aired=True) for n in range(11, 18)]
+        self.cache.update(eps, {}, [], [], set())
+        for ep in eps:
+            self.assertTrue(self.cache.prioritize(ep['id']))
+        self.assertEqual(len(self.cache.db['urgent']), policy.MAX_URGENT)
+        self.assertEqual(self.cache.db['urgent'][0], eps[-1]['id'])
 
     def test_slots_share_disk_reservations_and_release_them_on_finish(self):
         self.sync()
@@ -1092,8 +1373,7 @@ class MediaCache(unittest.TestCase):
                 task.result(timeout=8)
         by_port = dict((ports,identity) for identity,ports in observed)
         self.assertEqual(len(observed),slot_count)
-        self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[:3]],[item['id'] for item in episodes])
-        self.assertCountEqual([by_port[p] for p in media.PORT_PAIRS[3:]],[item['id'] for item in films])
+        self.assertCountEqual(by_port.values(),[item['id'] for item in episodes+films])
         self.assertTrue(all(svc.state.ready(identity) for identity in by_port.values()))
         self.assertIn(playing['id'],svc.state.live())
         self.assertFalse(svc.state.downloads)
@@ -1123,6 +1403,8 @@ class MediaCache(unittest.TestCase):
         self.assertFalse(self.cache.claim(identity,'television-a','start'))
         self.cache.update([CURRENT],{},[FILM_ITEM],[],set(),[(identity,signature,140,False,4212)])
         self.assertFalse(path.exists())
+        # Up Next stays ahead of movie repairs even for movie-preferring workers.
+        self.assertEqual(self.cache.take(prefer_movies=True),CURRENT)
         self.assertEqual(self.cache.take(prefer_movies=True),FILM_ITEM)
         saved = list((self.root/'rejected').glob('*/'+path.name))
         self.assertEqual(len(saved),1)

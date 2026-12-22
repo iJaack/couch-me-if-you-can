@@ -247,6 +247,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
   white-space: nowrap;
 }
 #viewer .connection.connected { color: #d3f0d7; }
+#viewer .connection.warning { color: #ffbe6b; border-color: #ffbe6b66; }
 #viewer .connection::before { content: '●'; margin-right: 10px; font-size: 16px; }
 #viewer .utility { position: absolute; z-index: 2; top: 130px; right: 90px; display: flex; }
 #viewer .utility button,

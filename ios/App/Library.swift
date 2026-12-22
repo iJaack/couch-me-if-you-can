@@ -43,12 +43,14 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var episodeTitle: String?
   var aired: Bool?
   var pinned: Bool?
+  var prioritized: Bool?
+  var stage: String?
   var captions: [String]?
   var offers: [String]?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
-    case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, captions, offers
+    case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, prioritized, stage, captions, offers
     case episodeNumber = "episode"
     case yearNumber = "year"
     case minutes = "runtime"
@@ -58,7 +60,12 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   func hash(into hasher: inout Hasher) { hasher.combine(id) }
   var ready: Bool { status == "Ready" }
   var queued: Bool { ["Queued", "Caching", "Downloading", "Preparing"].contains(status) }
-  var availability: String { ready ? "Cached on the Mini" : queued ? "Queued" : "Not cached" }
+  var availability: String {
+    if ready { return "Cached on the Mini" }
+    if let stage, !stage.isEmpty { return "\(stage) on Mini" }
+    if prioritized == true { return "Prioritized" }
+    return queued ? "Queued" : "Not cached"
+  }
   var icon: String { ready ? "checkmark.icloud" : queued ? "clock" : "icloud.slash" }
   var year: String { yearNumber.map(String.init) ?? "" }
   var category: SearchKind { type ?? (episode != nil || id.hasPrefix("e-") ? .show : .movie) }
@@ -113,6 +120,24 @@ struct RecommendationRow: Identifiable {
   var id: String { heading }
 }
 
+struct CacheHealth: Codable, Equatable, Sendable {
+  let status: String
+  let code: String?
+  let message: String?
+  let freeBytes: Int64?
+  let reserveBytes: Int64?
+
+  var degraded: Bool { status == "degraded" }
+  var heading: String {
+    switch code {
+    case "low_disk": "Mini disk low"
+    case "rebuilding": "Rebuilding cache"
+    case "sync_paused", "trakt_offline": "Mini sync paused"
+    default: "Cache notice"
+    }
+  }
+}
+
 struct Shelves: Codable, Sendable {
   var up: [Title] = []
   var library: [Title] = []
@@ -122,6 +147,7 @@ struct Shelves: Codable, Sendable {
   var releases: [Title]?
   var following: [String: Title]?
   var capabilities: [String]?
+  var health: CacheHealth?
   var futureLanguageAfter: [String: [Int]]?
   var futureLanguages: [String: String]?
   var guide: [Channel]?
@@ -212,6 +238,9 @@ final class Screening {
   var pinChanges = Set<String>()
   var pinErrors = [String: String]()
   var confirmedPins = [String: Bool]()
+  var prioritizing = Set<String>()
+  var prioritizeErrors = [String: String]()
+  var prioritizedIDs = Set<String>()
   var playing: Title? {
     didSet {
       if oldValue != playing {
@@ -382,6 +411,9 @@ final class Screening {
       connectionError = nil
       downloads.reconcile(fresh.all, previous: shelves.all)
       snapshot.shelves = fresh
+      let knownIDs = Set(fresh.all.map(\.id))
+      let readyIDs = Set(fresh.all.filter(\.ready).map(\.id))
+      prioritizedIDs = prioritizedIDs.intersection(knownIDs).subtracting(readyIDs)
       if pinChanges.isEmpty { confirmedPins.removeAll() }
       snapshot.updated = Date()
       let cards = fresh.all
@@ -541,6 +573,9 @@ final class Screening {
     confirmedPins.removeAll()
     pinErrors.removeAll()
     pinChanges.removeAll()
+    prioritizedIDs.removeAll()
+    prioritizing.removeAll()
+    prioritizeErrors.removeAll()
     showGuide = false
     livePlayback = nil
     var localOnly = false

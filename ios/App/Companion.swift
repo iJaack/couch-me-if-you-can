@@ -330,6 +330,11 @@ struct Companion: Sendable {
     guard result.pinned == pinned else { throw HubError.invalid }
   }
 
+  func prioritize(_ title: Title) async throws {
+    let result: Reply = try await request("prioritize", body: ["id": title.id])
+    guard result.ok else { throw HubError.unavailable }
+  }
+
   func setFutureLanguage(_ language: String, for title: Title) async throws {
     struct Confirmation: Decodable { let language: String }
     let result: Confirmation = try await request(

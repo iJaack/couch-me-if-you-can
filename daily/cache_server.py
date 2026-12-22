@@ -43,8 +43,13 @@ CATALOG_RETRY = 2 * 60
 # A playable copy already exists, so searching again for the preferred
 # language can wait instead of polling the catalogs every few minutes.
 PREFERRED_UPGRADE_RETRY = 6 * 60 * 60
-SLOW_PREFETCH_DEPTH = 5
+SLOW_PREFETCH_DEPTH = 2
 AUTO_UHD_BYTES_PER_SECOND = 770_000  # Combined video, copied audio and container budget.
+CACHE_GUARD_TEXT = (
+    "TV Hub private media cache.\n"
+    "Do not delete files in media/ with automated cleaners; TV Hub manages\n"
+    "retention and eviction automatically.\n"
+)
 
 
 class Service:
@@ -79,10 +84,22 @@ class Service:
             if path.is_symlink():
                 raise ValueError('Unsafe cache directory')
             path.mkdir(mode=0o700,exist_ok=True)
+        guard = self.directory/'README.txt'
+        if not guard.is_symlink() and not guard.exists():
+            try:
+                guard.write_text(CACHE_GUARD_TEXT)
+            except OSError:
+                pass
+        raw_langs = config.get('default_languages')
+        default_langs = (
+            tuple(raw_langs) if isinstance(raw_langs, list) and raw_langs
+            else policy.DEFAULT_LANGUAGES
+        )
         self.youtube_topics = TopicPreferences(self.directory/'youtube-topics.json')
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
         self.failed_sources = cache_media.FailedSources(self.directory/'failed-sources.sqlite3')
-        self.state = policy.State(self.directory/'state.json',self.media)
+        self.state = policy.State(self.directory/'state.json',self.media,
+                                  default_languages=default_langs)
         config = policy.load(base/'stremio-up.json',{})
         self.addon = torrentio_endpoint(config,('italian','english'))
         if not self.addon:
@@ -90,7 +107,10 @@ class Service:
         self.stop = threading.Event()
         self.corner = CornerFeed(self.work,self.stop)
         self.trakt_ok = threading.Event()
-        self.dashboard = cache_dashboard.Dashboard(self.state, self.trakt_ok.is_set)
+        self.dashboard = cache_dashboard.Dashboard(
+            self.state, self.trakt_ok.is_set,
+            work=self.work, clear_cooldowns=self.failed_sources.clear_cooldowns)
+        self.state._stages = self.dashboard.stages
         self.condition = threading.Event()
         self.account_wake = threading.Event()
         self.last_home_trigger = 0
@@ -102,6 +122,7 @@ class Service:
         self.sync_guard = threading.Lock()
         self.details={}
         self.offers={}
+        self._prioritize_cleared={}
         self.activity=trakt_sync.Activity(self)
 
     def reader(self):
@@ -194,7 +215,9 @@ class Service:
                 before = self.state.db['items'].copy()
                 active = self.state.live()
                 slow = self.state.slow_episodes()
-                retained = self.state.downloads.keys() & set(self.state.db['hot'])
+                retained = self.state.downloads.keys() & (
+                    set(self.state.db['hot']) | set(self.state.db.get('prefetch', []))
+                )
                 continuing = {before[i]['trakt'] for i in retained if i in before}
             viewing = [v for i,v in before.items() if i in active and v['kind']=='series']
             for record in get('/sync/playback/episodes?limit=20'):
@@ -203,7 +226,7 @@ class Service:
                         and 0 < float(record['progress']) < 100 and episode['season']>0):
                     viewing.append(policy.episode(record['show'],episode['season'],episode['number']))
             immediate, following = {}, {}
-            prefetch = {}
+            prefetch_seeds = {}
             successors = {}
             for current in viewing:
                 if current['trakt'] in excluded or current['id'] in successors:
@@ -214,7 +237,7 @@ class Service:
                     immediate[item['id']] = item
                     successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
                     if item['id'] in slow or item['trakt'] in continuing:
-                        prefetch[item['id']] = (item, seasons)
+                        prefetch_seeds[item['id']] = (item, seasons)
             for item in episodes:
                 identity, show = item['id'], item['trakt']
                 if (identity in immediate or not item['aired'] or not item.get('imdb')
@@ -224,23 +247,24 @@ class Service:
                     seasons = self.details_for(get,f"/shows/{show}/seasons?extended=episodes,full")
                 except trakt_api.Unavailable:
                     continue
-                immediate[identity] = item
-                prefetch[identity] = (item, seasons)
-            # Keep each next episode ahead of speculative ones, then order by distance.
-            for _ in range(1, SLOW_PREFETCH_DEPTH):
-                for head, (item, seasons) in list(prefetch.items()):
+                prefetch_seeds[identity] = (item, seasons)
+            # Keep actively watched next episodes in hot (ahead of Up Next);
+            # speculative multi-episode expansions go in prefetch (behind Up Next).
+            for _ in range(1, SLOW_PREFETCH_DEPTH + 1):
+                for head, (item, seasons) in list(prefetch_seeds.items()):
                     successor = policy.next_episode(item,seasons,now)
                     if not successor:
-                        del prefetch[head]
+                        del prefetch_seeds[head]
                         continue
                     identity = successor['id']
                     if head in slow or identity in retained:
                         following[identity] = successor
-                    prefetch[head] = (successor, seasons)
-            hot = list((immediate | following).values())
+                    prefetch_seeds[head] = (successor, seasons)
+            hot = list(immediate.values())
+            prefetch_items = [item for identity, item in following.items() if identity not in immediate]
             # Complete history reads are mandatory before any deletion.
             watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}
-            all_items = {**before,**{x['id']:x for x in episodes+hot},**saved_shows}
+            all_items = {**before,**{x['id']:x for x in episodes+hot+prefetch_items},**saved_shows}
             by_show = {}
             for item in all_items.values():
                 if item['kind']=='series':
@@ -269,14 +293,14 @@ class Service:
                 for item,offer in zip(films,offers):
                     item['offer']=offer
             hot = [x for x in hot if x['id'] not in watched]
+            prefetch_items = [x for x in prefetch_items if x['id'] not in watched]
             audits = self.audit_movies({**before,**{f['id']:f for f in films}},get)
             with self.state.wake:
                 self.state.update(episodes,links,films,hot,watched,audits,successors,
                                   watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list),
-                                  dropped_shows=dropped)
-                for identity in tuple(self.state.pending_blends):
-                    if self.state.is_dropped(identity):
-                        del self.state.pending_blends[identity]
+                                  dropped_shows=dropped,prefetch=prefetch_items)
+                self.state.backfill_pending_blends()
+                self.state.check_disk_recovery(self.work)
                 self.trakt_ok.set()
                 self.state.wake.notify_all()
             print('Cache sync',len(episodes),'episodes',len(films),'movies',flush=True)
@@ -295,6 +319,21 @@ class Service:
             return False
         if action=='future-language':
             return self.state.set_future_language(identity,data.get('language'))
+        if action=='prioritize':
+            ok = self.state.prioritize(identity)
+            if ok:
+                now = self.state.now()
+                if now - self._prioritize_cleared.get(identity, 0) >= 60:
+                    self._prioritize_cleared[identity] = now
+                    self.failed_sources.clear_cooldowns(identity)
+                with self.state.lock:
+                    self.dashboard.record(identity, 'Prioritized by viewer')
+                    try:
+                        self.state.persist()
+                    except OSError as error:
+                        print('Cache prioritize history deferred', type(error).__name__, flush=True)
+                self.condition.set()
+            return ok
         if (not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
                 action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
             return False
@@ -407,7 +446,8 @@ class Service:
             video, audio, _, _ = cache_media.probe(raw)
             if not video or (not self.upscale and video['codec_name'] != 'hevc'):
                 return
-            tracks = cache_media.audio_plan(audio)
+            tracks = cache_media.audio_plan(
+                audio, native_language=None if item.get('preferred_language') else item.get('original_language'))
             if item.get('preferred_language'):
                 tracks = [t for t in tracks if t[1] == item['preferred_language']]
             if not tracks:
@@ -441,6 +481,8 @@ class Service:
             with self.state.wake:
                 if self.stop.is_set():
                     return
+                if self.work.is_dir():
+                    self.state.check_disk_recovery(self.work)
                 item = self.state.take(prefer_movies) if self.trakt_ok.is_set() else None
                 if not item and self.trakt_ok.is_set():
                     blend = self.take_blend()
@@ -491,6 +533,7 @@ class Service:
             retry = 0
             primary = None
             fallback_code = False
+            waiting_for_space = False
             outcome = 'Attempt interrupted'
             self.dashboard.start(identity)
             try:
@@ -518,6 +561,7 @@ class Service:
                 pass
             except cache_media.WaitingForSpace:
                 retry = -900
+                waiting_for_space = self.state.note_space_wait(identity, self.work)
                 outcome = 'Waiting for cache space'
             except cache_media.EngineBusy:
                 retry = -60
@@ -547,9 +591,10 @@ class Service:
                 elif primary and committed_signature:
                     with self.state.wake:
                         if not self.state.is_dropped(identity):
-                            self.state.pending_blends[identity] = item, primary, committed_signature
+                            self.state.enqueue_blend(identity, primary, committed_signature)
             finally:
-                self.dashboard.finish(identity,retry,language=language,message=outcome)
+                self.dashboard.finish(identity,retry,language=language,message=outcome,
+                                      waiting_for_space=waiting_for_space)
 
     @staticmethod
     def language_fallback(item, language, attempt, commit, interrupted):
@@ -575,31 +620,57 @@ class Service:
         raise cache_media.Unavailable(f'No source in {language} or any fallback language')
 
     def take_blend(self):
-        if self.state.blends:
+        if self.state.blends or self.state.has_foreground_queue():
             return None
         queued = set(self.state.ordered())
         live = self.state.live()
+        changed = False
         for identity, entry in tuple(self.state.pending_blends.items()):
-            item, _, signature = entry
+            if isinstance(entry, dict):
+                signature = tuple(entry.get('signature', ()))
+                pair = entry.get('primary') or []
+                primary = ((), pair[0], pair[1], 0) if len(pair) == 2 else ()
+                base_item = self.state.db['items'].get(identity)
+                if base_item is None:
+                    del self.state.pending_blends[identity]
+                    changed = True
+                    continue
+                item = base_item.copy()
+                if code := self.state.future_language(identity):
+                    item['preferred_language'] = code
+            else:
+                item, primary, signature = entry
             if (identity not in queued or self.state.file_signature(identity) != signature
                     or self.state.future_language(identity) != item.get('preferred_language')):
                 del self.state.pending_blends[identity]
+                changed = True
             elif identity not in live and identity not in self.state.downloads:
                 del self.state.pending_blends[identity]
                 self.state.downloads[identity] = 0
                 self.state.blends.add(identity)
-                return entry
+                try:
+                    self.state.persist()
+                except OSError as error:
+                    print('Cache blend save deferred', type(error).__name__, flush=True)
+                return item, primary, signature
+        if changed:
+            try:
+                self.state.persist()
+            except OSError as error:
+                print('Cache blend cleanup deferred', type(error).__name__, flush=True)
 
     def upgrade_quality(self, item, signature, ports):
         identity = item['id']
         source = self.state.file(identity)
         preempted = False
+        refund = False
+        retry_after = None
 
         def interrupted():
             nonlocal preempted
             with self.state.lock:
                 preempted = (preempted or identity in self.state.live()
-                             or self.state.task() is not None)
+                             or self.state.has_foreground_queue(exclude=identity))
                 return (self.stop.is_set() or not self.trakt_ok.is_set()
                         or preempted or identity not in self.state.ordered()
                         or self.state.file_signature(identity) != signature
@@ -623,13 +694,22 @@ class Service:
             print('Cache native HD ready', identity, flush=True)
         except cache_media.Interrupted:
             pass
+        except cache_media.WaitingForSpace:
+            refund = True
+            retry_after = 15 * 60
+            self.state.note_space_wait(identity, self.work)
+            print('Cache native HD deferred', identity, 'WaitingForSpace', flush=True)
+        except (cache_media.EngineBusy, cache_media.CatalogUnavailable) as error:
+            refund = True
+            retry_after = CATALOG_RETRY
+            print('Cache native HD deferred', identity, type(error).__name__, flush=True)
         except (OSError, KeyError, TypeError, ValueError, OverflowError,
-                subprocess.SubprocessError, cache_media.Unavailable, cache_media.CatalogUnavailable,
-                cache_media.WaitingForSpace, cache_media.EngineBusy) as error:
+                subprocess.SubprocessError, cache_media.Unavailable) as error:
             print('Cache native HD deferred', identity, type(error).__name__, flush=True)
         finally:
             try:
-                self.state.finish_quality_repair(identity, signature, preempted=preempted)
+                self.state.finish_quality_repair(identity, signature, preempted=preempted,
+                                                 refund=refund, retry_after=retry_after)
             except OSError as error:
                 print('Cache native HD retry save deferred', identity, type(error).__name__, flush=True)
 
@@ -637,6 +717,9 @@ class Service:
         identity = item['id']
         language = item.get('preferred_language')
         preempted = False
+        upgraded = False
+        completed_all = False
+        transient = False
 
         def interrupted():
             nonlocal preempted
@@ -646,7 +729,7 @@ class Service:
                         or self.state.file_signature(identity) != signature
                         or self.state.future_language(identity) != language):
                     return True
-                preempted = self.state.task() is not None
+                preempted = self.state.has_foreground_queue(exclude=identity)
                 return preempted
 
         def commit(staged, code, caption, duration):
@@ -660,21 +743,47 @@ class Service:
         def budget(size):
             return self.state.download_budget(identity, size, self.work)
 
+        def mark_complete():
+            nonlocal completed_all
+            completed_all = True
+            with self.state.lock:
+                self.state.mark_blend_checked(identity, signature)
+                try:
+                    self.state.persist()
+                except OSError as error:
+                    print('Cache blend check save deferred', type(error).__name__, flush=True)
+
         try:
-            if cache_media.upgrade(item, self.addon, self.work, self.state.file(identity), primary,
-                                   commit, interrupted, budget, ports, self.download_rates,
-                                   self.failed_sources):
+            upgraded = bool(cache_media.upgrade(
+                item, self.addon, self.work, self.state.file(identity), primary,
+                commit, interrupted, budget, ports, self.download_rates,
+                self.failed_sources,
+                default_languages=self.state.default_languages,
+                on_complete=mark_complete))
+            if upgraded:
                 print('Cache audio upgrade ready', identity, flush=True)
         except (cache_media.Interrupted, cache_media.WaitingForSpace, cache_media.EngineBusy):
-            pass
+            transient = True
         except Exception as error:
             print('Cache audio upgrade deferred', identity, type(error).__name__, flush=True)
         finally:
             with self.state.wake:
                 self.state.blends.discard(identity)
                 self.state.downloads.pop(identity, None)
-                if preempted and not self.state.is_dropped(identity):
-                    self.state.pending_blends[identity] = item, primary, signature
+                if not self.state.is_dropped(identity):
+                    try:
+                        if preempted or upgraded:
+                            current_sig = self.state.file_signature(identity)
+                            if current_sig is not None:
+                                self.state.enqueue_blend(identity, primary, current_sig)
+                                self.state.persist()
+                        elif not completed_all:
+                            self.state.mark_blend_checked(
+                                identity, signature,
+                                retry_after=900 if transient else policy.BLEND_RETRY)
+                            self.state.persist()
+                    except OSError as error:
+                        print('Cache blend retry save deferred', type(error).__name__, flush=True)
                 self.state.wake.notify_all()
 
     def handler(self):
@@ -706,7 +815,10 @@ class Service:
 
             def do_GET(self):
                 if self.path==service.prefix+'/api/state':
-                    data=service.state.public(tv_picture=service.tv_picture, upscale=service.upscale)
+                    data=service.state.public(
+                        tv_picture=service.tv_picture, upscale=service.upscale,
+                        work=service.work, trakt_ok=service.trakt_ok.is_set(),
+                        stages=service.dashboard.stages)
                     if hasattr(service, 'activity'):
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
                     data['feed']=policy.load(service.base/'delivered.json','')
@@ -908,9 +1020,9 @@ class Service:
                     threading.Thread(target=self.plan,daemon=True),
                     threading.Thread(target=self.account,daemon=True),
                     threading.Thread(target=self.activity.run,daemon=True)]
-        for index,ports in enumerate(cache_media.PORT_PAIRS):
-            movies_first = index >= len(cache_media.PORT_PAIRS)//2
-            background.append(threading.Thread(target=self.download,args=(ports,movies_first,index==0),daemon=True))
+        for index,ports in enumerate(cache_media.ACTIVE_PORT_PAIRS):
+            movies_first = index == len(cache_media.ACTIVE_PORT_PAIRS) - 1
+            background.append(threading.Thread(target=self.download,args=(ports,movies_first,True),daemon=True))
         if cache_subtitles.auto_model():
             background.append(threading.Thread(target=self.backfill_captions, daemon=True))
         for thread in background:

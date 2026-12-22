@@ -89,3 +89,21 @@ class CacheDashboard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsafe"), serve(self.directory, self.dashboard):
             self.fail("A regular file must not be replaced by a socket")
         self.assertEqual(path.read_text(), "keep this file")
+
+    def test_prioritize_and_health_on_operator_socket(self):
+        self.dashboard.work = self.base
+        self.dashboard.finish(self.next, 3600, language=None, message="No source")
+        with serve(self.directory, self.dashboard):
+            with patch("cache_policy.shutil.disk_usage",
+                       return_value=type("D", (), {"free": 30_500_000_000})()):
+                snap = self.request()
+                self.assertEqual((snap["health"]["status"], snap["health"]["code"]), ("degraded", "low_disk"))
+            rows = {item["id"]: item for item in self.request()["items"]}
+            self.assertTrue(rows[self.next]["canPrioritize"])
+            self.assertFalse(rows[self.next]["prioritized"])
+            self.assertEqual(self.request("--prioritize", self.next), {"ok": True})
+            self.assertEqual(self.request("--prioritize", self.next), {"ok": False})
+            rows = {item["id"]: item for item in self.request()["items"]}
+            self.assertTrue(rows[self.next]["prioritized"])
+            self.assertFalse(rows[self.next]["canPrioritize"])
+            self.assertNotIn(self.next, self.state.db["retry"])

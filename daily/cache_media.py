@@ -39,6 +39,7 @@ TRIAL_MIN_SPEED = 128 * 1024
 TRIAL_SPEED_WINDOW = 35
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
+ACTIVE_PORT_PAIRS = PORT_PAIRS[:3]
 ENGINE_PRELOAD = r"""const {EventEmitter}=require('events');
 const fs=require('fs'),net=require('net'),listen=net.Server.prototype.listen;
 const stream=Number(process.env.LETTO_STREAM_PORT),addon=Number(process.env.LETTO_ADDON_PORT);
@@ -84,6 +85,44 @@ LANGUAGE_CODES = {
     'it':'ita', 'ita':'ita', 'italian':'ita', 'italiano':'ita',
     'en':'eng', 'eng':'eng', 'english':'eng', 'inglese':'eng',
 }
+ISO639_1_TO_2 = {
+    'en': 'eng', 'it': 'ita', 'es': 'spa', 'ja': 'jpn', 'ko': 'kor',
+    'fr': 'fre', 'de': 'ger', 'pt': 'por', 'zh': 'chi', 'ru': 'rus',
+    'hi': 'hin', 'tr': 'tur', 'sv': 'swe', 'da': 'dan', 'no': 'nor',
+    'nb': 'nor', 'nn': 'nor', 'nl': 'dut', 'pl': 'pol', 'ar': 'ara',
+    'th': 'tha', 'id': 'ind', 'cs': 'cze', 'hu': 'hun', 'el': 'gre',
+    'he': 'heb', 'vi': 'vie', 'uk': 'ukr', 'ro': 'rum', 'fi': 'fin',
+}
+ISO639_2_ALIASES = {
+    'fra': 'fre', 'deu': 'ger', 'zho': 'chi', 'nld': 'dut', 'ces': 'cze',
+    'ell': 'gre', 'ron': 'rum', 'nob': 'nor', 'nno': 'nor', 'fas': 'per',
+    'msa': 'may', 'slk': 'slo', 'sqi': 'alb', 'hye': 'arm', 'eus': 'baq',
+    'kat': 'geo', 'isl': 'ice', 'mkd': 'mac', 'cym': 'wel', 'mya': 'bur',
+}
+ISO_AUDIO_MAP = {**ISO639_1_TO_2, **ISO639_2_ALIASES, 'japanese': 'jpn'}
+SD_FALLBACK_TRIALS = 2
+
+
+def normalize_language(value):
+    if not isinstance(value, str):
+        return None
+    code = re.split(r'[-_]', value.strip().lower(), maxsplit=1)[0]
+    if code in ISO_AUDIO_MAP:
+        return ISO_AUDIO_MAP[code]
+    if code in LANGUAGE_CODES:
+        return LANGUAGE_CODES[code]
+    mapped = cache_subtitles.language(code)
+    if mapped:
+        return mapped
+    if re.fullmatch(r'[a-z]{3}', code) and code not in UNKNOWN_AUDIO:
+        return code
+    return None
+FLAG_PAIR = re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
+MAX_TRUSTED_AUDIO_FLAGS = 4
+MAX_DURATION_DIFF = 20
+AUDIO_ALIGN_RADIUS = 18
+AUDIO_ALIGN_WINDOW = 10
+COARSE_OFFSET_SECONDS = 15
 UNKNOWN_AUDIO = {'', 'und', 'unknown', 'mul', 'zxx', 'mis'}
 
 
@@ -164,6 +203,10 @@ class FailedSources:
                 DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)
                 """, (content, *choice[1:3], purpose, now + seconds))
 
+    def clear_cooldowns(self, content):
+        with self.connect() as db:
+            db.execute('DELETE FROM source_cooldowns WHERE content = ?', (content,))
+
 
 class DownloadRates:
     def __init__(self, path):
@@ -226,30 +269,38 @@ def matches_movie_runtime(runtime, duration):
     return expected - tolerance <= duration <= expected + max(240, tolerance)
 
 
-def audio_hints(value):
-    found = {LANGUAGE_CODES[word] for word in words(value) if word in LANGUAGE_CODES}
-    if '🇮🇹' in value:found.add('ita')
-    if '🇬🇧' in value or '🇺🇸' in value:found.add('eng')
+def audio_hints(value, name=''):
+    """Extract likely audio languages while ignoring Torrentio subtitle-flag dumps."""
+    found = {LANGUAGE_CODES[word] for word in words(name) if word in LANGUAGE_CODES}
+    lines = str(value).splitlines()
+    flags = set(FLAG_PAIR.findall(value))
+    if len(flags) <= MAX_TRUSTED_AUDIO_FLAGS:
+        found.update(LANGUAGE_CODES[word] for word in words(value) if word in LANGUAGE_CODES)
+        if '🇮🇹' in value:
+            found.add('ita')
+        if '🇬🇧' in value or '🇺🇸' in value:
+            found.add('eng')
+    else:
+        for line in lines:
+            if not FLAG_PAIR.search(line):
+                found.update(LANGUAGE_CODES[word] for word in words(line) if word in LANGUAGE_CODES)
     return found
 
 
 def audio_language(stream):
     tags = stream.get('tags') or {}
     raw = str(tags.get('language') or '').strip().lower()
-    code = re.split(r'[-_]',raw,maxsplit=1)[0]
-    if code in ('ja', 'jpn', 'japanese'):
-        return 'jpn'
-    if code in LANGUAGE_CODES or cache_subtitles.language(code) == 'spa':
-        return cache_subtitles.language(code)
-    if re.fullmatch(r'[a-z]{3}', code) and code not in UNKNOWN_AUDIO:
-        return code
+    normalized = normalize_language(raw)
+    if normalized:
+        return normalized
+    code = re.split(r'[-_]', raw, maxsplit=1)[0]
     if code in UNKNOWN_AUDIO:
-        tagged = audio_hints(str(tags.get('title','')))
-        return next(iter(tagged)) if len(tagged)==1 else 'und'
+        tagged = audio_hints(str(tags.get('title', '')))
+        return next(iter(tagged)) if len(tagged) == 1 else 'und'
     return 'und'
 
 
-def audio_plan(streams):
+def audio_plan(streams, native_language=None):
     """Keep the original default when eligible, and one main track per language."""
     ranked=sorted(streams,key=lambda s:(
         bool(re.search(r'(?i)commentary|audio description|descrizione audio',
@@ -260,12 +311,28 @@ def audio_plan(streams):
         language=audio_language(stream)
         if language:
             found.setdefault(language,stream)
-    desired=[(track,language) for language,track in found.items() if language in cache_subtitles.CODES]
+    native = normalize_language(native_language) if native_language else None
+    if native:
+        wanted = set(cache_subtitles.PREFERRED_CODES) | {native}
+        desired = [(track, language) for language, track in found.items() if language in wanted]
+    else:
+        desired = [(track, language) for language, track in found.items() if language in cache_subtitles.CODES]
     if desired:
         return desired
     if 'jpn' in found:
         return [(found['jpn'],'jpn')]
     return [(track, code) for code, track in found.items()][:1]
+
+
+def audio_bitrate(track):
+    channels = track.get('channels') or 2
+    if channels == 1:
+        return '144k'
+    if channels == 2:
+        return '256k'
+    if channels <= 6:
+        return '384k'
+    return '512k'
 
 
 def mux_audio(tracks):
@@ -276,16 +343,7 @@ def mux_audio(tracks):
         args+=['-map',f"0:{track['index']}",f'-c:{cod}','copy' if copy else 'aac',
                f'-metadata:s:{cod}',f'language={language}',f'-disposition:{cod}','default' if i==0 else '0']
         if not copy:
-            channels = track.get('channels') or 2
-            if channels == 1:
-                bitrate = '144k'
-            elif channels == 2:
-                bitrate = '256k'
-            elif channels <= 6:
-                bitrate = '384k'
-            else:
-                bitrate = '512k'
-            args += [f'-b:{cod}', bitrate]
+            args += [f'-b:{cod}', audio_bitrate(track)]
     return args
 
 
@@ -324,7 +382,7 @@ def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0):
         if length > (TV_SOURCE_LIMIT if uhd else SOURCE_LIMIT):
             continue
         avc = bool(re.search(r'(?i)(?:x264|h[. ]?264|avc)', name))
-        hints = audio_hints(label+' '+name)
+        hints = audio_hints(label, name)
         multilingual = bool(re.search(r'(?i)\b(?:multi(?:lingual|audio)?|dual[ ._-]*audio)\b',name))
         language_rank = 3 if len(hints)==2 else 2 if multilingual else len(hints)
         if preferred:
@@ -335,11 +393,11 @@ def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0):
                 continue
             rank = (language_rank, int(peers[1]), -length)
         else:
-            # Explicit language requests still win. For the same episode compare
-            # resolution and file size before peer count or codec.
+            # Explicit language requests still win. Prefer resolution, audio
+            # coverage, digital source, and fast-remux H.264 before size/peers.
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
             rank = (language_rank if preferred else 0, int(quality[1]), language_rank,
-                    digital, length, int(peers[1]), avc)
+                    digital, avc, length, int(peers[1]))
         choices.append((rank,info_hash.lower(),index,int(length)))
     ranked=sorted(choices,reverse=True)
     sources=set()
@@ -480,18 +538,19 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
         raise EngineBusy()
     (trial/'loopback.cjs').write_text(ENGINE_PRELOAD)
     (trial/'data').mkdir(exist_ok=True)
+    worker_count = len(ACTIVE_PORT_PAIRS)
     (trial/'server-settings.json').write_text(json.dumps({
         'cacheRoot': str(trial/'data'), 'cacheSize': min(length+50_000_000, maxsize),
-        'localAddonEnabled': False, 'btMaxConnections': 80 // len(PORT_PAIRS), 'btMinPeersForStable': 1,
-        'btDownloadSpeedSoftLimit': CACHE_RATE // len(PORT_PAIRS),
-        'btDownloadSpeedHardLimit': CACHE_RATE // len(PORT_PAIRS),
+        'localAddonEnabled': False, 'btMaxConnections': 80 // worker_count, 'btMinPeersForStable': 1,
+        'btDownloadSpeedSoftLimit': CACHE_RATE // worker_count,
+        'btDownloadSpeedHardLimit': CACHE_RATE // worker_count,
     }))
     raw = trial/'source'
     with rates.transfer(), subprocess.Popen([str(ENGINE/'node'), '--require', str(trial/'loopback.cjs'),
                            str(ENGINE/'server.js')], env=dict(os.environ, APP_PATH=str(trial),
                            FFMPEG_BIN=str(ENGINE/'ffmpeg'), FFPROBE_BIN=str(ENGINE/'ffprobe'),
                            LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1]),
-                           LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//len(PORT_PAIRS)),
+                           LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//worker_count),
                            LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
@@ -711,45 +770,59 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None or minimum_height > 0,
                          unreachable=unreachable, minimum_height=minimum_height)
     attempted = False
-    for choice in choices[:SOURCE_TRIALS]:
-        if interrupted():
-            raise Interrupted()
-        maxsize = source_budget(choice[3])
-        if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
-            continue
-        attempted = True
-        stage('Downloading')
-        with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
-            trial = Path(directory)
-            raw = download_source(choice, trial, interrupted, budget, ports, rates)
-            if raw is None:
-                if not interrupted() and failures is not None:
-                    failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
-                    print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
+
+    def try_torrent_choices(subset, limit=SOURCE_TRIALS):
+        nonlocal attempted
+        for choice in subset[:limit]:
+            if interrupted():
+                raise Interrupted()
+            maxsize = source_budget(choice[3])
+            if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
                 continue
-            try:
-                result = prepare_source(raw, trial)
-            except CaptionsUnavailable:
-                if not interrupted() and failures is not None:
-                    failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, 'primary:' + preferred)
-                    print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
-                continue
-            except (ValueError, KeyError, subprocess.CalledProcessError):
-                result = None
-            if result is False:
-                # The file could still supply tracks in another language.
-                if failures is not None and not interrupted():
-                    failures.reject(item['id'], choice, 'primary:' + preferred)
-                continue
-            if result is None:
-                if failures is not None and not interrupted():
-                    failures.reject(item['id'], choice)
-                continue
-            if commit(*result):
-                if tv_upgrade:
-                    tv_upgrade(raw, trial, result[2])
-                return choice
-            raise Interrupted()
+            attempted = True
+            stage('Downloading')
+            with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
+                trial = Path(directory)
+                raw = download_source(choice, trial, interrupted, budget, ports, rates)
+                if raw is None:
+                    if not interrupted() and failures is not None:
+                        failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
+                        print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
+                    continue
+                try:
+                    result = prepare_source(raw, trial)
+                except CaptionsUnavailable:
+                    if not interrupted() and failures is not None:
+                        failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, 'primary:' + preferred)
+                        print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
+                    continue
+                except (ValueError, KeyError, subprocess.CalledProcessError):
+                    result = None
+                if result is False:
+                    # The file could still supply tracks in another language.
+                    if failures is not None and not interrupted():
+                        failures.reject(item['id'], choice, 'primary:' + preferred)
+                    continue
+                if result is None:
+                    if failures is not None and not interrupted():
+                        failures.reject(item['id'], choice)
+                    continue
+                if commit(*result):
+                    if tv_upgrade:
+                        tv_upgrade(raw, trial, result[2])
+                    return choice
+                raise Interrupted()
+        return None
+
+    if minimum_height == 0:
+        hd_choices = [c for c in choices if len(c[0]) < 2 or c[0][1] >= 720]
+        sd_choices = [c for c in choices if len(c[0]) >= 2 and c[0][1] < 720]
+    else:
+        hd_choices = choices
+        sd_choices = []
+
+    if (chosen := try_torrent_choices(hd_choices)) is not None:
+        return chosen
     if interrupted():
         raise Interrupted()
     direct = toastflix_sources(item, unreachable)
@@ -791,6 +864,11 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                 raise Interrupted()
     if interrupted():
         raise Interrupted()
+    # Fall back to SD only after every HD torrent and direct source failed (bounded trials).
+    if sd_choices and (chosen := try_torrent_choices(sd_choices, limit=min(SD_FALLBACK_TRIALS, SOURCE_TRIALS))) is not None:
+        return chosen
+    if interrupted():
+        raise Interrupted()
     if not choices and not direct:
         if unreachable:
             # A timeout says nothing about availability. Retry soon instead of
@@ -814,7 +892,7 @@ def prepare(raw, trial, item, codes, interrupted, stage):
     film = item['kind'] == 'movie'
     runtime = item.get('runtime')
     video, audio, subtitles, duration = probe(raw)
-    tracks = audio_plan(audio)
+    tracks = audio_plan(audio, native_language=None if preferred else item.get('original_language'))
     if not video or not tracks or not 240 < duration < 18000:
         return None
     # Matroska often omits per-track rates. Count only video packets so
@@ -902,7 +980,190 @@ def frame_distance(left, right):
     return sum(abs(a - b) for a, b in zip(left, right)) / FRAME_BYTES
 
 
-def alignment(base, donor, video, donor_video, duration, donor_duration, trial, interrupted):
+def _sample_pcm(path, stream_index, start, length, rate, fmt, interrupted):
+    if start < 0 or length <= 0:
+        return b''
+    cmd = [FFMPEG, '-nostdin', '-v', 'error', '-ss', f'{start:.3f}', '-i', str(path),
+           '-map', f'0:{stream_index}', '-t', f'{length:.3f}', '-vn', '-ac', '1',
+           '-ar', str(rate), '-f', fmt, '-']
+    try:
+        output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        if interrupted():
+            raise Interrupted()
+        return b''
+    return output
+
+
+def _rms_envelope(raw, samples_per_bin):
+    import array
+    pcm = array.array('h')
+    pcm.frombytes(raw[:len(raw) - (len(raw) % 2)])
+    bins = len(pcm) // samples_per_bin
+    if bins <= 0:
+        return []
+    out = []
+    for i in range(bins):
+        chunk = pcm[i * samples_per_bin:(i + 1) * samples_per_bin]
+        out.append(math.sqrt(sum(s * s for s in chunk) / samples_per_bin))
+    return out
+
+
+def _audio_correlate_stdlib(x_env, y_env, rate_hz):
+    n = len(x_env)
+    if n < 20 or len(y_env) < n:
+        return None
+    x_mean = sum(x_env) / n
+    xc = [v - x_mean for v in x_env]
+    x_norm = math.sqrt(sum(v * v for v in xc))
+    if x_norm <= 1e-6:
+        return None
+    scores = []
+    for k in range(len(y_env) - n + 1):
+        y_win = y_env[k:k + n]
+        y_mean = sum(y_win) / n
+        y_var = sum((v - y_mean) ** 2 for v in y_win)
+        if y_var <= 1e-6:
+            scores.append(0.0)
+            continue
+        dot = sum(a * (b - y_mean) for a, b in zip(xc, y_win))
+        scores.append(dot / (x_norm * math.sqrt(y_var)))
+    best_k = max(range(len(scores)), key=scores.__getitem__)
+    best_s = scores[best_k]
+    guard = max(1, int(0.5 * rate_hz))
+    distant = [s for i, s in enumerate(scores) if abs(i - best_k) > guard]
+    margin = best_s - (max(distant) if distant else 0.0)
+    return best_k / rate_hz, best_s, margin
+
+
+def _audio_correlate_numpy(x_bytes, y_bytes, sr):
+    import numpy as np
+    from scipy import signal
+    x_trim = len(x_bytes) - (len(x_bytes) % 4)
+    y_trim = len(y_bytes) - (len(y_bytes) % 4)
+    x = np.frombuffer(x_bytes[:x_trim], dtype=np.float32).astype(np.float64)
+    y = np.frombuffer(y_bytes[:y_trim], dtype=np.float32).astype(np.float64)
+    n = len(x)
+    if n < sr or len(y) < n:
+        return None
+    x = x - x.mean()
+    x_energy = float(np.dot(x, x))
+    if x_energy <= 1e-8 or float(np.std(x)) < 1e-4:
+        return None
+    acc = np.concatenate(([0.0], np.cumsum(y)))
+    sq = np.concatenate(([0.0], np.cumsum(y * y)))
+    win_var = sq[n:] - sq[:-n] - (acc[n:] - acc[:-n]) ** 2 / n
+    denom = np.sqrt(np.maximum(win_var, 1e-10) * x_energy)
+    scores = signal.correlate(y, x, mode='valid') / denom
+    k = int(np.argmax(scores))
+    s = float(scores[k])
+    near = scores.copy()
+    guard = max(1, int(0.1 * sr))
+    near[max(0, k - guard):k + guard + 1] = 0.0
+    margin = s - float(near.max()) if len(near) else s
+    return k / sr, s, margin
+
+
+def audio_alignment(base, donor, audio, donor_audio, duration, donor_duration, interrupted):
+    """Match a donor sharing an audio language track across up to +-18s offsets."""
+    if not audio or not donor_audio or duration < 90 or abs(donor_duration - duration) > MAX_DURATION_DIFF:
+        return None
+    base_langs = {audio_language(t): t['index'] for t in audio if audio_language(t) != 'und'}
+    donor_langs = {audio_language(t): t['index'] for t in donor_audio if audio_language(t) != 'und'}
+    shared = next((code for code in ('eng', 'ita', *base_langs) if code in base_langs and code in donor_langs), None)
+    if not shared:
+        return None
+    bi, di = base_langs[shared], donor_langs[shared]
+    try:
+        import numpy  # noqa: F401
+        from scipy import signal  # noqa: F401
+        use_numpy = True
+    except ImportError:
+        use_numpy = False
+    low = max(AUDIO_ALIGN_RADIUS + 2, duration * 0.08)
+    high = min(duration - AUDIO_ALIGN_WINDOW - AUDIO_ALIGN_RADIUS - 2,
+               donor_duration - AUDIO_ALIGN_WINDOW - 2,
+               duration * 0.92)
+    if high <= low + 10:
+        return None
+    steps = 8
+    positions = [low + (high - low) * i / (steps - 1) for i in range(steps)]
+    offsets = []
+    min_score, min_margin = (0.55, 0.15) if use_numpy else (0.65, 0.15)
+    for pos in positions:
+        if interrupted():
+            raise Interrupted()
+        y_start = max(0.0, pos - AUDIO_ALIGN_RADIUS)
+        y_end = min(donor_duration, pos + AUDIO_ALIGN_WINDOW + AUDIO_ALIGN_RADIUS)
+        y_len = y_end - y_start
+        if y_len < AUDIO_ALIGN_WINDOW + 1:
+            continue
+        if use_numpy:
+            sr = 4000
+            xb = _sample_pcm(base, bi, pos, AUDIO_ALIGN_WINDOW, sr, 'f32le', interrupted)
+            yb = _sample_pcm(donor, di, y_start, y_len, sr, 'f32le', interrupted)
+            if len(xb) < sr * AUDIO_ALIGN_WINDOW * 4 or len(yb) < len(xb):
+                continue
+            found = _audio_correlate_numpy(xb, yb, sr)
+        else:
+            sr = 2000
+            xb = _sample_pcm(base, bi, pos, AUDIO_ALIGN_WINDOW, sr, 's16le', interrupted)
+            yb = _sample_pcm(donor, di, y_start, y_len, sr, 's16le', interrupted)
+            x_env = _rms_envelope(xb, 10)  # 200 Hz envelope (5 ms bins)
+            y_env = _rms_envelope(yb, 10)
+            found = _audio_correlate_stdlib(x_env, y_env, 200.0)
+        if not found:
+            continue
+        rel, score, margin = found
+        if score >= min_score and margin >= min_margin:
+            offsets.append((y_start + rel) - pos)
+    if len(offsets) < 6:
+        return None
+    offsets.sort()
+    med = offsets[len(offsets) // 2]
+    consistent = [o for o in offsets if abs(o - med) <= 0.15]
+    if len(consistent) < 6:
+        return None
+    return 1.0, sum(consistent) / len(consistent)
+
+
+def _track_has_audio(path, stream_index, duration, interrupted):
+    if duration < 30:
+        return True
+    positions = [duration * f for f in (0.15, 0.5, 0.85)]
+    saw_samples = False
+    for pos in positions:
+        raw = _sample_pcm(path, stream_index, pos, 5, 2000, 's16le', interrupted)
+        if len(raw) < 200:
+            continue
+        saw_samples = True
+        env = _rms_envelope(raw, 200)
+        if any(level >= 20.0 for level in env):
+            return True
+    return not saw_samples
+
+
+def _frame_sweep(base, donor, positions, references, ratio, center_offset, radius_steps,
+                 fps, window, output, interrupted):
+    scores = []
+    for pos, ref in zip(positions, references):
+        start = (pos + center_offset - radius_steps / fps) * ratio
+        if start < 0:
+            return None
+        frames = match_frames(donor, start, fps / ratio, window + 2 * radius_steps, output, interrupted)
+        if not frames:
+            return None
+        scores.append([
+            sum(frame_distance(left, right) for left, right in zip(ref, frames[i:i + window])) / window
+            for i in range(2 * radius_steps + 1)
+        ])
+    if len(scores) != len(positions):
+        return None
+    return scores
+
+
+def alignment(base, donor, video, donor_video, duration, donor_duration, trial, interrupted,
+              *, audio=None, donor_audio=None):
     ratios = [1.0]
     try:
         ratio = float(Fraction(video['avg_frame_rate']) / Fraction(donor_video['avg_frame_rate']))
@@ -910,6 +1171,10 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
             ratios.append(ratio)
     except (ValueError, KeyError, ZeroDivisionError, TypeError):
         pass
+    if len(ratios) == 1 and audio and donor_audio:
+        found = audio_alignment(base, donor, audio, donor_audio, duration, donor_duration, interrupted)
+        if found is not None:
+            return found
     window = 16
     edge = (window + OFFSET_STEPS) / MATCH_FPS + .5
     positions = [min(duration - edge, duration * fraction)
@@ -924,27 +1189,59 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
     if moving < 3:
         return None
     for ratio in ratios:
-        if abs(donor_duration - duration * ratio) > 3:
+        if abs(donor_duration - duration * ratio) > MAX_DURATION_DIFF:
             continue
-        scores = []
-        for pos, ref in zip(positions, references):
-            start = (pos - OFFSET_STEPS / MATCH_FPS) * ratio
-            frames = match_frames(donor, start, MATCH_FPS / ratio, window + 2 * OFFSET_STEPS,
-                                  output, interrupted)
-            if not frames:
-                break
-            scores.append([
-                sum(frame_distance(left, right) for left, right in zip(ref, frames[i:i + window])) / window
-                for i in range(2 * OFFSET_STEPS + 1)
-            ])
-        if len(scores) != len(positions):
+        scores = _frame_sweep(base, donor, positions, references, ratio, 0.0, OFFSET_STEPS,
+                              MATCH_FPS, window, output, interrupted)
+        if scores is not None:
+            errors = [sum(column) / len(scores) for column in zip(*scores)]
+            best = min(range(len(errors)), key=errors.__getitem__)
+            distant = [score for i, score in enumerate(errors) if abs(i - best) > 1]
+            if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
+                    and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in scores)):
+                return ratio, (best - OFFSET_STEPS) * ratio / MATCH_FPS
+        # Stage 2: coarse 1 fps sweep across +-15s, then 8 fps fine refinement.
+        coarse_fps = 1
+        coarse_window = 6
+        coarse_edge = coarse_window + COARSE_OFFSET_SECONDS + 1
+        if duration <= coarse_edge * 2:
             continue
-        errors = [sum(column) / len(scores) for column in zip(*scores)]
+        coarse_positions = [max(coarse_edge, min(duration - coarse_edge, duration * fraction))
+                            for fraction in (.15, .32, .50, .68, .85)]
+        coarse_refs = [match_frames(base, pos, coarse_fps, coarse_window, output, interrupted)
+                       for pos in coarse_positions]
+        if not all(coarse_refs):
+            continue
+        coarse_scores = _frame_sweep(base, donor, coarse_positions, coarse_refs, ratio,
+                                     0.0, COARSE_OFFSET_SECONDS, coarse_fps, coarse_window,
+                                     output, interrupted)
+        if coarse_scores is None:
+            continue
+        coarse_errors = [sum(column) / len(coarse_scores) for column in zip(*coarse_scores)]
+        coarse_best = min(range(len(coarse_errors)), key=coarse_errors.__getitem__)
+        if coarse_errors[coarse_best] > 24:
+            continue
+        center = (coarse_best - COARSE_OFFSET_SECONDS) * ratio
+        # Refine at 8 fps inside +-2s around the coarse peak.
+        fine_edge = (window + OFFSET_STEPS) / MATCH_FPS + abs(center) + 1
+        if duration <= fine_edge * 2:
+            continue
+        fine_positions = [max(fine_edge, min(duration - fine_edge, duration * fraction))
+                          for fraction in (.15, .28, .42, .56, .70, .84)]
+        fine_refs = [match_frames(base, pos, MATCH_FPS, window, output, interrupted)
+                     for pos in fine_positions]
+        if not all(fine_refs):
+            continue
+        refined = _frame_sweep(base, donor, fine_positions, fine_refs, ratio,
+                               center / ratio, OFFSET_STEPS, MATCH_FPS, window, output, interrupted)
+        if refined is None:
+            continue
+        errors = [sum(column) / len(refined) for column in zip(*refined)]
         best = min(range(len(errors)), key=errors.__getitem__)
         distant = [score for i, score in enumerate(errors) if abs(i - best) > 1]
         if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
-                and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in scores)):
-            return ratio, (best - OFFSET_STEPS) * ratio / MATCH_FPS
+                and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in refined)):
+            return ratio, center + (best - OFFSET_STEPS) * ratio / MATCH_FPS
     return None
 
 
@@ -952,10 +1249,12 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
     video, audio, _, duration = base_probe
     donor_video, donor_audio, subtitles, donor_duration = probe(raw)
     add_audio = missing not in {audio_language(track) for track in audio}
-    donor = next((track for track, code in audio_plan(donor_audio) if code == missing), None)
+    donor = next((track for track, code in audio_plan(
+        donor_audio, native_language=item.get('original_language')) if code == missing), None)
     if not donor_video or (add_audio and not donor):
         return None
-    timing = alignment(base, raw, video, donor_video, duration, donor_duration, trial, interrupted)
+    timing = alignment(base, raw, video, donor_video, duration, donor_duration, trial, interrupted,
+                       audio=audio, donor_audio=donor_audio)
     if timing is None:
         return None
     rate, offset = timing
@@ -971,7 +1270,8 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
         filters.extend(['apad', f'atrim=duration={duration:.6f}'])
         cmd = [FFMPEG, '-nostdin', '-v', 'error', '-i', str(base), '-i', str(raw),
                '-map', '0:v:0', '-map', '0:a', '-map', f"1:{donor['index']}", '-c', 'copy',
-               f'-c:a:{index}', 'aac', f'-filter:a:{index}', ','.join(filters),
+               f'-c:a:{index}', 'aac', f'-b:a:{index}', audio_bitrate(donor),
+               f'-filter:a:{index}', ','.join(filters),
                f'-metadata:s:a:{index}', f'language={missing}', f'-disposition:a:{index}', '0',
                '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
         if not run(cmd, interrupted, 300):
@@ -981,43 +1281,62 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
                 or abs(end - duration) > .5 or staged.stat().st_size >= SOURCE_LIMIT
                 or [audio_language(track) for track in final_audio] !=
                    [audio_language(track) for track in audio] + [missing]
-                or not all(decode_sample(staged, p, interrupted) for p in (5, int(end) - 8))):
+                or not all(decode_sample(staged, p, interrupted) for p in (5, int(end) - 8))
+                or not _track_has_audio(staged, final_audio[index]['index'], end, interrupted)):
             return None
-    execute = lambda args: run(args, interrupted, 30)
-    verify = cache_subtitles.sync_verifier(FFMPEG, staged or base, final_audio, end, execute)
-    if verify is None:
-        return None
-    def verify_donor_caption(path, code):
-        return cache_subtitles.retime(path, end, rate, offset) and verify(path, code)
+    captions = {}
+    if missing in cache_subtitles.CODES:
+        execute = lambda args: run(args, interrupted, 30)
+        verify = cache_subtitles.sync_verifier(FFMPEG, staged or base, final_audio, end, execute)
+        if verify is not None:
+            def verify_donor_caption(path, code):
+                return cache_subtitles.retime(path, end, rate, offset) and verify(path, code)
 
-    captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, donor_duration,
-                                       execute, verify_donor_caption, codes=(missing,))
-    if missing not in captions:
-        captions = cache_subtitles.find_missing(FFMPEG, base, trial,
-                                               dict(item, preferred_language=missing),
-                                               final_video, end, {}, execute, verify)
-    return (staged, captions[missing], end) if missing in captions else None
+            captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, donor_duration,
+                                               execute, verify_donor_caption, codes=(missing,))
+            if missing not in captions:
+                captions = cache_subtitles.find_missing(FFMPEG, base, trial,
+                                                       dict(item, preferred_language=missing),
+                                                       final_video, end, {}, execute, verify)
+    if missing in captions:
+        return staged, captions[missing], end
+    return (staged, None, end) if staged is not None else None
 
 
-def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports, rates, failures):
+def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports, rates, failures,
+            *, default_languages=None, on_complete=None):
     if interrupted() or not os.environ.get('LETTO_CAPTION_MODEL'):
         return False
     current = probe(base)
     video, audio, _, duration = current
     languages = {audio_language(track) for track in audio}
-    if not video or not languages.intersection(cache_subtitles.PREFERRED_CODES):
+    if not video:
         return False
-    missing = [code for code in cache_subtitles.PREFERRED_CODES if code not in languages]
+    preferred = item.get('preferred_language')
+    if preferred:
+        targets = [preferred]
+    else:
+        targets = list(default_languages or cache_subtitles.PREFERRED_CODES)
+        native = normalize_language(item.get('original_language'))
+        if native and native not in targets:
+            targets.append(native)
+    if not languages.intersection(targets) and not languages.intersection(cache_subtitles.PREFERRED_CODES):
+        return False
+    missing = [code for code in targets if code not in languages]
     if not missing:
-        missing = [code for code in cache_subtitles.PREFERRED_CODES
+        caption_targets = [code for code in cache_subtitles.PREFERRED_CODES if code in targets]
+        missing = [code for code in caption_targets
                    if (caption := cache_subtitles.sidecar(base, code)).is_symlink()
                    or not cache_subtitles.valid(caption, duration)]
     if not missing:
+        if on_complete is not None:
+            on_complete()
         return False
     code = missing[0]
     donor_item = dict(item, preferred_language=code)
+    primary_id = primary[1:3] if isinstance(primary, (tuple, list)) and len(primary) >= 3 else None
     choice = next((choice for choice in candidates(donor_item, addon, failures, donor=True)
-                   if choice[1:3] != primary[1:3]), None)
+                   if choice[1:3] != primary_id), None)
     if choice is None:
         return False
     maxsize = min(SOURCE_LIMIT, choice[3] + 70_000_000)

@@ -218,6 +218,10 @@ class Companion:
             result=card(info,identity,state.get("status","Unavailable"))
             if type(state.get("pinned")) is bool:
                 result["pinned"]=state["pinned"]
+            if type(state.get("prioritized")) is bool:
+                result["prioritized"]=state["prioritized"]
+            if isinstance(state.get("stage"),str) and state["stage"]:
+                result["stage"]=state["stage"]
             if state.get("subtitles"):
                 result["captions"]=[k for k in ("ita","eng","spa") if k in state["subtitles"]]
             return result
@@ -262,7 +266,8 @@ class Companion:
             live = channels(self.base, guide_feed.get('guide', {}))
         return dict(liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
-                    capabilities=["guide","providers","retention","captions"],
+                    capabilities=["guide","providers","retention","captions","prioritize","health"],
+                    health=public.get("health"),
                     futureLanguageAfter=public.get("futureLanguageAfter"),
                     futureLanguages=public.get("futureLanguages"))
 
@@ -491,6 +496,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400)
                 saved=self.server.backend.call("event",dict(id=identity,language=language,action="future-language"))
                 return self.reply(200,dict(language=language)) if saved.get("ok") is True else self.reply(409)
+            if u.path=="/v1/prioritize":
+                identity=data.get("id")
+                if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
+                    return self.reply(400)
+                saved=self.server.backend.call("event",dict(id=identity,action="prioritize"))
+                return self.reply(200,dict(ok=True,prioritized=True)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/youtube":
                 action=data.get("action")
                 if action not in ("start","poll","cancel","disconnect"):
@@ -586,8 +597,8 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=do_POST=do_HEAD=dispatch
 
 
-def cache_dashboard(base, identity=None):
-    request = dict(action="status") if identity is None else dict(action="retry", id=identity)
+def cache_dashboard(base, identity=None, action="retry"):
+    request = dict(action="status") if identity is None else dict(action=action, id=identity)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(4)
         client.connect(str(base/"media-cache/operator/control.sock"))
@@ -605,13 +616,18 @@ def main():
     parser.add_argument("--root",type=Path,default=Path(__file__).resolve().parent)
     parser.add_argument("--base",type=Path,default=Path.home()/"Library/Application Support/Letto")
     parser.add_argument("--retry")
+    parser.add_argument("--prioritize")
     args=parser.parse_args()
     os.umask(0o077)
     if args.command=="cache-dashboard":
-        if args.retry is not None and not MEDIA.fullmatch(args.retry):
+        if args.retry is not None and args.prioritize is not None:
+            parser.error("choose either --retry or --prioritize")
+        target = args.prioritize if args.prioritize is not None else args.retry
+        action = "prioritize" if args.prioritize is not None else "retry"
+        if target is not None and not MEDIA.fullmatch(target):
             parser.error("invalid cache item identifier")
         try:
-            print(json.dumps(cache_dashboard(args.base,args.retry)))
+            print(json.dumps(cache_dashboard(args.base,target,action=action)))
         except (OSError, ValueError):
             raise SystemExit("Local cache worker is unavailable.")
     elif args.command=="configure":

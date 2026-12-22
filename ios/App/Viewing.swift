@@ -148,4 +148,31 @@ extension Screening {
         "The Mini didn’t confirm the change. Refresh your library and try again."
     }
   }
+
+  func isPrioritized(_ title: Title) -> Bool {
+    prioritizedIDs.contains(title.id)
+      || shelves.all.first(where: { $0.id == title.id })?.prioritized == true
+      || title.prioritized == true
+  }
+
+  func prioritize(_ title: Title) async {
+    guard let client,
+      shelves.capabilities?.contains("prioritize") == true,
+      !title.ready,
+      !isPrioritized(title),
+      prioritizing.insert(title.id).inserted
+    else { return }
+    defer { prioritizing.remove(title.id) }
+    prioritizeErrors[title.id] = nil
+    do {
+      try await client.prioritize(title)
+      guard self.client?.pairing == client.pairing else { return }
+      prioritizedIDs.insert(title.id)
+      await refresh()
+    } catch {
+      guard self.client?.pairing == client.pairing else { return }
+      prioritizeErrors[title.id] =
+        "Couldn’t prioritize on the Mini. Check the connection and try again."
+    }
+  }
 }

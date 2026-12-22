@@ -290,9 +290,10 @@ def automatic(state, work, stop, picture_worker):
 
             def cancelled():
                 # _convert checks this under state.lock before reserving the file and
-                # during encoding. Let queued audio and language changes go first.
+                # during encoding. Let foreground queue, audio and language changes go first.
                 return (stop.is_set() or state.db.get('auto_uhd', {}).get(identity) is not job
                         or identity in state.pending_blends or identity in state.blends
+                        or state.has_foreground_queue(exclude=identity)
                         or state.replacement(identity, job['source'], state.future_language(identity)))
 
             try:
