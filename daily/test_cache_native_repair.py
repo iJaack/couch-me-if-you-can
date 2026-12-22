@@ -152,19 +152,23 @@ class NativeRepair(unittest.TestCase):
             self.assertEqual(result is not None, accepted)
 
     def test_waiting_for_space_does_not_burn_quality_attempts_and_recovers_on_free_space(self):
-        with patch.object(media, 'probe'), patch.object(media, 'acquire', side_effect=media.WaitingForSpace):
+        low = type('D', (), {'free': policy.FREE + 500_000_000})()
+        recovered = type('D', (), {'free': policy.FREE + policy.DISK_RECOVERY_HEADROOM + 1})()
+        with patch.object(policy.shutil, 'disk_usage', return_value=low), \
+                patch.object(media, 'probe'), patch.object(media, 'acquire', side_effect=media.WaitingForSpace):
             for _ in range(policy.QUALITY_ATTEMPTS):
                 job = self.state.take_quality_repair()
                 self.assertIsNotNone(job)
                 self.service.upgrade_quality(*job, media.PORT_PAIRS[0])
                 self.assertEqual(self.state.db['quality_retries'][self.id][1], 0)
                 self.assertIn(self.id, self.state.db['space_waiters'])
+                self.assertTrue(self.state.db.get('disk_low'))
                 self.now += 15 * 60 + 1
-        with patch.object(policy.shutil, 'disk_usage',
-                          return_value=type('D', (), {'free': policy.FREE + policy.DISK_RECOVERY_HEADROOM + 1})()):
+        with patch.object(policy.shutil, 'disk_usage', return_value=recovered):
             self.assertTrue(self.state.check_disk_recovery(self.service.work))
         self.assertEqual(self.state.db['quality_retries'][self.id][2], 0)
         self.assertEqual(self.state.db['space_waiters'], [])
+        self.assertIsNone(self.state.db.get('disk_low'))
         self.assertIsNotNone(self.state.take_quality_repair())
 
     def test_hd_sources_tried_before_sd_fallback(self):

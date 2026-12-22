@@ -85,16 +85,38 @@ LANGUAGE_CODES = {
     'it':'ita', 'ita':'ita', 'italian':'ita', 'italiano':'ita',
     'en':'eng', 'eng':'eng', 'english':'eng', 'inglese':'eng',
 }
-ISO_AUDIO_MAP = {
+ISO639_1_TO_2 = {
     'en': 'eng', 'it': 'ita', 'es': 'spa', 'ja': 'jpn', 'ko': 'kor',
-    'fr': 'fre', 'fra': 'fre', 'de': 'ger', 'deu': 'ger', 'pt': 'por',
-    'zh': 'chi', 'zho': 'chi', 'ru': 'rus', 'hi': 'hin', 'tr': 'tur',
-    'sv': 'swe', 'da': 'dan', 'no': 'nor', 'nb': 'nor', 'nn': 'nor',
-    'nl': 'dut', 'nld': 'dut', 'pl': 'pol', 'ar': 'ara', 'th': 'tha',
-    'id': 'ind', 'cs': 'cze', 'ces': 'cze', 'hu': 'hun', 'el': 'gre',
-    'ell': 'gre', 'he': 'heb', 'vi': 'vie', 'uk': 'ukr', 'ro': 'rum',
-    'ron': 'rum', 'fi': 'fin', 'japanese': 'jpn',
+    'fr': 'fre', 'de': 'ger', 'pt': 'por', 'zh': 'chi', 'ru': 'rus',
+    'hi': 'hin', 'tr': 'tur', 'sv': 'swe', 'da': 'dan', 'no': 'nor',
+    'nb': 'nor', 'nn': 'nor', 'nl': 'dut', 'pl': 'pol', 'ar': 'ara',
+    'th': 'tha', 'id': 'ind', 'cs': 'cze', 'hu': 'hun', 'el': 'gre',
+    'he': 'heb', 'vi': 'vie', 'uk': 'ukr', 'ro': 'rum', 'fi': 'fin',
 }
+ISO639_2_ALIASES = {
+    'fra': 'fre', 'deu': 'ger', 'zho': 'chi', 'nld': 'dut', 'ces': 'cze',
+    'ell': 'gre', 'ron': 'rum', 'nob': 'nor', 'nno': 'nor', 'fas': 'per',
+    'msa': 'may', 'slk': 'slo', 'sqi': 'alb', 'hye': 'arm', 'eus': 'baq',
+    'kat': 'geo', 'isl': 'ice', 'mkd': 'mac', 'cym': 'wel', 'mya': 'bur',
+}
+ISO_AUDIO_MAP = {**ISO639_1_TO_2, **ISO639_2_ALIASES, 'japanese': 'jpn'}
+SD_FALLBACK_TRIALS = 2
+
+
+def normalize_language(value):
+    if not isinstance(value, str):
+        return None
+    code = re.split(r'[-_]', value.strip().lower(), maxsplit=1)[0]
+    if code in ISO_AUDIO_MAP:
+        return ISO_AUDIO_MAP[code]
+    if code in LANGUAGE_CODES:
+        return LANGUAGE_CODES[code]
+    mapped = cache_subtitles.language(code)
+    if mapped:
+        return mapped
+    if re.fullmatch(r'[a-z]{3}', code) and code not in UNKNOWN_AUDIO:
+        return code
+    return None
 FLAG_PAIR = re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
 MAX_TRUSTED_AUDIO_FLAGS = 4
 MAX_DURATION_DIFF = 20
@@ -268,16 +290,13 @@ def audio_hints(value, name=''):
 def audio_language(stream):
     tags = stream.get('tags') or {}
     raw = str(tags.get('language') or '').strip().lower()
-    code = re.split(r'[-_]',raw,maxsplit=1)[0]
-    if code in ISO_AUDIO_MAP:
-        return ISO_AUDIO_MAP[code]
-    if code in LANGUAGE_CODES or cache_subtitles.language(code) == 'spa':
-        return cache_subtitles.language(code)
-    if re.fullmatch(r'[a-z]{3}', code) and code not in UNKNOWN_AUDIO:
-        return code
+    normalized = normalize_language(raw)
+    if normalized:
+        return normalized
+    code = re.split(r'[-_]', raw, maxsplit=1)[0]
     if code in UNKNOWN_AUDIO:
-        tagged = audio_hints(str(tags.get('title','')))
-        return next(iter(tagged)) if len(tagged)==1 else 'und'
+        tagged = audio_hints(str(tags.get('title', '')))
+        return next(iter(tagged)) if len(tagged) == 1 else 'und'
     return 'und'
 
 
@@ -292,7 +311,7 @@ def audio_plan(streams, native_language=None):
         language=audio_language(stream)
         if language:
             found.setdefault(language,stream)
-    native = ISO_AUDIO_MAP.get(native_language, native_language) if native_language else None
+    native = normalize_language(native_language) if native_language else None
     if native:
         wanted = set(cache_subtitles.PREFERRED_CODES) | {native}
         desired = [(track, language) for language, track in found.items() if language in wanted]
@@ -752,9 +771,9 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                          unreachable=unreachable, minimum_height=minimum_height)
     attempted = False
 
-    def try_torrent_choices(subset):
+    def try_torrent_choices(subset, limit=SOURCE_TRIALS):
         nonlocal attempted
-        for choice in subset[:SOURCE_TRIALS]:
+        for choice in subset[:limit]:
             if interrupted():
                 raise Interrupted()
             maxsize = source_budget(choice[3])
@@ -845,8 +864,8 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                 raise Interrupted()
     if interrupted():
         raise Interrupted()
-    # Fall back to SD only after every HD torrent and direct source failed.
-    if sd_choices and (chosen := try_torrent_choices(sd_choices)) is not None:
+    # Fall back to SD only after every HD torrent and direct source failed (bounded trials).
+    if sd_choices and (chosen := try_torrent_choices(sd_choices, limit=min(SD_FALLBACK_TRIALS, SOURCE_TRIALS))) is not None:
         return chosen
     if interrupted():
         raise Interrupted()
@@ -1020,8 +1039,10 @@ def _audio_correlate_stdlib(x_env, y_env, rate_hz):
 def _audio_correlate_numpy(x_bytes, y_bytes, sr):
     import numpy as np
     from scipy import signal
-    x = np.frombuffer(x_bytes, dtype=np.float32).astype(np.float64)
-    y = np.frombuffer(y_bytes, dtype=np.float32).astype(np.float64)
+    x_trim = len(x_bytes) - (len(x_bytes) % 4)
+    y_trim = len(y_bytes) - (len(y_bytes) % 4)
+    x = np.frombuffer(x_bytes[:x_trim], dtype=np.float32).astype(np.float64)
+    y = np.frombuffer(y_bytes[:y_trim], dtype=np.float32).astype(np.float64)
     n = len(x)
     if n < sr or len(y) < n:
         return None
@@ -1296,7 +1317,7 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
         targets = [preferred]
     else:
         targets = list(default_languages or cache_subtitles.PREFERRED_CODES)
-        native = ISO_AUDIO_MAP.get(item.get('original_language'), item.get('original_language'))
+        native = normalize_language(item.get('original_language'))
         if native and native not in targets:
             targets.append(native)
     if not languages.intersection(targets) and not languages.intersection(cache_subtitles.PREFERRED_CODES):

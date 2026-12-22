@@ -122,6 +122,7 @@ class Service:
         self.sync_guard = threading.Lock()
         self.details={}
         self.offers={}
+        self._prioritize_cleared={}
         self.activity=trakt_sync.Activity(self)
 
     def reader(self):
@@ -321,10 +322,16 @@ class Service:
         if action=='prioritize':
             ok = self.state.prioritize(identity)
             if ok:
-                self.failed_sources.clear_cooldowns(identity)
+                now = self.state.now()
+                if now - self._prioritize_cleared.get(identity, 0) >= 60:
+                    self._prioritize_cleared[identity] = now
+                    self.failed_sources.clear_cooldowns(identity)
                 with self.state.lock:
                     self.dashboard.record(identity, 'Prioritized by viewer')
-                    self.state.persist()
+                    try:
+                        self.state.persist()
+                    except OSError as error:
+                        print('Cache prioritize history deferred', type(error).__name__, flush=True)
                 self.condition.set()
             return ok
         if (not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
@@ -554,7 +561,7 @@ class Service:
                 pass
             except cache_media.WaitingForSpace:
                 retry = -900
-                waiting_for_space = True
+                waiting_for_space = self.state.note_space_wait(identity, self.work)
                 outcome = 'Waiting for cache space'
             except cache_media.EngineBusy:
                 retry = -60
@@ -613,7 +620,7 @@ class Service:
         raise cache_media.Unavailable(f'No source in {language} or any fallback language')
 
     def take_blend(self):
-        if self.state.blends:
+        if self.state.blends or self.state.has_foreground_queue():
             return None
         queued = set(self.state.ordered())
         live = self.state.live()
@@ -641,10 +648,16 @@ class Service:
                 del self.state.pending_blends[identity]
                 self.state.downloads[identity] = 0
                 self.state.blends.add(identity)
-                self.state.persist()
+                try:
+                    self.state.persist()
+                except OSError as error:
+                    print('Cache blend save deferred', type(error).__name__, flush=True)
                 return item, primary, signature
         if changed:
-            self.state.persist()
+            try:
+                self.state.persist()
+            except OSError as error:
+                print('Cache blend cleanup deferred', type(error).__name__, flush=True)
 
     def upgrade_quality(self, item, signature, ports):
         identity = item['id']
@@ -684,10 +697,7 @@ class Service:
         except cache_media.WaitingForSpace:
             refund = True
             retry_after = 15 * 60
-            with self.state.lock:
-                waiters = self.state.db.setdefault('space_waiters', [])
-                if identity not in waiters:
-                    waiters.append(identity)
+            self.state.note_space_wait(identity, self.work)
             print('Cache native HD deferred', identity, 'WaitingForSpace', flush=True)
         except (cache_media.EngineBusy, cache_media.CatalogUnavailable) as error:
             refund = True
@@ -708,6 +718,8 @@ class Service:
         language = item.get('preferred_language')
         preempted = False
         upgraded = False
+        completed_all = False
+        transient = False
 
         def interrupted():
             nonlocal preempted
@@ -732,9 +744,14 @@ class Service:
             return self.state.download_budget(identity, size, self.work)
 
         def mark_complete():
+            nonlocal completed_all
+            completed_all = True
             with self.state.lock:
                 self.state.mark_blend_checked(identity, signature)
-                self.state.persist()
+                try:
+                    self.state.persist()
+                except OSError as error:
+                    print('Cache blend check save deferred', type(error).__name__, flush=True)
 
         try:
             upgraded = bool(cache_media.upgrade(
@@ -746,18 +763,27 @@ class Service:
             if upgraded:
                 print('Cache audio upgrade ready', identity, flush=True)
         except (cache_media.Interrupted, cache_media.WaitingForSpace, cache_media.EngineBusy):
-            pass
+            transient = True
         except Exception as error:
             print('Cache audio upgrade deferred', identity, type(error).__name__, flush=True)
         finally:
             with self.state.wake:
                 self.state.blends.discard(identity)
                 self.state.downloads.pop(identity, None)
-                if (preempted or upgraded) and not self.state.is_dropped(identity):
-                    current_sig = self.state.file_signature(identity)
-                    if current_sig is not None:
-                        self.state.enqueue_blend(identity, primary, current_sig)
-                        self.state.persist()
+                if not self.state.is_dropped(identity):
+                    try:
+                        if preempted or upgraded:
+                            current_sig = self.state.file_signature(identity)
+                            if current_sig is not None:
+                                self.state.enqueue_blend(identity, primary, current_sig)
+                                self.state.persist()
+                        elif not completed_all:
+                            self.state.mark_blend_checked(
+                                identity, signature,
+                                retry_after=900 if transient else policy.BLEND_RETRY)
+                            self.state.persist()
+                    except OSError as error:
+                        print('Cache blend retry save deferred', type(error).__name__, flush=True)
                 self.state.wake.notify_all()
 
     def handler(self):

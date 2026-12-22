@@ -351,5 +351,11 @@ final class TVHubTests: XCTestCase {
     XCTAssertEqual(shelves.health?.heading, "Mini disk low")
     XCTAssertEqual(shelves.up[0].availability, "Downloading on Mini")
     XCTAssertEqual(shelves.up[1].availability, "Prioritized")
+
+    let paused =
+      #"{"status":"degraded","code":"sync_paused","message":"Waiting for Trakt sync"}"#
+    XCTAssertEqual(
+      try JSONDecoder().decode(CacheHealth.self, from: Data(paused.utf8)).heading,
+      "Mini sync paused")
   }
 }

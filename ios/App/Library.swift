@@ -132,7 +132,7 @@ struct CacheHealth: Codable, Equatable, Sendable {
     switch code {
     case "low_disk": "Mini disk low"
     case "rebuilding": "Rebuilding cache"
-    case "trakt_offline": "Mini sync paused"
+    case "sync_paused", "trakt_offline": "Mini sync paused"
     default: "Cache notice"
     }
   }
@@ -411,6 +411,9 @@ final class Screening {
       connectionError = nil
       downloads.reconcile(fresh.all, previous: shelves.all)
       snapshot.shelves = fresh
+      let knownIDs = Set(fresh.all.map(\.id))
+      let readyIDs = Set(fresh.all.filter(\.ready).map(\.id))
+      prioritizedIDs = prioritizedIDs.intersection(knownIDs).subtracting(readyIDs)
       if pinChanges.isEmpty { confirmedPins.removeAll() }
       snapshot.updated = Date()
       let cards = fresh.all
@@ -570,6 +573,9 @@ final class Screening {
     confirmedPins.removeAll()
     pinErrors.removeAll()
     pinChanges.removeAll()
+    prioritizedIDs.removeAll()
+    prioritizing.removeAll()
+    prioritizeErrors.removeAll()
     showGuide = false
     livePlayback = nil
     var localOnly = false

@@ -16,7 +16,14 @@ from source import key
 from trakt_api import stamp
 from discover import SERVICES
 import cache_subtitles
-from cache_media import SOURCE_LIMIT, matches_movie_runtime, movie_runtime
+from cache_media import (
+    ISO639_1_TO_2,
+    ISO639_2_ALIASES,
+    SOURCE_LIMIT,
+    matches_movie_runtime,
+    movie_runtime,
+    normalize_language,
+)
 
 
 CAP = 50_000_000_000
@@ -27,38 +34,13 @@ RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
 QUALITY_RETRY = 6 * 60 * 60
 QUALITY_ATTEMPTS = 3
+BLEND_RETRY = 24 * 60 * 60
+MAX_URGENT = 5
 DEFAULT_LANGUAGES = ('ita', 'eng')
-ISO639_1_TO_2 = {
-    'en': 'eng', 'it': 'ita', 'es': 'spa', 'ja': 'jpn', 'ko': 'kor',
-    'fr': 'fre', 'de': 'ger', 'pt': 'por', 'zh': 'chi', 'ru': 'rus',
-    'hi': 'hin', 'tr': 'tur', 'sv': 'swe', 'da': 'dan', 'no': 'nor',
-    'nb': 'nor', 'nn': 'nor', 'nl': 'dut', 'pl': 'pol', 'ar': 'ara',
-    'th': 'tha', 'id': 'ind', 'cs': 'cze', 'hu': 'hun', 'el': 'gre',
-    'he': 'heb', 'vi': 'vie', 'uk': 'ukr', 'ro': 'rum', 'fi': 'fin',
-}
-ISO639_2_ALIASES = {
-    'fra': 'fre', 'deu': 'ger', 'zho': 'chi', 'nld': 'dut', 'ces': 'cze',
-    'ell': 'gre', 'ron': 'rum', 'nob': 'nor', 'nno': 'nor', 'fas': 'per',
-    'msa': 'may', 'slk': 'slo', 'sqi': 'alb', 'hye': 'arm', 'eus': 'baq',
-    'kat': 'geo', 'isl': 'ice', 'mkd': 'mac', 'cym': 'wel', 'mya': 'bur',
-}
 ID = re.compile(r'(?:m-[1-9][0-9]{0,11}|e-[1-9][0-9]{0,11}-[1-9][0-9]{0,2}-[1-9][0-9]{0,3})')
 REJECTED = re.compile(r'(m-[1-9][0-9]{0,11})-[a-z0-9_]{8}')
 IMDB = re.compile(r'tt[0-9]{7,10}')
 SLUG = re.compile(r'[a-z0-9-]{1,120}')
-
-
-def normalize_language(value):
-    if not isinstance(value, str):
-        return None
-    code = re.split(r'[-_]', value.strip().lower(), maxsplit=1)[0]
-    if code in ISO639_1_TO_2:
-        return ISO639_1_TO_2[code]
-    if code in ISO639_2_ALIASES:
-        return ISO639_2_ALIASES[code]
-    if re.fullmatch(r'[a-z]{3}', code) and code not in ('und', 'mul', 'zxx', 'mis'):
-        return code
-    return None
 
 
 def load(path, default):
@@ -205,6 +187,7 @@ class State:
         self.db.setdefault('pending_blends', {})
         self.db.setdefault('blend_checked', {})
         self.db.setdefault('space_waiters', [])
+        self._was_low_disk = bool(self.db.get('disk_low'))
         if self.detect_external_wipe():
             self.persist()
 
@@ -321,7 +304,7 @@ class State:
 
     def take_quality_repair(self):
         with self.lock:
-            if self.quality_repairs:
+            if self.quality_repairs or self.has_foreground_queue():
                 return None
             for identity in self.ordered():
                 if (not identity.startswith('e-') or identity in self.downloads
@@ -546,15 +529,41 @@ class State:
             self.db['last_ready_count'] = current_ready
             return wiped
 
+    def note_space_wait(self, identity, work=None):
+        with self.lock:
+            if work is not None:
+                try:
+                    free = shutil.disk_usage(work).free
+                except OSError:
+                    free = 0
+                if free >= FREE + DISK_RECOVERY_HEADROOM:
+                    return False
+            self._was_low_disk = True
+            self.db['disk_low'] = True
+            waiters = self.db.setdefault('space_waiters', [])
+            if identity not in waiters:
+                waiters.append(identity)
+            return True
+
     def check_disk_recovery(self, work):
         with self.wake:
-            free = shutil.disk_usage(work).free
+            try:
+                free = shutil.disk_usage(work).free
+            except OSError:
+                return False
             if free < FREE + DISK_LOW_HEADROOM:
                 self._was_low_disk = True
+                if not self.db.get('disk_low'):
+                    self.db['disk_low'] = True
+                    try:
+                        self.persist()
+                    except OSError as error:
+                        print('Cache low disk save deferred', type(error).__name__, flush=True)
                 return False
-            waiters = list(self.db.get('space_waiters', []))
-            if free >= FREE + DISK_RECOVERY_HEADROOM and (self._was_low_disk or waiters):
+            if free >= FREE + DISK_RECOVERY_HEADROOM and self._was_low_disk:
+                waiters = list(self.db.get('space_waiters', []))
                 self._was_low_disk = False
+                self.db.pop('disk_low', None)
                 qretries = self.db.get('quality_retries', {})
                 for identity in waiters:
                     self.db['retry'].pop(identity, None)
@@ -562,7 +571,10 @@ class State:
                         row = qretries[identity]
                         qretries[identity] = [row[0], row[1], 0]
                 self.db['space_waiters'] = []
-                self.persist()
+                try:
+                    self.persist()
+                except OSError as error:
+                    print('Cache disk recovery save deferred', type(error).__name__, flush=True)
                 self.wake.notify_all()
                 return True
             return False
@@ -576,8 +588,8 @@ class State:
             ordered_set = set(self.ordered())
             queued_up = sum(1 for i in self.db.get('up', []) if i in ordered_set and not self.ready(i))
             active_downloads = len(self.downloads)
-            waiters = self.db.get('space_waiters', [])
-            if free_bytes < FREE + DISK_LOW_HEADROOM or (waiters and free_bytes < FREE + DISK_RECOVERY_HEADROOM):
+            if free_bytes < FREE + DISK_LOW_HEADROOM or (
+                    self._was_low_disk and free_bytes < FREE + DISK_RECOVERY_HEADROOM):
                 status = 'degraded'
                 code = 'low_disk'
                 message = f'Mini disk low ({max(0, headroom) / 1e9:.1f} GB above 30 GB reserve) — downloads paused'
@@ -587,7 +599,7 @@ class State:
                 message = 'Media cache rebuilding — Up Next prioritized'
             elif not trakt_ok:
                 status = 'degraded'
-                code = 'trakt_offline'
+                code = 'sync_paused'
                 message = 'Waiting for Trakt sync'
             else:
                 status = 'ok'
@@ -688,7 +700,7 @@ class State:
             had_retry = identity in self.db['retry']
             previous_retry = self.db['retry'].pop(identity, None)
             previous_waiters = list(self.db.get('space_waiters', []))
-            self.db['urgent'] = [identity, *[i for i in previous_urgent if i != identity]]
+            self.db['urgent'] = [identity, *[i for i in previous_urgent if i != identity]][:MAX_URGENT]
             if identity in previous_waiters:
                 self.db['space_waiters'] = [i for i in previous_waiters if i != identity]
             try:
@@ -722,22 +734,33 @@ class State:
                 'primary': pair,
             }
 
-    def mark_blend_checked(self, identity, signature):
+    def mark_blend_checked(self, identity, signature, *, retry_after=None):
         if not signature:
             return
         with self.lock:
-            self.db.setdefault('blend_checked', {})[identity] = list(signature)
+            self.db.setdefault('blend_checked', {})[identity] = {
+                'signature': list(signature),
+                'next': None if retry_after is None else self.now() + retry_after,
+            }
 
     def backfill_pending_blends(self):
         with self.lock:
+            now = self.now()
             for identity in dict.fromkeys(self.db['hot'] + self.db['up']):
                 if (self.is_dropped(identity) or not self.ready(identity)
                         or identity in self.blends or identity in self.pending_blends
                         or self.future_language(identity)):
                     continue
                 sig = self.file_signature(identity)
-                if not sig or self.db.get('blend_checked', {}).get(identity) == list(sig):
+                if not sig:
                     continue
+                entry = self.db.get('blend_checked', {}).get(identity)
+                if entry == list(sig):
+                    continue
+                if isinstance(entry, dict) and entry.get('signature') == list(sig):
+                    next_try = entry.get('next')
+                    if next_try is None or next_try > now:
+                        continue
                 self.enqueue_blend(identity, (), sig)
 
     def future_language(self, identity):

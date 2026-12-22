@@ -1233,6 +1233,73 @@ class MediaCache(unittest.TestCase):
         with patch.object(policy.shutil, 'disk_usage', return_value=type('D', (), {'free': policy.FREE + 20_000_000_000})()):
             self.assertEqual(self.cache.health(self.root, trakt_ok=True)['status'], 'ok')
 
+    def test_foreground_download_prevents_idle_blend_and_quality_repair_spin(self):
+        self.sync()
+        self.complete(CURRENT)
+        self.sync(hot=[NEXT])
+        sig = self.cache.file_signature(CURRENT['id'])
+        self.cache.enqueue_blend(CURRENT['id'], ((), 'a'*40, 0, 100), sig)
+        self.cache.db.setdefault('quality', {})[CURRENT['id']] = dict(file=list(sig), height=576, hdr=False)
+        self.cache.downloads[NEXT['id']] = 0
+        svc = Service.__new__(Service)
+        svc.state = self.cache
+        with patch.object(self.cache, 'persist') as persist:
+            self.assertIsNone(svc.take_blend())
+            self.assertIsNone(self.cache.take_quality_repair())
+            persist.assert_not_called()
+        self.assertIn(CURRENT['id'], self.cache.pending_blends)
+
+    def test_cap_bound_space_wait_does_not_hot_loop_while_low_disk_recovers(self):
+        self.cache.update([CURRENT], {}, [], [], set())
+        plenty = type('D', (), {'free': policy.FREE + 10_000_000_000})()
+        low = type('D', (), {'free': policy.FREE + 500_000_000})()
+        with patch.object(policy.shutil, 'disk_usage', return_value=plenty):
+            waiting = self.cache.note_space_wait(CURRENT['id'], self.root)
+            self.assertFalse(waiting)
+            self.cache.finish(CURRENT['id'], -900, waiting_for_space=waiting)
+            self.assertFalse(self.cache.check_disk_recovery(self.root))
+            self.assertLess(self.cache.db['retry'][CURRENT['id']], 0)
+            self.assertIsNone(self.cache.task())
+        with patch.object(policy.shutil, 'disk_usage', return_value=low):
+            self.assertTrue(self.cache.note_space_wait(CURRENT['id'], self.root))
+            self.cache.finish(CURRENT['id'], -900, waiting_for_space=True)
+            self.assertTrue(self.cache.db.get('disk_low'))
+            self.assertFalse(self.cache.check_disk_recovery(self.root))
+        with patch.object(policy.shutil, 'disk_usage', return_value=plenty):
+            self.assertTrue(self.cache.check_disk_recovery(self.root))
+            self.assertIsNone(self.cache.db.get('disk_low'))
+            self.assertEqual(self.cache.db['space_waiters'], [])
+            self.assertEqual(self.cache.task(), CURRENT)
+
+    def test_blend_checked_cooldown_prevents_immediate_backfill_requeue(self):
+        self.sync()
+        self.complete(CURRENT)
+        sig = self.cache.file_signature(CURRENT['id'])
+        self.cache.mark_blend_checked(CURRENT['id'], sig, retry_after=policy.BLEND_RETRY)
+        self.cache.backfill_pending_blends()
+        self.assertNotIn(CURRENT['id'], self.cache.pending_blends)
+        self.now += policy.BLEND_RETRY + 1
+        self.cache.backfill_pending_blends()
+        self.assertIn(CURRENT['id'], self.cache.pending_blends)
+
+    def test_health_emits_sync_paused_code_when_trakt_offline(self):
+        with patch.object(policy.shutil, 'disk_usage', return_value=type('D', (), {'free': policy.FREE + 20_000_000_000})()):
+            health = self.cache.health(self.root, trakt_ok=False)
+        self.assertEqual((health['status'], health['code']), ('degraded', 'sync_paused'))
+
+    def test_language_aliases_shared_between_policy_and_media(self):
+        self.assertIs(policy.ISO639_2_ALIASES, media.ISO639_2_ALIASES)
+        self.assertEqual(policy.normalize_language('fas'), 'per')
+        self.assertEqual(media.audio_language({'tags': {'language': 'fas'}}), 'per')
+
+    def test_prioritize_caps_urgent_list(self):
+        eps = [dict(policy.episode(SHOW, 2, n), aired=True) for n in range(11, 18)]
+        self.cache.update(eps, {}, [], [], set())
+        for ep in eps:
+            self.assertTrue(self.cache.prioritize(ep['id']))
+        self.assertEqual(len(self.cache.db['urgent']), policy.MAX_URGENT)
+        self.assertEqual(self.cache.db['urgent'][0], eps[-1]['id'])
+
     def test_slots_share_disk_reservations_and_release_them_on_finish(self):
         self.sync()
         episode = self.cache.take()['id']
