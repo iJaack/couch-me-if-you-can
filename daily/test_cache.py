@@ -1972,6 +1972,87 @@ class MediaCache(unittest.TestCase):
         self.cache.update([first], {}, [], [second], set())
         self.assertEqual(self.cache.db['items'][second['id']]['original_language'], 'eng')
 
+    def test_expected_media_duration_handles_subtitle_inflated_mkv(self):
+        video = {'index': 0, 'codec_name': 'h264', 'tags': {'DURATION': '00:47:06.865000000'}}
+        audio = {'index': 1, 'codec_name': 'eac3', 'tags': {'language': 'eng', 'DURATION': '00:47:06.944000000'}}
+        sub_long = {'index': 15, 'codec_name': 'subrip', 'duration': '2842.965000',
+                    'tags': {'language': 'ell', 'DURATION': '00:47:16.959000000'}}
+        tracks = [(audio, 'eng')]
+        self.assertEqual(
+            media.expected_media_duration(video, tracks, [sub_long], 2842.965),
+            (2826.944, 2826.865),
+        )
+        # Missing DURATION tags fall back to container duration.
+        self.assertEqual(
+            media.expected_media_duration({'index': 0, 'tags': {}}, tracks, [sub_long], 2842.965),
+            (2842.965, 2842.965),
+        )
+        # Missing subtitle explanation falls back to container duration.
+        short_sub = {'index': 2, 'codec_name': 'subrip', 'tags': {'DURATION': '00:45:57.421000000'}}
+        self.assertEqual(
+            media.expected_media_duration(video, tracks, [short_sub], 2842.965),
+            (2842.965, 2842.965),
+        )
+        # >5s video/audio mismatch falls back to container duration.
+        mismatched_audio = {'index': 1, 'tags': {'DURATION': '00:47:00.000000000'}}
+        self.assertEqual(
+            media.expected_media_duration(video, [(mismatched_audio, 'eng')], [sub_long], 2842.965),
+            (2842.965, 2842.965),
+        )
+        # >120s gap falls back to container duration.
+        self.assertEqual(
+            media.expected_media_duration(video, tracks, [{'duration': '3000.0'}], 3000.0),
+            (3000.0, 3000.0),
+        )
+
+    def test_prepare_accepts_subtitle_inflated_mkv_and_rejects_truncated_output(self):
+        raw = self.root/'source.mkv'
+        raw.write_bytes(b'x')
+        staged = self.root/'ready.mp4'
+        staged.write_bytes(b'y')
+        src_video = {
+            'index': 0, 'codec_name': 'h264', 'width': 1920, 'height': 1080,
+            'pix_fmt': 'yuv420p', 'avg_frame_rate': '24000/1001', 'r_frame_rate': '24000/1001',
+            'bit_rate': '5000000', 'tags': {'DURATION': '00:47:06.865000000'},
+        }
+        src_audio = {
+            'index': 1, 'codec_name': 'eac3', 'channels': 6, 'channel_layout': '5.1(side)',
+            'tags': {'language': 'eng', 'DURATION': '00:47:06.944000000'},
+        }
+        src_sub = {'index': 2, 'codec_name': 'subrip', 'duration': '2842.965000', 'tags': {'language': 'eng'}}
+        out_video = {
+            'index': 0, 'codec_name': 'h264', 'width': 1920, 'height': 1080,
+            'pix_fmt': 'yuv420p', 'avg_frame_rate': '24000/1001', 'duration': '2826.907000',
+        }
+        out_audio = {
+            'index': 1, 'codec_name': 'aac', 'channels': 6, 'channel_layout': '5.1',
+            'tags': {'language': 'eng'},
+        }
+        item = {'id': 'e-126697-7-1', 'kind': 'series', 'original_language': 'eng'}
+        with patch.object(media, 'probe', side_effect=[
+            (src_video, [src_audio], [src_sub], 2842.965),
+            (out_video, [out_audio], [], 2826.944),
+        ]), patch.object(media, 'run', return_value=True), \
+                patch.object(media, 'decode_sample', return_value=True), \
+                patch.object(media.cache_picture, 'usable_source', return_value=True), \
+                patch.object(media, 'mobile_compatible', return_value=True), \
+                patch.object(subtitles, 'sync_verifier', return_value=None), \
+                patch.object(subtitles, 'extract', return_value={}), \
+                patch.object(subtitles, 'find_missing', return_value={}):
+            res = media.prepare(raw, self.root, item, ('eng',), lambda: False, lambda *_: None)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res[2], 2826.944, places=3)
+
+        with patch.object(media, 'probe', side_effect=[
+            (src_video, [src_audio], [src_sub], 2842.965),
+            (dict(out_video, duration='2820.0'), [out_audio], [], 2820.0),
+        ]), patch.object(media, 'run', return_value=True), \
+                patch.object(media.cache_picture, 'usable_source', return_value=True), \
+                patch.object(media, 'mobile_compatible', return_value=True):
+            self.assertIsNone(
+                media.prepare(raw, self.root, item, ('eng',), lambda: False, lambda *_: None)
+            )
+
 
 if __name__=='__main__':
     unittest.main()

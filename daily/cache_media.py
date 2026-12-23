@@ -506,13 +506,48 @@ def probe(path):
          'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,start_time,avg_frame_rate,'
          'profile,codec_tag_string,level,r_frame_rate,nb_frames,field_order,sample_aspect_ratio,channel_layout,'
          'color_range,color_space,color_transfer,color_primaries,bit_rate:stream_side_data:'
-         'stream_tags=language,title:stream_disposition=default,forced,attached_pic:format=duration',
+         'stream_tags:stream_disposition=default,forced,attached_pic:format=duration',
          '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
     audio = [s for s in data['streams'] if s['codec_type'] == 'audio']
     subtitles = [s for s in data['streams'] if s['codec_type'] == 'subtitle']
     return video, audio, subtitles, float(data['format']['duration'])
+
+
+def stream_duration(stream):
+    raw_duration = stream.get('duration')
+    if raw_duration is not None:
+        try:
+            value = float(raw_duration)
+        except (TypeError, ValueError):
+            value = float('nan')
+        if math.isfinite(value) and value > 0:
+            return value
+    tags = stream.get('tags') or {}
+    for key, raw in tags.items():
+        upper = key.upper()
+        if upper == 'DURATION' or upper.startswith('DURATION-'):
+            match = re.fullmatch(r'(\d+):(\d{2}):(\d{2}(?:\.\d+)?)', str(raw).strip())
+            if match:
+                value = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])
+                if value > 0:
+                    return value
+    return None
+
+
+def expected_media_duration(video, tracks, subtitles, container_duration):
+    v_dur = stream_duration(video)
+    a_durs = [stream_duration(track) for track, _ in tracks]
+    if v_dur is not None and a_durs and all(d is not None for d in a_durs):
+        mapped_max = max([v_dur, *a_durs])
+        if (240 < mapped_max <= container_duration + 2
+                and abs(v_dur - max(a_durs)) <= 5
+                and container_duration - mapped_max <= 120
+                and mapped_max >= container_duration * 0.95
+                and any((stream_duration(sub) or 0) >= container_duration - 2 for sub in subtitles)):
+            return mapped_max, v_dur
+    return container_duration, container_duration
 
 
 def movie_video_matches(runtime, video, audio, duration):
@@ -1032,6 +1067,7 @@ def prepare(raw, trial, item, codes, interrupted, stage):
                     tracks = [(tracks[0][0], detected)]
                 else:
                     return reject(f'detected_lang:{detected}')
+    expected_end, expected_video = expected_media_duration(video, tracks, subtitles, duration)
     # Matroska often omits per-track rates. Count only video packets so
     # large audio tracks cannot make a starved picture look acceptable.
     if not video.get('bit_rate') or video.get('bit_rate') == 'N/A':
@@ -1044,15 +1080,16 @@ def prepare(raw, trial, item, codes, interrupted, stage):
             total = sum(int(row.split(b',', 1)[0]) for row in packets if row[:1].isdigit())
         if not total:
             return reject('no_video_packets')
-        video = dict(video, bit_rate=int(total * 8 / duration))
+        video = dict(video, bit_rate=int(total * 8 / expected_video))
     if not cache_picture.usable_source(video, audio, duration, raw.stat().st_size):
         return reject('usable_source')
-    if film and not matches_movie_runtime(runtime, duration):
+    if film and not matches_movie_runtime(runtime, expected_end):
         return reject('movie_runtime')
     if preferred:
         tracks = [(track, code) for track, code in tracks if code == preferred]
         if not tracks:
             return False
+    expected_end, expected_video = expected_media_duration(video, tracks, subtitles, duration)
     compatible = mobile_compatible(video, raw.stat().st_size)
     video_args = (['-c:v', 'copy'] if compatible else
                   cache_picture.mobile_video_args(video, duration, SOURCE_LIMIT, len(tracks),
@@ -1071,8 +1108,8 @@ def prepare(raw, trial, item, codes, interrupted, stage):
         return reject('video_codec')
     if not a:
         return reject('no_audio')
-    if not abs(end-duration) <= 2:
-        return reject(f'end_duration_diff:{end:.1f}_vs_{duration:.1f}')
+    if not abs(end - expected_end) <= 2:
+        return reject(f'end_duration_diff:{end:.1f}_vs_{expected_end:.1f}')
     if v.get('width', 0) > 1920 or v.get('height', 0) > 1080:
         return reject('dimensions')
     if v.get('pix_fmt') != 'yuv420p':
@@ -1081,8 +1118,8 @@ def prepare(raw, trial, item, codes, interrupted, stage):
         return reject('fps')
     if v.get('color_transfer') in ('smpte2084', 'arib-std-b67'):
         return reject('hdr_transfer')
-    if not abs(float(v.get('duration', end))-duration) <= 2:
-        return reject(f"video_duration_diff:{v.get('duration')}_vs_{duration:.1f}")
+    if not abs(float(v.get('duration', end)) - expected_video) <= 2:
+        return reject(f"video_duration_diff:{v.get('duration')}_vs_{expected_video:.1f}")
     if any(x['codec_name'] != 'aac' or needs_channel_layout_fix(x) for x in a):
         return reject('audio_codec_or_layout')
     if [audio_language(x) for x in a] != [lang for _, lang in tracks]:
