@@ -120,6 +120,8 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
 async function verifyPlaybackPrompts(page, nextEntry) {
   const panel = page.locator('#lettoLocalPlayer')
   const video = panel.locator('video')
+  const remainingTime = panel.getByRole('timer', { includeHidden: true })
+  const scrubber = panel.getByRole('slider', { includeHidden: true })
   const skip = panel.locator('.playerSkipIntro')
   const card = panel.locator('.playerAutoNext')
   const kick = card.locator('.playerAutoNextKicker')
@@ -143,7 +145,7 @@ async function verifyPlaybackPrompts(page, nextEntry) {
     el.paused = el.ended = true
     el.dispatchEvent(new Event('ended'))
   })
-  const seek = seconds => panel.locator('input').evaluate((input, target) => {
+  const seek = seconds => scrubber.evaluate((input, target) => {
     input.value = target
     input.dispatchEvent(new Event('input'))
   }, seconds)
@@ -156,16 +158,23 @@ async function verifyPlaybackPrompts(page, nextEntry) {
     file => document.querySelector('#lettoLocalPlayer video')?.src.endsWith(file),
     '/' + nextEntry.id + '.mp4')
 
+  assert.equal(await remainingTime.getAttribute('aria-label'), 'Time remaining')
+  assert.equal(await remainingTime.textContent(), '–')
   await configureMedia()
+  assert.equal(await remainingTime.textContent(), '−1:39')
+  assert.equal(await scrubber.getAttribute('max'), '100')
   await page.clock.runFor(3600)
   assert.equal(await panel.evaluate(el => el.classList.contains('playerPlaying')), true)
   await tick(7)
+  assert.equal(await panel.locator('.playerPosition').textContent(), '0:07')
+  assert.equal(await remainingTime.textContent(), '−1:33')
   assert.equal(await skip.isVisible(), true)
   await panel.locator('.playerSkipIntro:focus').waitFor()
   await page.keyboard.press('Escape')
   assert.equal(await panel.isVisible(), true)
   assert.equal(await skip.isVisible(), false)
   await seek(30)
+  assert.equal(await remainingTime.textContent(), '−1:10')
   await tick(30)
   await seek(7)
   await tick(7)
@@ -177,6 +186,7 @@ async function verifyPlaybackPrompts(page, nextEntry) {
   await tick(90)
   assert.equal(await card.isVisible(), false, 'Credits finish without an overlay')
   await finish()
+  assert.equal(await remainingTime.textContent(), '0:00')
   assert.equal(await kick.textContent(), 'Next episode in 5s')
   assert.equal(await card.locator('h3').textContent(), 'S2 E10 · Episode Title')
   await panel.locator('.playerAutoNextPlay:focus').waitFor()

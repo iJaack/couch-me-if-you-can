@@ -34,7 +34,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<div class="playerCaption" hidden></div>' +
     '<div class="playerControls"><h2></h2><div class="playerTimeline">' +
     '<span class="playerPosition">0:00</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Playback position">' +
-    '<span class="playerDuration">0:00</span></div><div class="playerActions">' +
+    '<span class="playerRemaining" role="timer" aria-label="Time remaining">–</span></div><div class="playerActions">' +
     '<button type="button" class="playerBackTen" aria-label="Back 10 seconds">' + window.lettoIcon('backTen') + '</button>' +
     '<button type="button" class="playerPlay" aria-label="Pause"><span class="pauseIcon">' + window.lettoIcon('pause') +
     '</span><span class="playIcon">' + window.lettoIcon('play') + '</span></button>' +
@@ -83,7 +83,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var status = panel.querySelector('.playerStatus');
   var scrubber = panel.querySelector('input');
   var position = panel.querySelector('.playerPosition');
-  var duration = panel.querySelector('.playerDuration');
+  var remainingTime = panel.querySelector('.playerRemaining');
   var tracks = [];
   var choice = null;
   var started = false, closed = false, fault = '', hideTimer;
@@ -282,7 +282,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   function display() {
     var length = isFinite(video.duration) ? video.duration : 0;
     position.textContent = time(video.currentTime);
-    duration.textContent = time(length);
+    var secondsLeft = Math.max(0, Math.ceil(length - video.currentTime));
+    remainingTime.textContent = length > 0 ? (secondsLeft ? '−' : '') + time(secondsLeft) : '–';
     scrubber.max = length;
     scrubber.value = video.currentTime;
     scrubber.style.setProperty('--played',(length ? 100*video.currentTime/length : 0)+'%');
