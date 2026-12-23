@@ -21,7 +21,11 @@ window.lettoTrakt = (function(){
     });
   }
   function connect(send,update){request=send;changed=update;poll(false);}
-  function reset(){state=null;last=0;}
+  function reset(){state=null;last=0;busy=loading=false;}
+  function selectProfile(suffix){
+    reset();request=null;queue=[];storage='letto.trakt.v1'+suffix;
+    try{var saved=JSON.parse(localStorage.getItem(storage));if(Array.isArray(saved))queue=saved;}catch(ignore){}
+  }
   function drain(){
     var entry=local()[0];
     if(!entry||busy||!request)return;
@@ -134,7 +138,7 @@ window.lettoTrakt = (function(){
     });
     return result.concat(items.filter(function(t){return t.collection!=='Watchlist';}));
   }
-  return {connect:connect,reset:reset,enabled:enabled,key:key,family:family,send:send,saved:saved,toggle:toggle,
+  return {selectProfile:selectProfile,connect:connect,reset:reset,enabled:enabled,key:key,family:family,send:send,saved:saved,toggle:toggle,
     rating:rating,history:history,date:date,point:point,status:status,retry:retry,shelves:shelves,
     refresh:function(){poll(true);}};
 }());

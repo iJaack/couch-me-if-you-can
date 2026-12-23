@@ -1,20 +1,20 @@
 window.lettoResume = (function () {
   'use strict';
-  var prefix='letto.resume.v1.';
+  function prefix(){return 'letto.resume.v1.'+(window.lettoCache&&window.lettoCache.profile()==='alexa'?'alexa.':'');}
   function read(id) {
     if(!id)return null;
     try {
-      var saved=JSON.parse(localStorage.getItem(prefix+id));
+      var saved=JSON.parse(localStorage.getItem(prefix()+id));
       if(saved&&Number.isFinite(saved.position)&&Number.isFinite(saved.duration)&&
           saved.position>0&&saved.position<saved.duration)return saved;
     }catch(ignore){}
     return null;
   }
   function clear(id) {
-    try {localStorage.removeItem(prefix+id);}catch(ignore){}
+    try {localStorage.removeItem(prefix()+id);}catch(ignore){}
   }
   function save(id,position,duration,name) {
-    try {localStorage.setItem(prefix+id,JSON.stringify({position:position,duration:duration,name:name,updatedAt:Date.now()}));}
+    try {localStorage.setItem(prefix()+id,JSON.stringify({position:position,duration:duration,name:name,updatedAt:Date.now()}));}
     catch(ignore){}
   }
   return {read:read,clear:clear,save:save};
@@ -26,6 +26,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var previousFocus = document.activeElement;
   var panel = document.createElement('section');
   panel.id = 'lettoLocalPlayer';
+  panel.closeForProfile=close;
   panel.setAttribute('aria-label', live?'Live playback':'Local playback');
   panel.innerHTML =
     '<video playsinline></video><div class="playerShade"></div>' +
@@ -210,7 +211,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var tracksKey = episodeIdentity ? episodeIdentity[1] : movieIdentity ? cacheId : '';
   var preferences = {}, restoredAudio = false;
   if(tracksKey){
-    tracksKey='letto.tracks.v1.'+tracksKey;
+    tracksKey='letto.tracks.v1.'+(window.lettoCache&&window.lettoCache.profile()==='alexa'?'alexa.':'')+tracksKey;
     try {preferences=JSON.parse(localStorage.getItem(tracksKey))||{};} catch(ignore){}
     if(typeof preferences!=='object'||Array.isArray(preferences))preferences={};
   }
