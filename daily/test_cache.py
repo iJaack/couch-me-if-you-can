@@ -391,7 +391,7 @@ class MediaCache(unittest.TestCase):
             self.now += media.INCOMPLETE_TRANSFER_COOLDOWN
             self.assertEqual(failures.eligible(CURRENT['id'], choices), choices)
 
-    def test_preferred_acquire_uses_only_the_requested_track_and_caption(self):
+    def test_preferred_episode_is_committed_with_requested_audio_and_pending_captions(self):
         engine = MagicMock()
         engine.__enter__.return_value.poll.return_value = 0
         video = dict(codec_name='h264',height=720,pix_fmt='yuv420p',bit_rate='3000000')
@@ -422,20 +422,21 @@ class MediaCache(unittest.TestCase):
             stack.enter_context(patch.object(media,'probe',side_effect=[
                 (video,[english],[],1200)] + [(video,[english,italian],[track],1200),(video,[italian],[],1200)]*3))
             stack.enter_context(patch.object(media,'decode_sample',return_value=True))
-            extract = stack.enter_context(patch.object(subtitles,'extract',side_effect=[{},{},{'ita':self.root/'ita.vtt'}]))
+            extract = stack.enter_context(patch.object(subtitles,'extract',return_value={}))
             stack.enter_context(patch.object(subtitles,'find_missing',return_value={}))
-            stack.enter_context(patch.object(subtitles,'transcribe_episode',return_value=None))
+            transcribe = stack.enter_context(patch.object(subtitles,'transcribe_episode'))
             result = media.acquire(item,'fixture',self.root,commit,lambda:False,
                                    lambda size:True,media.PORT_PAIRS[0],media.DownloadRates(self.root/'rate'),
                                    failures=failures)
-        self.assertEqual(len(ffmpeg),3)
+        self.assertEqual(len(ffmpeg),1)
         self.assertIn('0:2',ffmpeg[0])
         self.assertNotIn('0:1',ffmpeg[0])
         self.assertEqual(extract.call_args.kwargs['codes'],('ita',))
         commit.assert_called_once()
-        self.assertEqual(set(commit.call_args.args[1]),{'ita'})
-        self.assertEqual(result, choices[3])
-        self.assertEqual(failures.eligible(item['id'], choices, 'primary:ita'), choices[3:])
+        self.assertEqual(commit.call_args.args[1], {})
+        self.assertEqual(result, choices[1])
+        transcribe.assert_not_called()
+        self.assertEqual(failures.eligible(item['id'], choices, 'primary:ita'), choices[1:])
         self.assertEqual(failures.eligible(item['id'], choices, 'primary:eng'), choices)
         self.now += media.UNVERIFIED_CAPTIONS_COOLDOWN
         self.assertEqual(failures.eligible(item['id'], choices, 'primary:ita'), choices[1:])

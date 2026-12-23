@@ -392,16 +392,24 @@ class Service:
                 self.condition.set()
             return ok
         if (not isinstance(session,str) or not re.fullmatch(r'[a-z0-9-]{12,64}',session) or
-                action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed')):
+                action not in ('start','stop','heartbeat','pin','complete','checkpoint','resume-seed',
+                               'select-uhd','uhd-played','uhd-failed')):
             return False
+        if action in ('uhd-played','uhd-failed'):
+            return self.state.report_native(identity, session, action == 'uhd-played')
+        if action == 'select-uhd':
+            return self.tv_picture and self.state.select_native(identity, session) is not None
         if action=='checkpoint':
             return 'point' in data and self.state.checkpoint(identity,session,data.get('step'),data['point'],
                                                                data.get('source'))
         if action=='resume-seed':
             return self.state.seed_resume(identity,data.get('point'))
-        ok=self.state.claim(identity,session,action,resume=data.get('sharedResume') is True,recover=data.get('recover'))
+        ok=self.state.claim(identity, session, action, resume=data.get('sharedResume') is True,
+                            recover=data.get('recover'), uhd_failed=data.get('uhdFailed') is True)
         if ok and action in ('start','stop','pin'):
             self.condition.set()
+        if ok and action == 'stop':
+            self.inspect_wake.set()
         if ok and action=='complete':
             self.account_wake.set()
         return ok
@@ -557,6 +565,21 @@ class Service:
             video, audio, _, _ = cache_media.probe(raw)
             if not video or (not self.upscale and video['codec_name'] != 'hevc'):
                 return
+            if (item['kind'] == 'series' and video.get('width') and video.get('height')
+                    and cache_picture.nominal_height(video) == 2160):
+                source = self.state.file(identity)
+
+                def native_stopped():
+                    return (self.stop.is_set() or self.state.file_signature(identity) != signature
+                            or self.state.has_foreground_queue(exclude=identity))
+
+                if not native_stopped() and self.state.download_budget(identity, raw.stat().st_size, self.work):
+                    result = cache_uhd.prepare_native_uhd(source, cache_media.probe(source),
+                                                          raw, trial, native_stopped, self.target_mbps)
+                    if result and not native_stopped():
+                        staged, quality, _ = result
+                        self.publish_native_picture(identity, signature, staged, quality)
+                return
             tracks = cache_media.audio_plan(
                 audio, native_language=None if item.get('preferred_language') else item.get('original_language'))
             if item.get('preferred_language'):
@@ -608,7 +631,11 @@ class Service:
                     blend = self.take_blend()
                     if not blend:
                         try:
-                            repair = self.state.take_quality_repair()
+                            for worker in workers:
+                                if worker.trakt_ok.is_set():
+                                    repair = worker.state.take_quality_repair(native_uhd=worker.tv_picture)
+                                    if repair:
+                                        break
                         except OSError as error:
                             print('Cache native HD scheduling deferred', type(error).__name__, flush=True)
                 if not item and not blend and not repair:
@@ -618,7 +645,7 @@ class Service:
                 self.upgrade_tracks(*blend, ports)
                 continue
             if repair:
-                self.upgrade_quality(*repair, ports)
+                worker.upgrade_quality(*repair, ports)
                 continue
             worker.download_item(item, ports, prioritize_next)
 
@@ -800,6 +827,7 @@ class Service:
     def upgrade_quality(self, item, signature, ports):
         identity = item['id']
         source = self.state.file(identity)
+        native = item.get('native_uhd') is True
         preempted = False
         refund = False
         retry_after = None
@@ -807,8 +835,9 @@ class Service:
         def interrupted():
             nonlocal preempted
             with self.state.lock:
-                preempted = (preempted or identity in self.state.live()
-                             or self.state.has_foreground_queue(exclude=identity))
+                preempted = (preempted or (not native and identity in self.state.live())
+                             or self.state.has_foreground_queue(exclude=identity)
+                             or (native and self.state.peer and self.state.peer.has_foreground_queue()))
                 return (self.stop.is_set() or not self.trakt_ok.is_set()
                         or preempted or identity not in self.state.ordered()
                         or self.state.file_signature(identity) != signature
@@ -816,20 +845,40 @@ class Service:
 
         def commit(staged, verified, _duration):
             with self.state.lock:
-                return not interrupted() and self.state.commit_quality_repair(
-                    identity, signature, staged, *verified)
+                if interrupted():
+                    return False
+                if native:
+                    return self.publish_native_picture(identity, signature, staged, verified)
+                return self.state.commit_quality_repair(identity, signature, staged, *verified)
 
         try:
             if interrupted():
                 return
             original = cache_media.probe(source)
+            if native:
+                def prepare(raw, trial):
+                    return cache_uhd.prepare_native_uhd(source, original, raw, trial, interrupted, self.target_mbps)
+
+                inbox = self.directory/'native-uhd'
+                local = inbox/f'{identity}.mp4'
+                if not inbox.is_symlink() and (local_signature := self.state.signature(local)):
+                    if self.state.download_budget(identity, local_signature[1], self.work):
+                        with tempfile.TemporaryDirectory(prefix='native-uhd-', dir=self.work) as directory:
+                            result = prepare(local, Path(directory))
+                            if result and self.state.signature(local) == local_signature and commit(*result):
+                                return
+                # The existing cached audio is reused, so the UHD source can be in any language.
+                item.pop('preferred_language', None)
+            else:
+                def prepare(raw, trial):
+                    return cache_uhd.prepare_native_repair(source, original, raw, trial, interrupted)
             cache_media.acquire(
                 item, self.addon, self.work, commit, interrupted,
                 lambda size: self.state.download_budget(identity, size, self.work),
-                ports, self.download_rates, minimum_height=720,
-                prepare_source=lambda raw, trial: cache_uhd.prepare_native_repair(
-                    source, original, raw, trial, interrupted))
-            print('Cache native HD ready', identity, flush=True)
+                ports, self.download_rates, minimum_height=2160 if native else 720,
+                prepare_source=prepare, failures=self.failed_sources if native else None,
+                target_mbps=self.target_mbps if native else None)
+            print('Cache native UHD ready' if native else 'Cache native HD ready', identity, flush=True)
         except cache_media.Interrupted:
             pass
         except cache_media.WaitingForSpace:
@@ -850,6 +899,17 @@ class Service:
                                                  refund=refund, retry_after=retry_after)
             except OSError as error:
                 print('Cache native HD retry save deferred', identity, type(error).__name__, flush=True)
+
+    def publish_native_picture(self, identity, signature, staged, quality):
+        size = staged.stat().st_size
+        with self.state.lock:
+            if not self.state.download_budget(identity, size, self.work, picture=True, native=True):
+                raise cache_media.WaitingForSpace()
+            try:
+                return self.state.commit_picture(identity, staged, 'hdr' if quality['hdr'] else 'uhd',
+                                                 signature, native_quality=quality)
+            finally:
+                self.state.picture_reservations.pop(identity, None)
 
     def upgrade_tracks(self, item, primary, signature, ports):
         identity = item['id']
@@ -1048,8 +1108,11 @@ class Service:
                     reply={'ok':ok}
                     if (ok and event['action']=='start' and service.tv_picture
                             and event.get('tvPicture') is True):
-                        if kind := service.state.playback_picture(event['id'], service.upscale):
-                            reply['picture']=kind
+                        with service.state.lock:
+                            if kind := service.state.playback_picture(event['id'], service.upscale):
+                                if service.state.select_native(event['id'], event['session']):
+                                    reply['nativeUhd'] = True
+                                reply['picture']=kind
                     if ok and event['action']=='start' and event.get('sharedResume') is True:
                         reply.update(service.state.resume(event['id']))
                         if hasattr(service, 'activity'):
@@ -1114,6 +1177,9 @@ class Service:
                     or self.state.has_foreground_queue()):
                 return False
             item = self.state.db['items'][identity].copy()
+            preferred = self.state.pending_caption(identity)
+            if preferred:
+                item['preferred_language'] = preferred
         video = self.state.file(identity)
         picture, audio, subtitles, duration = cache_media.probe(video)
         if not picture or not audio or not math.isfinite(duration) or duration <= 0:
@@ -1131,13 +1197,14 @@ class Service:
                 if interrupted() or not self.state.ready(identity):
                     return False
                 target = cache_subtitles.sidecar(video, code)
-                if not target.exists() and not target.is_symlink():
+                if not target.exists() or target.is_symlink():
                     os.replace(caption, target)
                     print('Cache subtitles backfilled', identity, code, flush=True)
                 return True
 
         existing = {code for code in cache_subtitles.CODES
-                    if cache_subtitles.sidecar(video, code).is_file()}
+                    if cache_subtitles.sidecar(video, code).is_file()
+                    and not cache_subtitles.sidecar(video, code).is_symlink()}
         existing.update(code for track in subtitles
                         if (code := cache_subtitles.language((track.get('tags') or {}).get('language'))))
         if existing.issuperset(cache_subtitles.CODES):
@@ -1189,19 +1256,27 @@ class Service:
 
     def inspect_pictures(self):
         """Probe each published file once so clients can show what they really play."""
+        states = [self.state, self.secondary.state] if self.secondary else [self.state]
         checked = {}
         while not self.stop.is_set():
             self.inspect_wake.clear()
-            for identity, kind, path, signature in self.state.unchecked_quality():
+            try:
+                for state in states:
+                    state.retire_native_fallbacks()
+            except OSError as error:
+                print('Cache native UHD cleanup deferred', type(error).__name__, flush=True)
+            pending = ((state, *row) for state in states for row in state.unchecked_quality())
+            for state, identity, kind, path, signature in pending:
                 if self.stop.is_set():
                     return
                 # Retry an unreadable file only after it changes.
-                if checked.get((identity, kind)) == signature:
+                key = state, identity, kind
+                if checked.get(key) == signature:
                     continue
-                checked[identity, kind] = signature
+                checked[key] = signature
                 try:
                     video, _, _, _ = cache_media.probe(path)
-                    self.state.record_quality(identity, kind, signature, cache_picture.describe(video))
+                    state.record_quality(identity, kind, signature, cache_picture.describe(video))
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
                     print('Cache quality check deferred', identity, type(error).__name__, flush=True)
             for identity, path, signature, item in self.state.unchecked_intros():
@@ -1222,30 +1297,38 @@ class Service:
                 self.inspect_wake.wait(60)
 
     def backfill_captions(self):
+        workers = [self, self.secondary] if self.secondary else [self]
         next_check = {}
         audio_checked = {}
         while not self.stop.is_set():
             with self.state.lock:
-                ready = {identity: self.state.file_signature(identity)
-                         for identity in self.state.db['items']
-                         if identity.startswith(('e-', 'm-')) and self.state.ready(identity)}
+                owners = {}
+                for worker in workers:
+                    for identity in worker.state.db['items']:
+                        if (identity.startswith(('e-', 'm-')) and worker.state.owns(identity)
+                                and worker.state.ready(identity)):
+                            if identity not in owners or worker.state.pending_caption(identity):
+                                owners[identity] = worker
+                ready = {identity: worker.state.file_signature(identity) for identity, worker in owners.items()}
+                ordered = sorted(ready, key=lambda key: not owners[key].state.pending_caption(key))
             next_check = {identity: record for identity, record in next_check.items()
                           if ready.get(identity) == record[0]}
             audio_checked = {identity: signature for identity, signature in audio_checked.items()
                              if ready.get(identity) == signature}
-            for identity in sorted(ready):
-                if self.stop.is_set() or self.state.has_foreground_queue():
+            for identity in ordered:
+                if self.stop.is_set() or any(worker.state.has_foreground_queue() for worker in workers):
                     break
+                owner = owners[identity]
                 signature = ready[identity]
                 try:
                     if shutil.disk_usage(self.work).free < policy.FREE:
                         break
-                    if audio_checked.get(identity) != signature and self.backfill_audio(identity, signature):
+                    if audio_checked.get(identity) != signature and owner.backfill_audio(identity, signature):
                         signature = self.state.file_signature(identity)
                         audio_checked[identity] = signature
-                    if not cache_subtitles.auto_model() or next_check.get(identity, (None, 0))[1] > time.monotonic():
+                    if next_check.get(identity, (None, 0))[1] > time.monotonic():
                         continue
-                    okay = self.caption_episode(identity, signature)
+                    okay = owner.caption_episode(identity, signature)
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                         cache_media.Interrupted):
                     okay = False
@@ -1278,7 +1361,7 @@ class Service:
         if (self.directory/'uhd-plan.json').is_file():
             upgrades.append(cache_uhd.migrate)
         if self.auto_4k:
-            upgrades.append(cache_uhd.automatic)
+            upgrades.append(partial(cache_uhd.automatic, native_uhd=self.tv_picture))
         workers = [threading.Thread(target=upgrade, daemon=True,
                                     args=(self.state, self.work, self.stop, self.picture_worker))
                    for upgrade in upgrades]

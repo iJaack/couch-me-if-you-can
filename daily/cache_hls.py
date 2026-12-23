@@ -80,7 +80,7 @@ def attributes(line):
 
 class PlaylistRelay:
     def __init__(self, headers, byte_limit, languages=None, preferred_language=None, *,
-                 duration=None, target_mbps=None):
+                 duration=None, target_mbps=None, prefer_hd=False, native_uhd=False):
         self.headers = {key.lower(): value for key, value in playback_headers(headers).items()}
         self.headers.setdefault('user-agent', USER_AGENT)
         self.headers['accept'] = '*/*'
@@ -99,6 +99,8 @@ class PlaylistRelay:
         self.duration = duration
         self.target_rate = (target_mbps or 50) * 1_000_000
         self.can_halve = target_mbps is not None
+        self.prefer_hd = prefer_hd
+        self.native_uhd = native_uhd
 
     def register(self, url, playlist=False):
         parsed = public_target(url)
@@ -188,11 +190,14 @@ class PlaylistRelay:
                 continue
             if self.duration and rate * self.duration > self.byte_limit * 8 * .95:
                 continue
+            if self.native_uhd and (not hevc or half_rate or max(w / 3840, h / 2160) < .98):
+                continue
             group = attr.get('AUDIO')
             # At equal resolution and range prefer a rendition we can
             # remux directly. Preserve the advertised video quality when
             # audio groups vary only by their audio codec.
-            rank = (group in preferred, w*h, pq, hevc, not half_rate, rate <= self.target_rate,
+            hd = (0 < w <= 1920 and 0 < h <= 1080) if self.prefer_hd else False
+            rank = (group in preferred, hd, w*h, pq, hevc, not half_rate, rate <= self.target_rate,
                     'mp4a' in codecs, fps, rate if w*h else 0)
             candidates.append((rank, index, group))
         if not candidates:

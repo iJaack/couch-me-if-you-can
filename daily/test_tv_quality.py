@@ -76,6 +76,13 @@ class Sources(unittest.TestCase):
         self.assertIn(('https://cdn.example.com/hd.m3u8', True), relay.resources)
         self.assertNotIn(('https://cdn.example.com/hdr.m3u8', True), relay.resources)
 
+    def test_episode_hls_prefers_hd_and_native_pass_requires_uhd(self):
+        hd = PlaylistRelay({}, media.TV_SOURCE_LIMIT, media.LANGUAGE_CODES, prefer_hd=True)
+        uhd = PlaylistRelay({}, media.TV_SOURCE_LIMIT, media.LANGUAGE_CODES,
+                            duration=600, target_mbps=20, native_uhd=True)
+        self.assertEqual(hd.select_variant(MASTER.splitlines())[-1], 'hd.m3u8')
+        self.assertEqual(uhd.select_variant(MASTER.splitlines())[-1], 'hdr.m3u8')
+
 
 class AutomaticDownloads(unittest.TestCase):
     def service(self, **settings):
@@ -215,6 +222,48 @@ class TVCache(unittest.TestCase):
     def commit(self, kind='hdr'):
         return self.state.commit_picture(self.key, self.staged, kind, self.signature)
 
+    def stage_native(self):
+        self.assertTrue(self.state.download_budget(self.key, 8, self.svc.work, picture=True, native=True))
+        self.assertTrue(self.state.commit_picture(self.key, self.staged, 'uhd', self.signature,
+                                                  native_quality={'height': 2160, 'hdr': False}))
+        self.state.finish(self.key)
+
+    def test_native_fallback_survives_restart_and_both_profile_leases(self):
+        peer = self.svc.secondary.state
+        peer.update([CURRENT], {}, [], [], set())
+        self.state.record_language(self.key, self.signature, 'ita')
+        self.assertTrue(self.state.claim(self.key, 'ordinary-session', 'start'))
+        self.stage_native()
+        self.assertTrue(peer.claim(self.key, 'native-session', 'start'))
+        self.assertFalse(peer.report_native(self.key, 'native-session', True))
+        self.assertEqual(peer.select_native(self.key, 'native-session'), 'uhd')
+        self.state.retire_native_fallbacks()
+        self.assertEqual(self.base.read_bytes(), b'base')
+        self.assertTrue(peer.report_native(self.key, 'native-session', True))
+        restarted = policy.State(self.state.path, self.state.media)
+        restarted.share_media(peer)
+        restarted.retire_native_fallbacks()
+        self.assertTrue(peer.claim(self.key, 'native-session', 'stop'))
+        restarted.retire_native_fallbacks()
+        self.assertEqual(self.base.read_bytes(), b'base')
+        self.assertTrue(restarted.claim(self.key, 'ordinary-session', 'stop'))
+        restarted.retire_native_fallbacks()
+        self.assertEqual(self.base.read_bytes(), b'original')
+        self.assertEqual(peer.quality(self.key)['height'], 2160)
+        self.assertEqual(restarted.pending_caption(self.key), 'ita')
+        self.assertFalse(restarted.picture_file(self.key).exists())
+
+    def test_native_failure_on_close_keeps_hd_and_disables_native(self):
+        self.stage_native()
+        self.assertTrue(self.state.claim(self.key, 'native-session', 'start'))
+        self.assertEqual(self.state.select_native(self.key, 'native-session'), 'uhd')
+        self.assertTrue(self.state.report_native(self.key, 'native-session', True))
+        self.assertTrue(self.state.claim(self.key, 'native-session', 'stop', uhd_failed=True))
+        self.assertIsNone(self.state.playback_picture(self.key, upscale=True))
+        self.state.retire_native_fallbacks()
+        self.assertEqual(self.base.read_bytes(), b'base')
+        self.assertFalse(self.state.picture_file(self.key).exists())
+
     def test_copy_is_bound_to_both_files_after_restart_and_counted_in_dashboard(self):
         self.assertTrue(self.reserve())
         self.assertEqual(self.svc.dashboard.snapshot()['items'][0]['status'], 'Ready')
@@ -285,25 +334,36 @@ class TVCache(unittest.TestCase):
         with HTTPServer(('127.0.0.1', 0), self.svc.handler()) as server:
             worker = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
             worker.start()
-            def start(**extra):
+            def event(action='start', **extra):
                 client = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
                 try:
-                    body = dict(action='start', session='session-fixture', id=self.key, **extra)
+                    body = dict(action=action, session='session-fixture', id=self.key, **extra)
                     client.request('POST', self.svc.prefix+'/api/event', json.dumps(body))
                     return json.loads(client.getresponse().read())
                 finally:
                     client.close()
             try:
-                self.assertEqual(start(tvPicture=True), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True})
                 self.svc.upscale = True
-                self.assertEqual(start(), {'ok': True})
-                self.assertEqual(start(tvPicture=1), {'ok': True})
-                self.assertEqual(start(tvPicture=True), {'ok': True, 'picture': 'upscaled'})
+                self.assertEqual(event(), {'ok': True})
+                self.assertEqual(event(tvPicture=1), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True, 'picture': 'upscaled'})
                 self.svc.tv_picture = False
-                self.assertEqual(start(tvPicture=True), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True})
                 self.svc.tv_picture = True
                 self.base.write_bytes(b'replacement')
-                self.assertEqual(start(tvPicture=True), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True})
+                self.assertEqual(event('stop'), {'ok': True})
+                self.signature = self.state.file_signature(self.key)
+                self.staged.write_bytes(b'native')
+                self.stage_native()
+                self.assertEqual(event(), {'ok': True})
+                self.assertEqual(event('uhd-played'), {'ok': False})
+                self.assertEqual(event('select-uhd'), {'ok': True})
+                self.assertEqual(event('uhd-played'), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True, 'picture': 'uhd', 'nativeUhd': True})
+                self.assertEqual(event('stop', uhdFailed=True), {'ok': True})
+                self.assertEqual(event(tvPicture=True), {'ok': True})
             finally:
                 server.shutdown()
                 worker.join(2)

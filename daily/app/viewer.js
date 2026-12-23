@@ -749,6 +749,7 @@ window.createViewer = function (api) {
     var health=window.lettoCache.health&&window.lettoCache.health();
     var playLabel=item.progress||(trakt.point(id)||{}).position?'Resume':item.number?'Watch live':cache&&cache.status==='Ready'?'Play':'Open';
     if(item.app||item.number||cache&&cache.status==='Ready')actions.push([playLabel,function(){play(item);}]);
+    if(cache&&cache.status==='Ready'&&cache.pendingCaption)notes.push(cache.pendingCaption+' captions pending');
     if(cache&&cache.status!=='Ready'&&cache.status!=='Mini offline'){
       if(cache.stage)notes.push(cache.stage);
       if(health&&health.status==='degraded'&&health.message)notes.push(health.message);

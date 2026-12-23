@@ -153,9 +153,11 @@ window.lettoCache = (function () {
     var intro=data.intro;
     if(!intro||!Number.isFinite(intro.start)||!Number.isFinite(intro.end)||intro.start<0||intro.start>=intro.end)intro=null;
     var stage=typeof data.stage==='string'?data.stage.trim().slice(0,60):'';
+    var pendingCaption={ita:'Italian',eng:'English',spa:'Spanish'}[data.pendingCaption];
     return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
       prioritized:data.prioritized===true,stage:stage,intro:intro,
-      subtitles:subtitles,originalLanguage:data.original_language,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
+      pendingCaption:pendingCaption,subtitles:subtitles,originalLanguage:data.original_language,
+      episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
   }
   function health() {
     return reachable&&view&&view.health&&typeof view.health.status==='string'?view.health:null;
@@ -205,8 +207,8 @@ window.lettoCache = (function () {
         delete pending[session];
         storeReceipts();
         if(release[session]){
+          request('POST','event',release[session],function(){});
           delete release[session];
-          event(id,'stop',null,session);
         }
       },session);
     });
@@ -279,10 +281,12 @@ window.lettoCache = (function () {
       }
       // Play the Mini's checked 4K or HDR TV copy when it has one, with the ordinary file as fallback.
       var picture=/^(uhd|hdr|upscaled)$/.test(reply.picture||'');
-      window.openLettoLocalPlayer(item.name,picture?endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.tv.mp4':media,function(replaced){
+      var pictureUrl=endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.tv.mp4';
+      window.openLettoLocalPlayer(item.name,picture?pictureUrl:media,function(replaced,uhdFailed){
         clearInterval(heartbeat);
-        if(pending[session])release[session]=true;
-        else event(data.id,'stop',null,session);
+        var stop={id:data.id,session:session,action:'stop',uhdFailed:uhdFailed===true};
+        if(pending[session])release[session]=stop;
+        else request('POST','event',stop,function(){});
         if(!replaced&&onExit)onExit();
       },fallback,data.subtitles.map(function(code){
         return {code:code,url:endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.'+code+'.vtt'};
@@ -301,6 +305,17 @@ window.lettoCache = (function () {
         },
         episodeTitle:item.episodeTitle||data.episodeTitle,
         compatibleUrl:picture?media:null,
+        nativeUhd:reply.nativeUhd===true,
+        canSwitchUhd:function(){
+          var current=view&&view.items[data.id];
+          return !!(reachable&&current&&current.nativeUhd===true);
+        },
+        switchUhd:function(done){
+          event(data.id,'select-uhd',function(result){done(result&&result.ok?pictureUrl:null,media);},session);
+        },
+        reportUhd:function(played,done){
+          event(data.id,played?'uhd-played':'uhd-failed',done,session);
+        },
         activity:function(op,position,duration){
           if(!shared||!window.lettoTrakt||!window.lettoTrakt.enabled())return;
           if(op!=='finish'&&!(position>=0&&position<duration&&duration<=86400))return;

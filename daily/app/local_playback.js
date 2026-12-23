@@ -42,6 +42,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<span class="playerStatus" role="status"></span>' +
     '<button type="button" class="playerLanguages" aria-label="Audio &amp; Subtitles" aria-expanded="false">' +
     window.lettoIcon('captions') + '</button>' +
+    '<button type="button" class="playerSwitchUhd" hidden>Switch to 4K</button>' +
     '<button type="button" class="playerNext" hidden>' + window.lettoIcon('next') + '</button>' +
     '<span class="playerNextLabel" hidden></span>' +
     '</div></div><button type="button" class="playerSkipIntro" hidden>Skip Intro</button>' +
@@ -72,6 +73,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var backTen = panel.querySelector('.playerBackTen');
   var forwardTen = panel.querySelector('.playerForwardTen');
   var languages = panel.querySelector('.playerLanguages');
+  var switchUhd = panel.querySelector('.playerSwitchUhd');
   var next = panel.querySelector('.playerNext');
   var nextLabel = panel.querySelector('.playerNextLabel');
   var skipIntro = panel.querySelector('.playerSkipIntro');
@@ -206,6 +208,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   // continue from the same position on the ordinary file.
   var compatibleUrl = episodeActions&&episodeActions.compatibleUrl||null;
   var fallbackTimer, fallbackPosition = null, attempt = 0;
+  var nativeUhd=!!(episodeActions&&episodeActions.nativeUhd), uhdSwitching=false, uhdFailed=false;
+  var uhdSeeked=false, uhdAdvanced=0, uhdReported=false, uhdReportAt=0;
   var movieIdentity = /^m-[1-9]\d*$/.test(cacheId||'');
   var watchedSeconds = episodeIdentity ? 20 : 180;
   var tracksKey = episodeIdentity ? episodeIdentity[1] : movieIdentity ? cacheId : '';
@@ -616,6 +620,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     clearInterval(liveTimer);
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('letto-cache-state',updateNext);
+    window.removeEventListener('letto-cache-state',updateUhd);
     window.removeEventListener('pagehide',savePosition);
     document.removeEventListener('visibilitychange', onVisibility);
     if(audioTracks&&audioTracks.removeEventListener){
@@ -627,7 +632,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     video.load();
     panel.parentNode.removeChild(panel);
     if (previousFocus && document.body.contains(previousFocus)) previousFocus.focus();
-    back(replaced);
+    back(replaced,uhdFailed);
     return true;
   }
 
@@ -636,6 +641,38 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     var at = resumeTarget===null ? video.currentTime : resumeTarget;
     if (at>0 && at<video.duration) fallbackPosition = {position:at,duration:video.duration};
   }
+
+  function updateUhd() {
+    switchUhd.hidden=!!(closed||nativeUhd||uhdFailed||compatibleUrl||!episodeActions||
+                       !episodeActions.canSwitchUhd||!episodeActions.canSwitchUhd());
+    switchUhd.disabled=uhdSwitching;
+  }
+
+  function changePicture(url, paused) {
+    started = resumeLoaded = restoredAudio = false;
+    resumeTarget = null;
+    previousTime = 0;
+    video.src = url;
+    if(paused)video.load();else play();
+  }
+
+  switchUhd.onclick=function(){
+    if(closed||uhdSwitching||switchUhd.hidden)return;
+    uhdSwitching=true;
+    updateUhd();
+    episodeActions.switchUhd(function(url,ordinary){
+      if(closed)return;
+      uhdSwitching=false;
+      if(!url){updateUhd();return;}
+      var paused=video.paused;
+      compatibleUrl=ordinary;
+      rememberFallbackPosition();
+      nativeUhd=true;
+      changePicture(url,paused);
+      updateUhd();
+      toggle.focus();
+    });
+  };
 
   function armFallback() {
     clearTimeout(fallbackTimer);
@@ -651,11 +688,12 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       rememberFallbackPosition();
       var url = compatibleUrl;
       compatibleUrl = null;
-      started = resumeLoaded = restoredAudio = false;
-      resumeTarget = null;
-      previousTime = 0;
-      video.src = url;
-      play();
+      if(nativeUhd){
+        nativeUhd=false;uhdFailed=true;
+        episodeActions.reportUhd(false);
+      }
+      changePicture(url,false);
+      updateUhd();
       return;
     }
     if (!started && unavailable) { close(); unavailable(); return; }
@@ -795,10 +833,11 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     } else if (key===13 && !e.repeat) {
       var selected=document.activeElement;
       if(selected===scrubber)toggle.focus();
-      else if(selected===next||selected===languages||selected===backTen||selected===forwardTen)selected.click();
+      else if(selected===next||selected===languages||selected===backTen||selected===forwardTen||selected===switchUhd)selected.click();
       else togglePlay();
     } else if (key===37 || key===39) {
       var controls=[backTen,toggle,forwardTen,languages];
+      if(!switchUhd.hidden&&!switchUhd.disabled)controls.push(switchUhd);
       if(!next.disabled&&!next.hidden)controls.push(next);
       var index=controls.indexOf(document.activeElement);
       if(document.activeElement===scrubber||index<0)seek(video.currentTime+(key===37?-10:10));
@@ -835,6 +874,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       var remaining=video.duration-video.currentTime;
       if(!video.paused&&!video.seeking&&video.currentTime>previousTime&&video.currentTime-previousTime<3){
         advanced=true;activity('start');
+        if(nativeUhd&&uhdSeeked&&!uhdReported&&episodeActions.reportUhd){
+          uhdAdvanced+=video.currentTime-previousTime;
+          if(uhdAdvanced>=2&&Date.now()-uhdReportAt>=5000){
+            uhdReportAt=Date.now();
+            episodeActions.reportUhd(true,function(result){uhdReported=!!(result&&result.ok);});
+          }
+        }
       }
       previousTime=video.currentTime;
       if (!video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=watchedSeconds) recordWatched();
@@ -846,7 +892,15 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     Array.prototype.forEach.call(video.textTracks||[],discoverSubtitle);
     loadPosition();restoreAudio();restoreSubtitles();display();updateSkipIntro();
   });
-  video.addEventListener('seeked',function () { if (!closed) {savePosition();updateSkipIntro();} });
+  video.addEventListener('seeked',function () {
+    if(closed)return;
+    if(nativeUhd&&video.currentTime>.25&&(resumeTarget===null||Math.abs(video.currentTime-resumeTarget)<=2)){
+      uhdSeeked=true;
+      uhdAdvanced=0;
+    }
+    savePosition();
+    updateSkipIntro();
+  });
   video.addEventListener('pause',function () { clearTimeout(fallbackTimer); if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
     if(live){failed();return;}
@@ -882,11 +936,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   panel.addEventListener('mousemove',showControls);
   window.addEventListener('keydown',onKey,true);
   window.addEventListener('letto-cache-state',updateNext);
+  window.addEventListener('letto-cache-state',updateUhd);
   window.addEventListener('pagehide',savePosition);
   document.addEventListener('visibilitychange',onVisibility);
   if(!live)toggle.focus();
   video.src = url;
   updateNext();
+  updateUhd();
   display();
   play();
 };

@@ -294,9 +294,22 @@ class State:
                 return row['kind']
 
     def playback_picture(self, identity, upscale):
+        native = self.native_picture(identity, include_failed=True)
+        if native:
+            return None if native[1].get('failed') else native[1]['kind']
         kind = self.picture(identity)
         if kind in ('hdr', 'uhd') or (kind == 'upscaled' and upscale):
             return kind
+
+    def native_picture(self, identity, *, include_failed=False):
+        for owner in (self, self.peer):
+            if owner is None:
+                continue
+            row = owner.db.get('pictures', {}).get(identity)
+            if (row and row.get('native') and (include_failed or not row.get('failed'))
+                    and owner.picture(identity)):
+                return owner, row
+        return None
 
     def discard_picture(self, identity):
         self.db.get('pictures', {}).pop(identity, None)
@@ -305,20 +318,92 @@ class State:
         except OSError as error:
             print('Cache TV copy cleanup deferred', identity, type(error).__name__, flush=True)
 
-    def commit_picture(self, identity, staged, kind, signature):
+    def commit_picture(self, identity, staged, kind, signature, *, native_quality=None):
         with self.lock, cache_subtitles.media_lock(self.media):
             output = self.signature(staged)
             if (not signature or self.file_signature(identity) != signature or not self.ready(identity)
-                    or identity not in self.ordered() or identity in self.live() or not output
+                    or identity not in self.ordered() or not output
+                    or (identity in self.live() and (native_quality is None
+                                                     or self.picture_file(identity).exists()))
                     or output[1] > self.picture_reservations.get(identity, 0)
                     or kind not in ('uhd', 'hdr', 'upscaled')):
                 return False
             os.replace(staged, self.picture_file(identity))
-            self.db.setdefault('pictures', {})[identity] = dict(base=signature, file=output, kind=kind)
+            row = dict(base=signature, file=output, kind=kind)
+            if native_quality is not None:
+                row['native'] = True
+                self.db.setdefault('tv_quality', {})[identity] = dict(native_quality, file=output)
+                self.db.get('auto_uhd', {}).pop(identity, None)
+            self.db.setdefault('pictures', {})[identity] = row
             self.picture_reservations.pop(identity, None)
             self.downloads[identity] = 0
             self.persist()
             return True
+
+    def select_native(self, identity, session):
+        with self.lock:
+            lease = self.db['leases'].get(session)
+            current = self.native_picture(identity)
+            if (not lease or lease['id'] != identity or lease['until'] <= self.now()
+                    or not self.owns(identity) or current is None):
+                return None
+            lease['native'] = list(current[1]['file'])
+            self.persist()
+            return current[1]['kind']
+
+    def report_native(self, identity, session, played):
+        with self.lock:
+            lease = self.db['leases'].get(session)
+            current = self.native_picture(identity, include_failed=True)
+            if not lease or lease['id'] != identity or lease['until'] <= self.now() or current is None:
+                return False
+            owner, row = current
+            if lease.get('native') != list(row['file']):
+                return False
+            if played and not row.get('failed'):
+                row['played'] = True
+            elif not played:
+                row['failed'] = True
+                row.pop('played', None)
+            owner.persist()
+            return True
+
+    def retire_native_fallbacks(self):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            for identity in tuple(self.db.get('pictures', {})):
+                current = self.native_picture(identity, include_failed=True)
+                if (not current or current[0] is not self or identity in self.live()
+                        or identity in self.downloads):
+                    continue
+                _, row = current
+                if row.get('failed'):
+                    signature = list(self.file_signature(identity))
+                    retries = self.db.setdefault('quality_retries', {})
+                    retry = retries.get(identity)
+                    attempts = retry[1] if retry and retry[0] == signature else 1
+                    retries[identity] = [signature, attempts, self.now() + QUALITY_RETRY]
+                    self.discard_picture(identity)
+                    self.db.get('tv_quality', {}).pop(identity, None)
+                    self.persist()
+                    continue
+                if not row.get('played'):
+                    continue
+                quality = self.quality(identity, 'tv_quality')
+                if not quality or quality['height'] != 2160:
+                    continue
+                original, output = self.file_signature(identity), tuple(row['file'])
+                os.replace(self.picture_file(identity), self.file(identity))
+                for owner in (self, self.peer):
+                    if owner is None or identity not in owner.db['items']:
+                        continue
+                    owner._follow_intro(identity, original, output)
+                    language = owner.db.get('language_versions', {}).get(identity)
+                    if language and language[0] == list(original):
+                        owner.record_language(identity, output, language[1])
+                    for kind in ('pictures', 'tv_quality', 'auto_uhd'):
+                        owner.db.get(kind, {}).pop(identity, None)
+                    owner.db.setdefault('quality', {})[identity] = dict(quality, file=output)
+                    owner.persist()
 
     def replace_uhd(self, identity, original, staged, verified, origin=None):
         """Publish a verified, single-copy upgrade without changing the title or its sidecars."""
@@ -408,17 +493,23 @@ class State:
                     pending.append((identity, 'tv_quality', path, self.signature(path)))
             return pending
 
-    def take_quality_repair(self):
+    def take_quality_repair(self, *, native_uhd=False):
         with self.lock:
             if self.quality_repairs or self.has_foreground_queue():
                 return None
             for identity in self.ordered():
-                if (not identity.startswith('e-') or identity in self.downloads
-                        or identity in self.live() or not self.ready(identity)):
+                if (not identity.startswith('e-') or identity in self.downloads or not self.ready(identity)):
                     continue
                 found = self.quality(identity)
-                if not found or not (found['height'] < 720
-                                     or found.get('upscaled') and 0 < found.get('sourceHeight', 0) < 720):
+                if not found:
+                    continue
+                height = found.get('sourceHeight', found['height']) if found.get('upscaled') else found['height']
+                hd_repair = 0 < height < 720 and identity not in self.live()
+                uhd_repair = (native_uhd and 720 <= height < 2160
+                              and (self.priority_tier(identity) <= 2 or identity in self.db['pins'])
+                              and not self.native_picture(identity, include_failed=True)
+                              and (not self.picture_file(identity).exists() or identity not in self.live()))
+                if not hd_repair and not uhd_repair:
                     continue
                 signature = self.file_signature(identity)
                 retries = self.db.setdefault('quality_retries', {})
@@ -431,7 +522,7 @@ class State:
                 self.persist()
                 self.downloads[identity] = 0
                 self.quality_repairs.add(identity)
-                return self.db['items'][identity].copy(), signature
+                return dict(self.db['items'][identity], native_uhd=uhd_repair), signature
 
     def finish_quality_repair(self, identity, signature, *, preempted=False, refund=False, retry_after=None):
         with self.wake:
@@ -846,7 +937,8 @@ class State:
             for identity in self.ordered():
                 if identity == exclude or self.priority_tier(identity) > 2:
                     continue
-                if identity in self.downloads and identity not in self.picture_reservations and identity not in self.blends:
+                if (identity in self.downloads and identity not in self.picture_reservations
+                        and identity not in self.blends and identity not in self.quality_repairs):
                     return True
                 if not self.ready(identity) and abs(self.db['retry'].get(identity, 0)) <= now:
                     return True
@@ -1003,13 +1095,8 @@ class State:
         # files playable until the new source is complete and no lease is live.
         if not code or (identity not in self.db['hot'] and identity not in self.db['up']):
             return False
-        caption = cache_subtitles.sidecar(self.file(identity),code)
-        if identity in self.live():
-            return False
-        if self.db.get('language_versions', {}).get(identity) != [list(signature), code]:
-            return True
-        return (self.future_language_choice(identity) != 'original'
-                and (caption.is_symlink() or not caption.is_file()))
+        return (identity not in self.live()
+                and self.db.get('language_versions', {}).get(identity) != [list(signature), code])
 
     def record_language(self, identity, signature, code):
         self.db.setdefault('language_versions',{})[identity]=[list(signature),code]
@@ -1226,7 +1313,7 @@ class State:
         self.movie_repairs.add(identity)
         print('Cache quarantined movie',identity,round(duration),'seconds',flush=True)
 
-    def claim(self, identity, session, action, *, resume=False, recover=None):
+    def claim(self, identity, session, action, *, resume=False, recover=None, uhd_failed=False):
         with self.lock:
             if action=='complete':
                 return self.complete(identity,session)
@@ -1258,6 +1345,8 @@ class State:
                 if not lease or lease['id']!=identity:
                     return False
                 if action=='stop':
+                    if uhd_failed:
+                        self.report_native(identity, session, False)
                     self.db['leases'].pop(session,None)
                 elif action=='heartbeat':
                     lease['until']=self.now()+150
@@ -1391,6 +1480,17 @@ class State:
                 return message
         return None
 
+    def pending_caption(self, identity):
+        language = self.db.get('language_versions', {}).get(identity)
+        if (not identity.startswith('e-') or not language
+                or language[0] != list(self.file_signature(identity) or ())):
+            return None
+        code = language[1]
+        if code in cache_subtitles.CODES:
+            caption = cache_subtitles.sidecar(self.file(identity), code)
+            if caption.is_symlink() or not caption.is_file():
+                return code
+
     def public(self, *, tv_picture=True, upscale=False, work=None, trakt_ok=True, stages=None):
         with self.lock:
             urgent = set(self.db.get('urgent', ()))
@@ -1410,12 +1510,17 @@ class State:
                     item['original_language'] = native
                 item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
+                    if code := self.pending_caption(identity):
+                        item['pendingCaption'] = code
                     if intro := self.intro(identity):
                         item['intro'] = intro
                     if found := self.quality(identity):
                         item['quality'] = found
                     if tv_picture and self.playback_picture(identity, upscale):
-                        item['tvQuality'] = self.quality(identity, 'tv_quality')
+                        native = self.native_picture(identity)
+                        item['tvQuality'] = (native[0] if native else self).quality(identity, 'tv_quality')
+                        if native:
+                            item['nativeUhd'] = True
                     video = self.file(identity)
                     item['subtitles'] = [code for code in cache_subtitles.CODES
                                          if cache_subtitles.sidecar(video,code).is_file()
@@ -1466,7 +1571,7 @@ class State:
         return (cached + outputs * SOURCE_LIMIT + extra - reclaimable <= CAP
                 and shutil.disk_usage(work).free + reclaimable - temporary_bytes >= FREE)
 
-    def download_budget(self, identity, incoming, work, *, picture=False):
+    def download_budget(self, identity, incoming, work, *, picture=False, native=False):
         with self.lock:
             reservations={key:size for key,size in self.downloads.items() if size}
             if incoming:
@@ -1484,7 +1589,8 @@ class State:
             growth += sum(size for key, size in self.picture_reservations.items()
                           if not picture or key != identity)
             if picture:
-                if not incoming or not self.ready(identity) or identity in self.live():
+                if (not incoming or not self.ready(identity)
+                        or (identity in self.live() and (not native or self.picture_file(identity).exists()))):
                     return False
                 growth += incoming
             needed = sum(reservations.values())

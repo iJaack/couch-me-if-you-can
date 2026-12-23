@@ -12,6 +12,47 @@ import cache_policy as policy
 import cache_uhd as uhd
 
 
+class NativeCandidateTests(unittest.TestCase):
+    def test_native_mkv_keeps_cached_audio_and_rejects_misaligned_cut(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory)
+            source, raw = trial/'hd.mp4', trial/'donor.mkv'
+            raw.write_bytes(b'donor')
+            duration = 1200
+            donor = dict(index=0, codec_name='hevc', profile='Main', pix_fmt='yuv420p',
+                         width=3840, height=2160, avg_frame_rate='24/1', level=153,
+                         tags={'DURATION': '00:20:00.000'})
+            italian = dict(codec_name='aac', channels=2, duration='1200',
+                           tags={'language': 'ita'}, disposition={'default': 1})
+            english = dict(italian, tags={'language': 'eng'})
+            original = (dict(codec_name='h264'), [italian], [], duration)
+
+            def mux(args, _interrupted, _timeout):
+                self.assertEqual(args[args.index('-map') + 1], '0:v:0')
+                self.assertIn('1:a', args)
+                self.assertIn('hvc1', args)
+                Path(args[-1]).write_bytes(b'remuxed')
+                return True
+
+            with (patch.object(uhd.picture, 'usable_source', return_value=True),
+                  patch.object(uhd.picture, '_frame_metadata', return_value={}),
+                  patch.object(media, 'alignment', side_effect=[(1, .5), (1, 0), (1, 0)]),
+                  patch.object(media, 'run', side_effect=mux) as remux,
+                  patch.object(media, 'decode_sample', return_value=True) as decode,
+                  patch.object(media, 'probe') as probe):
+                probe.return_value = (donor, [english], [], duration)
+                self.assertIsNone(uhd.prepare_native_uhd(source, original, raw, trial, lambda: False))
+                remux.assert_not_called()
+                output = dict(donor, duration='1200', tags={})
+                probe.side_effect = [(donor, [english], [], duration), (output, [italian], [], duration),
+                                     (donor, [english], [], duration), (output, [english], [], duration)]
+                staged, quality, _ = uhd.prepare_native_uhd(source, original, raw, trial, lambda: False)
+                self.assertEqual(staged.read_bytes(), b'remuxed')
+                self.assertEqual(quality['height'], 2160)
+                self.assertEqual([call.args[1] for call in decode.call_args_list], [5, 600, 1194])
+                self.assertIsNone(uhd.prepare_native_uhd(source, original, raw, trial, lambda: False))
+
+
 class CandidateTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()

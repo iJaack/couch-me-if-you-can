@@ -1,0 +1,15 @@
+# Playable cache and native 4K upgrades
+
+Jaack approved these playback rules on 23 December 2026 after the Game of Thrones
+S01E03 and S01E04 cache attempts.
+
+- Prefer a verified HD fallback for the current and upcoming episodes while native UHD is pending. Protect it through UHD verification and active playback.
+- Publish a verified episode with the requested audio even when its matching captions are pending. Keep searching and generating validated captions independently. Show the pending language in episode details.
+- Stage a verified native UHD picture beside its playable fallback. Keep the episode timeline, audio tracks, caption timing and resume point. Offer a Switch to 4K control in active webOS playback. Start new TV sessions on the verified higher-quality copy.
+- Recover from UHD startup, seek or playback failures at the saved position. Retire the fallback after UHD playback and seeking succeed on the TV and all leases are idle, including leases from other household profiles.
+
+The Mini can reuse an existing local export placed in the owner-managed
+`media-cache/native-uhd/<episode-id>.mp4` inbox. The worker applies the same
+cut, audio and decode checks before publication and leaves the input alone.
+
+Test the shared Mini worker and webOS player with isolated media, existing state and two viewers. Cover catalogue and local source intake, missing captions, actual seeking and resume, failure recovery, eviction and restart. Keep the cache cap and disk floor. The cache uses its existing alternate MP4 and lease formats with optional metadata. Appliance deployment and physical Letto and Divano checks require a separate release. For rollback, retain the compatible copy until verification passes and use a cache snapshot for any older worker that needs it.

@@ -99,6 +99,13 @@
 .playerTimeline input::-webkit-slider-thumb { background: #f5f6fb; }
 #lettoLocalPlayer .playerActions button { position: relative; border-radius: 50%; background: #14171dc4; }
 #lettoLocalPlayer .playerActions .playerPlay { background: #f5f6fb; color: #191c24; }
+#lettoLocalPlayer .playerActions .playerSwitchUhd {
+  width: auto;
+  padding: 0 22px;
+  border-radius: 38px;
+  flex: none;
+  white-space: nowrap;
+}
 .playerMenu { bottom: 36%; border-radius: 30px; background: #222631ee; }
 #lettoLocalPlayer .playerMenu button { border-radius: 30px; background: #14171dc4; }
 #lettoLocalPlayer .playerMenu [aria-pressed="true"] { border-color: #ffffff3d; }
