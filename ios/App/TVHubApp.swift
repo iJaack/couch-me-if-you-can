@@ -624,8 +624,8 @@ private struct Browser: View {
 
   @ViewBuilder private func streamingShelves(_ data: Streaming, compact: Bool) -> some View {
     let selected = data.services.contains(service) ? service : data.services[0]
-    let official = selected == "netflix"
-    let charts = data.available(official ? data.charts : data.popular, on: selected)
+    let charts = data.available(data.charts, on: selected)
+    let popular = data.available(data.popular, on: selected)
     let releases = data.available(data.additions, on: selected)
     let names = ["netflix": "Netflix", "prime": "Prime Video", "disney": "Disney+",
                  "apple": "Apple TV", "max": "HBO Max", "now": "NOW", "rai": "RaiPlay",
@@ -641,7 +641,9 @@ private struct Browser: View {
       ForEach(data.services, id: \.self) { key in Text(names[key] ?? key).tag(key) }
     }.pickerStyle(.menu).buttonStyle(.glass).padding(.horizontal, 18)
     ForEach([SearchKind.movie, .show], id: \.self) { kind in
-      let titles = Array(charts.filter { $0.category == kind }.prefix(10))
+      let ranked = charts.filter { $0.category == kind }
+      let official = !ranked.isEmpty
+      let titles = Array((official ? ranked : popular.filter { $0.category == kind }).prefix(10))
       let label = (official ? "Top 10 " : "Popular ") + (kind == .movie ? "Movies" : "TV Shows")
       if titles.isEmpty {
         Text(label + " unavailable").foregroundStyle(.secondary).padding(.horizontal, 18)

@@ -397,7 +397,11 @@ struct Companion: Sendable {
     return try await request("trakt", body: payload)
   }
 
-  func library() async throws -> Shelves { try await request("library", traffic: .library) }
+  func library() async throws -> Shelves {
+    let shelves: Shelves = try await request("library", traffic: .library)
+    guard (shelves.viewer ?? "jaack") == viewer else { throw HubError.invalid }
+    return shelves
+  }
 
   struct Results: Decodable, Sendable {
     let titles: [Title]

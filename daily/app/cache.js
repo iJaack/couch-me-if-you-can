@@ -99,7 +99,7 @@ window.lettoCache = (function () {
     request('GET','state',null,function(data){
       if(stamp!==generation)return;
       polling=false;
-      reachable=!!(data&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
+      reachable=!!(data&&(data.viewer===profile||(!data.viewer&&profile==='jaack'))&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
       if(reachable){
         view=data;
         if(Object.prototype.hasOwnProperty.call(data,'youtubeTopics')){

@@ -162,7 +162,8 @@ class Streaming(unittest.TestCase):
             if url.endswith('/tv'):
                 return row(8, '2026-12-20', 'Series').encode()
             return (row(5,'2026-12-20','Film')+row(2,'2026-12-20','Earlier')+
-                    row(1,'2026-12-13','Old week')+row(3,'2025-11-02','Stale')).encode()
+                    row(1,'2026-12-13','Old week')+row(3,'2025-11-02','Stale')+
+                    row(None,'2026-12-20','Unranked').replace(',"rank":null','')).encode()
         with patch.object(source,'get',side_effect=fixture):
             charts = source.discovery()
         choice = dict(name='Title',type='movie',trakt=34,offers=['netflix:12345678'])

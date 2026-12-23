@@ -305,15 +305,18 @@ window.upNext = function (base, live) {
       });
     }
     categories(data.suggestions,'Suggested');
-    var releases=data.additions.filter(available),official=selected==='netflix';
-    var charts=(official?data.charts:data.popular).filter(available);
+    var releases=data.additions.filter(available),charts=data.charts.filter(available);
+    var popular=data.popular.filter(available).filter(function(r){
+      return !charts.some(function(chart){return chart.type===r.type;});
+    });
     data.services.forEach(function(service){
       var p=providers['provider-'+service];
       if(p)rows.push({collection:'Streaming service',name:p[0],source:'Select service',serviceChoice:service,
         badge:service===selected?'Selected':'',color:'#214761',description:service!==selected?'Select '+p[0]:
-          [charts.length?'':official?'Chart unavailable.':'Popularity unavailable.',releases.length?'':'No verified new releases.'].join(' ')});
+          [charts.length||popular.length?'':'Chart and popularity unavailable.',releases.length?'':'No verified new releases.'].join(' ')});
     });
-    categories(charts,official?'Top 10':'Popular');
+    categories(charts,'Top 10');
+    categories(popular,'Popular');
     releases.forEach(function(r){add(r,'New Releases');});
     return rows;
   }

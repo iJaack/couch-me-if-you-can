@@ -184,7 +184,10 @@ class Companion:
             response=conn.getresponse()
             if response.status!=200:
                 raise OSError("Companion unavailable")
-            return json.loads(response.read(12_000_000 if path=="trakt" else 4_000_000))
+            result=json.loads(response.read(12_000_000 if path=="trakt" else 4_000_000))
+            if path=="state" and result.get("viewer","jaack")!=self.viewer:
+                raise OSError("Unexpected cache viewer")
+            return result
 
     def event(self,identity,session,action):
         return self.call("event",dict(id=identity,session=session,action=action)).get("ok") is True

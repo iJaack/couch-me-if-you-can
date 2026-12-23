@@ -266,6 +266,22 @@ class TestMobile(unittest.TestCase):
             self.assertEqual(data[field],[])
         self.assertEqual(data["viewer"],"alexa")
 
+    def test_only_legacy_owner_can_accept_a_response_without_viewer(self):
+        store(self.root/"lan-cache.json",{"token":"private"})
+        owner=Companion(self.root)
+        guest=owner.for_viewer("alexa")
+        with patch("mobile.HTTPConnection") as conn:
+            reply=conn.return_value.getresponse.return_value
+            reply.status=200
+            reply.read.return_value=b'{"items":{}}'
+            self.assertTrue(owner.call("state") is not None)
+            with self.assertRaises(OSError):
+                guest.call("state")
+            reply.read.return_value=b'{"viewer":"alexa","items":{}}'
+            self.assertEqual(guest.call("state")["viewer"], "alexa")
+            with self.assertRaises(OSError):
+                owner.call("state")
+
     def test_profile_leases_captions_and_outbox_are_isolated(self):
         self.pair()
         self.backend.secondary=Backend(self.root)

@@ -305,7 +305,7 @@ async function verifyProfiles(browser, app) {
   try {
     page.setDefaultTimeout(4500)
     await page.addInitScript(() => {
-      window.webOSSystem = { launchParams: '{"lettoWake":"first"}' }
+      window.webOSSystem = { launchParams: sessionStorage.getItem('shortcut') || '{"lettoWake":"first"}' }
       localStorage.setItem('letto.completed.v1', JSON.stringify({ owner: 'e-12-2-9' }))
     })
     let alexaState = false
@@ -329,7 +329,7 @@ async function verifyProfiles(browser, app) {
             {type:'movie',name:'Two offers',trakt:456,offers:['netflix:80183187','prime']},
             {type:'show',name:'Suggested series',trakt:876,offers:['prime']}],
           charts:[{name:'Chart film',type:'movie',netflix:'80183187',week:'2026-12-20',rank:4,offers:['netflix:80183187']}],
-          popular:[{name:'Popular series',type:'show',trakt:888,offers:['prime']}],
+          popular:[{name:'Popular series',type:'show',trakt:888,offers:['prime','netflix']}],
           additions:[{name:'Recent film',type:'movie',trakt:123,offers:['prime'],added:'2026-12-18'}],
         }})
       }
@@ -366,6 +366,7 @@ async function verifyProfiles(browser, app) {
     const headings = () => page.locator('.heading').allTextContents()
     assert.deepEqual((await headings()).slice(0,5),['Up next','Suggested Movies','Suggested TV Shows','Streaming service','Top 10 Movies'])
     const choose = name => page.locator('.showCard').filter({hasText:name}).first().evaluate(node => node.click())
+    assert.ok((await headings()).includes('Popular TV Shows'))
     await choose('Two offers')
     assert.deepEqual(await page.locator('.viewerDialog button').allTextContents(),['Netflix','Prime Video','Close'])
     await press('Escape')
@@ -373,6 +374,12 @@ async function verifyProfiles(browser, app) {
     assert.ok((await headings()).includes('Popular TV Shows'))
     assert.ok((await headings()).includes('New Releases'))
     assert.ok(!(await headings()).includes('Top 10 Movies'))
+    await page.locator('#rail3 .heading').evaluate(node => node.click())
+    await page.locator('#rail3 .showCard:focus').waitFor()
+    await page.evaluate(() => sessionStorage.setItem('shortcut', '{"lettoShortcut":true}'))
+    await page.reload()
+    await page.locator('#rail3 .showCard:focus').waitFor()
+    assert.ok((await headings()).includes('Popular TV Shows'))
     await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch',{detail:{lettoWake:'second'}})))
     await page.locator('.pair .active').waitFor()
     assert.deepEqual(errors,[])

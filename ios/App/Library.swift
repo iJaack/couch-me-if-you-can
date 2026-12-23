@@ -173,6 +173,7 @@ struct Streaming: Codable, Sendable {
 }
 
 struct Shelves: Codable, Sendable {
+  var viewer: String?
   var movies: [Title]?
   var episodes: [Title]?
   var streaming: Streaming?
