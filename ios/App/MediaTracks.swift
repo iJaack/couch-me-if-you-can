@@ -55,6 +55,16 @@ extension Screening {
     }
     return title.nextEpisode(in: shelves.all + downloads.available, playable: available)
   }
+
+  /// Advance unattended only to the Mini's successor or the adjacent episode, never over a gap.
+  func autoNextEpisode(after title: Title) -> Title? {
+    guard let next = nextEpisode(after: title) else { return nil }
+    if shelves.following?[title.id] != nil { return next }
+    guard next.season == title.season, let number = title.episodeNumber,
+      next.episodeNumber == number + 1
+    else { return nil }
+    return next
+  }
 }
 
 enum TrackLanguage {

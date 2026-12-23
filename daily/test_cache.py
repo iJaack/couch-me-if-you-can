@@ -908,7 +908,7 @@ class MediaCache(unittest.TestCase):
         playback=[dict(show=show,episode=ep(2,11),progress=20,paused_at='2026-12-14T11:50:00Z')
                   for show in (SHOW,other)]
         seasons=[dict(number=3,episodes=[ep(3,n) for n in range(1,7)]),
-                 dict(number=2,episodes=[ep(2,12)])]
+                 dict(number=2,episodes=[dict(ep(2,12),title=' Episode Title ')])]
         def get(path):
             route=path.split('?')[0]
             if route=='/sync/playback/episodes':return playback
@@ -924,7 +924,7 @@ class MediaCache(unittest.TestCase):
             additional=['e-12-3-1', 'e-12-3-2']
             self.assertEqual(self.cache.db['hot'],immediate)
             self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
-            self.assertEqual(self.cache.take(),NEXT)
+            self.assertEqual(self.cache.take(),dict(NEXT,episodeTitle='Episode Title'))
             self.now += policy.SLOW_EPISODE_SECONDS - 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
@@ -946,9 +946,10 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(self.cache.take()['id'],immediate[1])
             self.assertEqual(self.cache.take()['id'],additional[0])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
+            self.assertEqual(self.cache.public()['next'][CURRENT['id']]['episodeTitle'],'Episode Title')
             self.cache.finish(immediate[1])
             self.now += 3600
-            self.assertEqual(self.cache.take(),NEXT)
+            self.assertEqual(self.cache.take(),dict(NEXT,episodeTitle='Episode Title'))
             self.complete(NEXT)
             self.cache.finish(NEXT['id'])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')

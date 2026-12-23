@@ -11,6 +11,10 @@ struct Player: View {
   @State private var visible = true
   @State private var picture = PictureSession()
   @State private var showOptions = false
+  @State private var dismissedIntro = false
+  @State private var captionHeight: CGFloat = 0
+  @State private var autoNextSeconds: Int?
+  @State private var autoNextCancelled = false
   @State private var feedback = 0.0
   @State private var feedbackID = 0
   @Environment(\.dynamicTypeSize) private var type
@@ -24,8 +28,22 @@ struct Player: View {
   }
 
   private var next: Title? { model.nextEpisode(after: title) }
+  private var autoNext: Title? { model.autoNextEpisode(after: title) }
+
+  private var currentIntro: IntroRange? {
+    model.shelves.all.first { $0.id == title.id }?.intro ?? title.intro
+  }
+
+  private var activeIntro: IntroRange? {
+    guard !dismissedIntro, !stream.loading, !stream.ended, stream.error == nil,
+      autoNextSeconds == nil, !showOptions, !picture.presenting,
+      let intro = currentIntro, intro.contains(stream.seconds, duration: stream.duration)
+    else { return nil }
+    return intro
+  }
 
   private func advance(_ other: Title) {
+    autoNextSeconds = nil
     stream.setPlaying(false)
     stream.save(title, model: model)
     showOptions = false
@@ -45,6 +63,10 @@ struct Player: View {
     feedbackID += 1
   }
 
+  private var caption: String? { stream.tracks.caption(at: stream.seconds) }
+
+  private func captionInset(folded: Bool) -> CGFloat { visible && !folded ? 176 : 34 }
+
   private func video(_ geo: GeometryProxy, fold: CGRect?) -> some View {
     VideoSurface(player: stream.player, picture: picture)
       .frame(height: fold.map { max(1, $0.minY) })
@@ -56,11 +78,13 @@ struct Player: View {
         }
       }
       .overlay(alignment: .bottom) {
-        if let text = stream.tracks.caption(at: stream.seconds) {
+        if let text = caption {
           Text(text).font(.headline.weight(.semibold))
             .multilineTextAlignment(.center).foregroundStyle(.white)
             .padding(6).background(.black.opacity(0.75), in: .rect(cornerRadius: 5))
-            .padding(.horizontal, 22).padding(.bottom, visible && fold == nil ? 176 : 34)
+            .padding(.horizontal, 22)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { captionHeight = $0 }
+            .padding(.bottom, captionInset(folded: fold != nil))
             .allowsHitTesting(false)
         }
       }
@@ -133,6 +157,7 @@ struct Player: View {
             }.padding(.horizontal, 20).padding(.vertical, 18)
           }
         }
+        playbackPrompt(panels)
         if feedback != 0 {
           let width = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
           Image(systemName: feedback < 0 ? "gobackward.10" : "goforward.10")
@@ -164,6 +189,51 @@ struct Player: View {
     }
     .onAppear { picture.model = model }
     .task(id: attempt) { await stream.run(title, model: model) }
+    .task(id: title.id) {
+      guard title.id.hasPrefix("e-") else { return }
+      var delay = 15
+      while !Task.isCancelled && (next == nil || currentIntro == nil) {
+        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        guard next == nil || currentIntro == nil else { return }
+        await model.refreshFollowingQuietly()
+        delay = 60
+      }
+    }
+    .onChange(of: stream.seconds) {
+      if let intro = currentIntro, stream.seconds < intro.start || stream.seconds >= intro.end {
+        dismissedIntro = false
+      }
+    }
+    .onChange(of: stream.ended) {
+      if stream.ended {
+        guard title.id.hasPrefix("e-"), !autoNextCancelled, !picture.presenting, !showOptions,
+          stream.error == nil, autoNext != nil else { return }
+        autoNextSeconds = 5
+        AccessibilityNotification.Announcement("Next episode in 5 seconds").post()
+      } else {
+        autoNextSeconds = nil
+        autoNextCancelled = false
+      }
+    }
+    .onChange(of: showOptions) {
+      if showOptions { autoNextSeconds = nil }
+    }
+    .onChange(of: autoNext?.id) {
+      if autoNext == nil { autoNextSeconds = nil }
+    }
+    .task(id: autoNextSeconds != nil) {
+      while let remaining = autoNextSeconds {
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        guard !Task.isCancelled, autoNextSeconds != nil, stream.ended, !autoNextCancelled,
+          !picture.presenting, !showOptions, stream.error == nil, let next = autoNext
+        else { autoNextSeconds = nil; return }
+        if remaining <= 1 {
+          advance(next)
+          return
+        }
+        autoNextSeconds = remaining - 1
+      }
+    }
     .onChange(of: model.restartOnReturn) {
       guard let restart = model.restartOnReturn else { return }
       model.restartOnReturn = nil
@@ -194,6 +264,7 @@ struct Player: View {
       }
     }
     .onChange(of: picture.presenting) {
+      if picture.presenting { autoNextSeconds = nil }
       if !picture.presenting && phase == .background { stream.setPlaying(false) }
     }
     #if os(iOS)
@@ -221,6 +292,56 @@ struct Player: View {
       stream.setPlaying(false)
       stream.save(title, model: model)
     }
+  }
+
+  @ViewBuilder private func playbackPrompt(_ panels: Panels) -> some View {
+    let paneHeight = panels.horizontal?.minY ?? panels.height
+    let paneWidth = panels.width - (panels.vertical?.maxX ?? 0)
+    let short = paneHeight < 420 || type.isAccessibilitySize
+    let aboveControls: CGFloat = visible && panels.horizontal == nil ? (short ? 92 : 150) : 18
+    if let remaining = autoNextSeconds, let next = autoNext {
+      VStack(alignment: .leading, spacing: short ? 6 : 12) {
+        Text("Next episode in \(remaining)s")
+          .font(.subheadline.monospacedDigit())
+        Text([next.episode, next.episodeTitle].compactMap { $0 }.filter { !$0.isEmpty }
+          .joined(separator: " · "))
+          .font(.headline).lineLimit(2)
+        ViewThatFits(in: .horizontal) {
+          HStack { autoNextActions(next) }
+          VStack(alignment: .leading, spacing: 6) { autoNextActions(next) }
+        }
+      }
+      .padding(short ? 12 : 20)
+      .glassEffect(.regular, in: .rect(cornerRadius: 24))
+      .padding(.horizontal, 18)
+      .padding(.bottom, aboveControls)
+      .frame(width: paneWidth, height: paneHeight, alignment: .bottomTrailing)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+    } else if let intro = activeIntro {
+      let aboveCaption = caption == nil ? 0
+        : captionInset(folded: panels.horizontal != nil) + captionHeight + 8
+      Button("Skip Intro") {
+        dismissedIntro = true
+        stream.skip(to: intro.end)
+      }
+      .buttonStyle(.glass)
+      .buttonBorderShape(.capsule)
+      .controlSize(.large)
+      .padding(.horizontal, 18)
+      .padding(.bottom, max(aboveControls, aboveCaption))
+      .frame(width: paneWidth, height: paneHeight, alignment: .bottomTrailing)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+    }
+  }
+
+  @ViewBuilder private func autoNextActions(_ next: Title) -> some View {
+    GlassPlayButton("Play now") { advance(next) }
+    Button("Cancel") {
+      autoNextCancelled = true
+      autoNextSeconds = nil
+    }
+    .buttonStyle(.glass)
+    .buttonBorderShape(.capsule)
   }
 
   private var exitButton: some View {

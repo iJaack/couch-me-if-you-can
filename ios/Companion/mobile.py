@@ -7,6 +7,7 @@ import hmac
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -231,6 +232,12 @@ class Companion:
                 result["original_language"] = state["original_language"]
             if state.get("subtitles"):
                 result["captions"]=[k for k in ("ita","eng","spa") if k in state["subtitles"]]
+            intro = state.get("intro")
+            if isinstance(intro, dict):
+                start, end = intro.get("start"), intro.get("end")
+                if (type(start) in (int, float) and type(end) in (int, float)
+                        and 0 <= start < end <= 86400 and math.isfinite(start) and math.isfinite(end)):
+                    result["intro"] = {"start": float(start), "end": float(end)}
             return result
         up=[]
         for item in feed.get("up",[])[:40]:
@@ -273,7 +280,7 @@ class Companion:
             live = channels(self.base, guide_feed.get('guide', {}))
         return dict(liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
-                    capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences"],
+                    capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences","skip-intro"],
                     health=public.get("health"),
                     trackPreferences=public.get("trackPreferences"),
                     futureLanguageAfter=public.get("futureLanguageAfter"),

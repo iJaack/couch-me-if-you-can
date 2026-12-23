@@ -34,6 +34,8 @@ RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
 QUALITY_RETRY = 6 * 60 * 60
 QUALITY_ATTEMPTS = 3
+INTRO_MISS_RETRY = 24 * 60 * 60
+INTRO_ERROR_RETRY = 60 * 60
 BLEND_RETRY = 24 * 60 * 60
 MAX_URGENT = 5
 DEFAULT_LANGUAGES = ('ita', 'eng')
@@ -271,6 +273,7 @@ class State:
                     or not self.download_budget(identity, 0, staged.parent)):
                 return False
             os.replace(staged, self.file(identity))
+            self._follow_intro(identity, original, verified)
             self.db.get('auto_uhd', {}).pop(identity, None)
             self.db.setdefault('quality', {})[identity] = dict(
                 file=verified, height=2160, hdr=False, upscaled=True, **(origin or {}))
@@ -288,6 +291,50 @@ class State:
         row = self.db.get(kind, {}).get(identity)
         if row and self.signature(path) == tuple(row['file']):
             return {key: value for key, value in row.items() if key != 'file'}
+
+    def intro(self, identity):
+        row = self.db.get('intros', {}).get(identity)
+        if (row and self.file_signature(identity) == tuple(row.get('file') or ())
+                and isinstance(row.get('intro'), dict)):
+            return row['intro'].copy()
+
+    def unchecked_intros(self):
+        with self.lock:
+            pending = []
+            now = self.now()
+            for identity, item in self.db['items'].items():
+                if not identity.startswith('e-') or not self.ready(identity):
+                    continue
+                path = self.file(identity)
+                signature = self.signature(path)
+                if not signature:
+                    continue
+                row = self.db.get('intros', {}).get(identity)
+                if (not row or row.get('file') != list(signature)
+                        or (row.get('intro') is None and row.get('retry_after') is not None
+                            and row['retry_after'] <= now)):
+                    pending.append((identity, path, signature, item.copy()))
+            return pending
+
+    def record_intro(self, identity, signature, intro, source=None, *, complete=True):
+        with self.lock:
+            if not signature or signature != self.file_signature(identity) or identity not in self.db['items']:
+                return
+            now = self.now()
+            rows = self.db.setdefault('intros', {})
+            retry = INTRO_MISS_RETRY if complete else INTRO_ERROR_RETRY
+            rows[identity] = dict(file=list(signature), intro=intro, source=source, checked=now,
+                                  retry_after=None if intro else now + retry)
+            for stale in rows.keys() - self.db['items'].keys():
+                del rows[stale]
+            self.persist()
+
+    def _follow_intro(self, identity, previous, current):
+        row = self.db.get('intros', {}).get(identity)
+        if previous and current and row and row.get('file') == list(previous):
+            row['file'] = list(current)
+            return True
+        return False
 
     def unchecked_quality(self):
         with self.lock:
@@ -377,6 +424,7 @@ class State:
                 return False
             staged.chmod(0o600)
             os.replace(staged, self.file(identity))
+            self._follow_intro(identity, original_sig, new_sig)
             if identity.startswith('m-'):
                 self.movie_checks[identity] = new_sig, self.db['items'][identity]['runtime']
             for table, field in (('quality', 'file'), ('pictures', 'base')):
@@ -504,6 +552,7 @@ class State:
             for identity in self.db['items'].keys()-keep:
                 if not self.file_signature(identity):
                     del self.db['items'][identity]
+                    self.db.get('intros', {}).pop(identity, None)
                     self.db['retry'].pop(identity,None)
                     self.db.get('blend_checked',{}).pop(identity,None)
                     self.pending_blends.pop(identity,None)
@@ -535,6 +584,7 @@ class State:
         for code in cache_subtitles.CODES:
             cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
         self.movie_checks.pop(identity,None)
+        self.db.get('intros', {}).pop(identity, None)
         self.db.get('language_versions',{}).pop(identity,None)
         self.db.get('auto_uhd', {}).pop(identity, None)
         self.db.get('quality_retries', {}).pop(identity, None)
@@ -1027,6 +1077,8 @@ class State:
 
     def follow_uhd_remux(self, identity, signature):
         """Under the publication lock, follow a verified video copy only if it was queued."""
+        if self._follow_intro(identity, signature, self.file_signature(identity)):
+            self.persist()
         checked = self.db.get('quality', {}).get(identity)
         if signature and checked and tuple(checked['file']) == tuple(signature):
             # The copied video keeps its upscaling history in the new container.
@@ -1283,6 +1335,8 @@ class State:
                     item['original_language'] = native
                 item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
+                    if intro := self.intro(identity):
+                        item['intro'] = intro
                     if found := self.quality(identity):
                         item['quality'] = found
                     if tv_picture and self.playback_picture(identity, upscale):

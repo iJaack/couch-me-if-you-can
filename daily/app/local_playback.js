@@ -43,7 +43,12 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     window.lettoIcon('captions') + '</button>' +
     '<button type="button" class="playerNext" hidden>' + window.lettoIcon('next') + '</button>' +
     '<span class="playerNextLabel" hidden></span>' +
-    '</div></div><section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
+    '</div></div><button type="button" class="playerSkipIntro" hidden>Skip Intro</button>' +
+    '<section class="playerAutoNext" aria-label="Next episode" hidden><p class="playerAutoNextKicker"></p>' +
+    '<h3 class="playerAutoNextTitle"></h3><div class="playerAutoNextActions">' +
+    '<button type="button" class="playerAutoNextPlay">Play now</button>' +
+    '<button type="button" class="playerAutoNextCancel">Cancel</button></div></section>' +
+    '<section class="playerMenu" aria-label="Audio and subtitles" hidden></section>';
   var episodeIdentity = /^(e-[1-9]\d*)-([1-9]\d*)-([1-9]\d*)$/.exec(cacheId||'');
   var heading = panel.querySelector('h2');
   heading.textContent = title;
@@ -68,6 +73,12 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var languages = panel.querySelector('.playerLanguages');
   var next = panel.querySelector('.playerNext');
   var nextLabel = panel.querySelector('.playerNextLabel');
+  var skipIntro = panel.querySelector('.playerSkipIntro');
+  var autoNext = panel.querySelector('.playerAutoNext');
+  var autoNextPlay = panel.querySelector('.playerAutoNextPlay');
+  var autoNextCancel = panel.querySelector('.playerAutoNextCancel');
+  var autoNextKicker = panel.querySelector('.playerAutoNextKicker');
+  var autoNextTitle = panel.querySelector('.playerAutoNextTitle');
   var status = panel.querySelector('.playerStatus');
   var scrubber = panel.querySelector('input');
   var position = panel.querySelector('.playerPosition');
@@ -77,6 +88,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var started = false, closed = false, fault = '', hideTimer;
   var completionSent=false, movieResumeCleared=false, seekedToEnd=false, nextEntry=null;
   var reporting=false, advanced=false, previousTime=0;
+  var skipIntroDismissed=false, skipIntroRange=null;
+  var autoNextTimer=null, autoNextRemaining=0, autoNextCancelled=false;
   var liveBar, liveList, liveTimer, liveLink, liveCurrent, liveNext, liveProgramme;
   if(live){
     var channel=live.channels[live.index];
@@ -284,7 +297,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     panel.classList.remove('playerPlaying');
     clearTimeout(hideTimer);
     if (started && !video.paused && menu.hidden && !fault && (!live||liveList.hidden)) {
-      hideTimer = setTimeout(function () { panel.classList.add('playerPlaying'); },3500);
+      hideTimer = setTimeout(function () {
+        panel.classList.add('playerPlaying');
+        if(!skipIntro.hidden)skipIntro.focus();
+      },3500);
     }
   }
 
@@ -299,7 +315,73 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       next.title='Next episode';
       nextLabel.textContent=detail;
     }
+    if(!autoNext.hidden){
+      if(next.disabled)cancelAutoNext(true);
+      else paintAutoNext();
+    }
+    updateSkipIntro();
     if(video.ended && completionSent && !next.disabled && document.activeElement===document.body)next.focus();
+  }
+
+  function currentIntro() {
+    var intro=episodeActions&&episodeActions.intro&&episodeActions.intro();
+    if(isFinite(video.duration)&&video.duration>0&&intro&&intro.start>=0&&
+       intro.end-intro.start>=5&&intro.end<video.duration-4)return intro;
+    return null;
+  }
+
+  function updateSkipIntro() {
+    var intro=currentIntro();
+    if(!intro||video.currentTime<intro.start||video.currentTime>=intro.end)skipIntroDismissed=false;
+    var show=!live&&!closed&&!fault&&started&&!video.ended&&menu.hidden&&autoNext.hidden&&
+      !!intro&&!skipIntroDismissed&&video.currentTime>=intro.start&&video.currentTime<intro.end-0.5;
+    var wasHidden=skipIntro.hidden;
+    skipIntro.hidden=!show;
+    skipIntroRange=show?intro:null;
+    if(show&&wasHidden&&panel.classList.contains('playerPlaying'))skipIntro.focus();
+    if(!show&&document.activeElement===skipIntro)toggle.focus();
+  }
+
+  function cancelAutoNext(refocus) {
+    clearInterval(autoNextTimer);
+    autoNextTimer=null;
+    if(!autoNext.hidden){
+      autoNext.hidden=true;
+      if(refocus&&!closed)(next.disabled?toggle:next).focus();
+    }
+  }
+
+  function launchNext() {
+    if(next.disabled||!nextEntry)return;
+    cancelAutoNext(false);
+    episodeActions.playNext(nextEntry,function(){return close(true);},function(){
+      if(!closed){fault='Next episode unavailable';display();showControls();}
+    });
+  }
+
+  function paintAutoNext() {
+    autoNextKicker.textContent='Next episode in '+autoNextRemaining+'s';
+    autoNextTitle.textContent=nextEntry.episode+(nextEntry.episodeTitle?' · '+nextEntry.episodeTitle:'');
+  }
+
+  function startAutoNext() {
+    if(live||!episodeIdentity||closed||fault||seekedToEnd||autoNextCancelled||
+       !video.ended||!menu.hidden||next.disabled||!autoNext.hidden)return false;
+    autoNextRemaining=5;
+    paintAutoNext();
+    autoNext.hidden=false;
+    updateSkipIntro();
+    autoNextPlay.focus();
+    autoNextTimer=setInterval(function(){
+      if(closed||autoNext.hidden||!video.ended||fault||next.disabled){
+        cancelAutoNext(true);
+        return;
+      }
+      autoNextRemaining--;
+      if(autoNextRemaining<=0)launchNext();
+      else paintAutoNext();
+    },1000);
+    return true;
   }
 
   var languageAliases = {
@@ -439,6 +521,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var savingFuture=false;
 
   function openMenu() {
+    cancelAutoNext(false);
     menu.textContent = '';
     var audio = video.audioTracks, firstAudio, selectedAudio;
     if (audio && audio.length) {
@@ -504,6 +587,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       menu.appendChild(status);
     }
     menu.hidden = false;
+    updateSkipIntro();
     languages.setAttribute('aria-expanded','true');
     updateCaption();
     showControls();
@@ -512,6 +596,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
 
   function closeMenu() {
     menu.hidden = true;
+    updateSkipIntro();
     languages.setAttribute('aria-expanded','false');
     languages.focus();
     updateCaption();
@@ -523,6 +608,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     savePosition();
     activity('pause');
     closed = true;
+    cancelAutoNext(false);
     clearTimeout(hideTimer);
     clearTimeout(fallbackTimer);
     clearInterval(liveTimer);
@@ -556,6 +642,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function failed() {
+    cancelAutoNext(true);
     if (closed) return;
     if (compatibleUrl) {
       clearTimeout(fallbackTimer);
@@ -573,6 +660,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     clearTimeout(fallbackTimer);
     if(live)video.pause();
     fault = live?'Channel unavailable':'Playback unavailable';
+    updateSkipIntro();
     display();
     showControls();
   }
@@ -592,12 +680,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function togglePlay() {
-    if (video.paused) { fault=''; play(); } else video.pause();
+    if (video.paused) { cancelAutoNext(false); fault=''; play(); } else video.pause();
     showControls();
   }
 
   function seek(target) {
     if (isFinite(video.duration) && video.duration>0) {
+      cancelAutoNext(false);
       resumeTarget=null;
       seekedToEnd=target>=video.duration;
       advanced=false;previousTime=target;
@@ -637,7 +726,31 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if (!zap && !media && [13,27,37,38,39,40,461].indexOf(key)<0) return;
     e.preventDefault();
     e.stopImmediatePropagation();
+    var controlsHidden=panel.classList.contains('playerPlaying');
     showControls();
+    if(!autoNext.hidden&&!media){
+      if((key===27||key===461)&&!e.repeat)autoNextCancel.click();
+      else if(key===37||key===39){
+        (document.activeElement===autoNextPlay?autoNextCancel:autoNextPlay).focus();
+      }else if(key===13&&!e.repeat){
+        (document.activeElement===autoNextCancel?autoNextCancel:autoNextPlay).click();
+      }else if((key===38||key===40)&&document.activeElement!==autoNextCancel)autoNextPlay.focus();
+      return;
+    }
+    if(!skipIntro.hidden&&menu.hidden){
+      if(key===13&&!e.repeat&&(controlsHidden||document.activeElement===skipIntro)){
+        skipIntro.click();return;
+      }
+      if((key===27||key===461)&&!e.repeat&&controlsHidden){
+        skipIntroDismissed=true;updateSkipIntro();panel.classList.add('playerPlaying');return;
+      }
+      if(!controlsHidden&&document.activeElement===skipIntro&&key===40){
+        scrubber.focus();return;
+      }
+      if(!controlsHidden&&document.activeElement===scrubber&&key===38){
+        skipIntro.focus();return;
+      }
+    }
     if(zap){
       if(e.repeat)return;
       var step=key===33||e.key==='ChannelUp'?-1:1;
@@ -649,7 +762,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       }
       if (e.repeat) return;
       if (media==='toggle') togglePlay();
-      if (media==='play' && video.paused) { fault=''; play(); }
+      if (media==='play' && video.paused) { cancelAutoNext(false); fault=''; play(); }
       if (media==='pause' && !video.paused) video.pause();
     } else if (key===27 || key===461) {
       if (!e.repeat) {
@@ -703,7 +816,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if(choice&&choice.track===event.track){setSubtitle(null);restoreSubtitles();}
     });
   }
-  video.addEventListener('playing',function () { if(live)clearTimeout(fallbackTimer); started=true;restoreAudio();restoreSubtitles(); display(); showControls(); });
+  video.addEventListener('playing',function () {
+    if(live)clearTimeout(fallbackTimer);
+    cancelAutoNext(false);
+    autoNextCancelled=false;
+    if(video.currentTime<video.duration)seekedToEnd=false;
+    started=true;restoreAudio();restoreSubtitles();display();updateSkipIntro();showControls();
+  });
   video.addEventListener('timeupdate',function () {
     if(live)return;
     if (!closed && started) {
@@ -719,13 +838,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if (!video.paused && !video.seeking && video.currentTime>0 && remaining>0 && remaining<=watchedSeconds) recordWatched();
       if (!completionSent && Date.now()-lastCheckpoint>=5000) savePosition();
     }
-    display();
+    display();updateSkipIntro();
   });
   video.addEventListener('loadedmetadata',function () {
     Array.prototype.forEach.call(video.textTracks||[],discoverSubtitle);
-    loadPosition();restoreAudio();restoreSubtitles();display();
+    loadPosition();restoreAudio();restoreSubtitles();display();updateSkipIntro();
   });
-  video.addEventListener('seeked',function () { if (!closed) savePosition(); });
+  video.addEventListener('seeked',function () { if (!closed) {savePosition();updateSkipIntro();} });
   video.addEventListener('pause',function () { clearTimeout(fallbackTimer); if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
     if(live){failed();return;}
@@ -733,7 +852,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(closed)return;
     savePosition();display();showControls();
     if(video.ended)recordWatched();
-    if(!next.disabled)next.focus();
+    updateSkipIntro();
+    if(!startAutoNext()&&autoNext.hidden&&!next.disabled)next.focus();
   });
   video.addEventListener('error',failed);
   if(live){
@@ -749,12 +869,14 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   backTen.onclick = function () { seek(video.currentTime-10); };
   forwardTen.onclick = function () { seek(video.currentTime+10); };
   languages.onclick = function () { if (menu.hidden) openMenu(); else closeMenu(); };
-  next.onclick = function () {
-    if(next.disabled)return;
-    episodeActions.playNext(nextEntry,function(){return close(true);},function(){
-      if(!closed){fault='Next episode unavailable';display();showControls();}
-    });
+  skipIntro.onclick = function () {
+    if(!skipIntroRange)return;
+    var target=skipIntroRange.end;
+    skipIntroDismissed=true;skipIntro.hidden=true;skipIntroRange=null;
+    seek(target);showControls();toggle.focus();
   };
+  autoNextPlay.onclick = next.onclick = launchNext;
+  autoNextCancel.onclick = function () { autoNextCancelled=true;cancelAutoNext(true); };
   panel.addEventListener('mousemove',showControls);
   window.addEventListener('keydown',onKey,true);
   window.addEventListener('letto-cache-state',updateNext);

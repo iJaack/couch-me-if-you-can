@@ -656,7 +656,7 @@ private struct Browser: View {
         .buttonStyle(.plain)
         .accessibilityLabel(title.name)
         .accessibilityValue(title.metadata + ", " + model.downloads.availability(title))
-        .accessibilityAddTraits(!compact && model.selection[tab] == title ? .isSelected : [])
+        .accessibilityAddTraits(!compact && selected == title ? .isSelected : [])
         .padding(.horizontal, 18)
       }
       if let issue = model.searchError {
@@ -690,7 +690,7 @@ private struct Browser: View {
   }
 
   private func tile(_ title: Title, compact: Bool, landscape: Bool) -> some View {
-    let selected = !compact && model.selection[tab] == title
+    let isSelected = !compact && selected == title
     let progress = model.position(title)
     return Button {
       select(title)
@@ -730,8 +730,8 @@ private struct Browser: View {
           .clipShape(.rect(cornerRadius: 12))
           .overlay {
             RoundedRectangle(cornerRadius: 12).strokeBorder(
-              .white.opacity(selected ? 1 : 0.12),
-              lineWidth: selected ? 2.5 : 0.6)
+              .white.opacity(isSelected ? 1 : 0.12),
+              lineWidth: isSelected ? 2.5 : 0.6)
           }
         if landscape {
           VStack(alignment: .leading, spacing: 2) {
@@ -765,7 +765,7 @@ private struct Browser: View {
       ]
       .compactMap { $0 }.joined(separator: ", ")
     )
-    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 }
 

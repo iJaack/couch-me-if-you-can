@@ -128,6 +128,34 @@ final class TVHubTests: XCTestCase {
   }
 
   @MainActor
+  func testReconcileHomeSelection() {
+    let next = Title(id: "e-1-2-9", name: "Next", status: "Queued", synopsis: "")
+    let old = Title(id: "e-2-1-1", name: "Selected", status: "Queued", synopsis: "")
+    let updated = Title(id: old.id, name: old.name, status: "Ready", synopsis: "")
+    let model = Screening()
+    model.snapshot.shelves.up = [next]
+    model.selection = [.home: old, .discover: old]
+
+    model.reconcileSelection(with: [next, updated])
+    XCTAssertEqual(model.selection[.home]?.status, updated.status)
+
+    model.reconcileSelection(with: [next])
+    XCTAssertNil(model.selection[.home])
+    XCTAssertEqual(model.homeFeature, next)
+    XCTAssertEqual(model.selection[.discover]?.status, updated.status)
+
+    model.selection[.home] = old
+    model.playing = old
+    model.reconcileSelection(with: [next])
+    XCTAssertEqual(model.selection[.home], old)
+
+    model.playing = nil
+    model.showDetail = true
+    model.reconcileSelection(with: [next])
+    XCTAssertEqual(model.selection[.home], old)
+  }
+
+  @MainActor
   func testLocalLibrary() async throws {
     let store = try ModelContainer(
       for: LocalLibrary.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
