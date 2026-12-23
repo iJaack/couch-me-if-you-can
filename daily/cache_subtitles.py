@@ -392,7 +392,8 @@ def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
                     checked.add(code)
                 else:
                     okay = False
-        except (OSError, KeyError, TypeError, ValueError, ImportError):
+        except (OSError, KeyError, TypeError, ValueError, ImportError) as error:
+            print('Cache subtitles error', video.name, type(error).__name__, str(error)[:120], flush=True)
             okay = False
     return okay
 

@@ -1004,13 +1004,16 @@ def detect_audio_language(path, stream_index, duration, interrupted):
 
 
 def prepare(raw, trial, item, codes, interrupted, stage):
+    def reject(reason):
+        print('Cache prepare rejected', item['id'], reason, flush=True)
+        return None
     preferred = item.get('preferred_language')
     film = item['kind'] == 'movie'
     runtime = item.get('runtime')
     video, audio, subtitles, duration = probe(raw)
     tracks = audio_plan(audio, native_language=None if preferred else item.get('original_language'))
     if not video or not tracks or not 240 < duration < 18000:
-        return None
+        return reject('probe')
     if len(tracks) == 1 and tracks[0][1] == 'und':
         detected = detect_audio_language(raw, tracks[0][0]['index'], duration, interrupted)
         if detected:
@@ -1022,13 +1025,13 @@ def prepare(raw, trial, item, codes, interrupted, stage):
                 elif detected in general_allowed:
                     return False
                 else:
-                    return None
+                    return reject(f'detected_lang:{detected}')
             else:
                 allowed = (set(cache_subtitles.PREFERRED_CODES) | {native}) if native else general_allowed
                 if detected in allowed:
                     tracks = [(tracks[0][0], detected)]
                 else:
-                    return None
+                    return reject(f'detected_lang:{detected}')
     # Matroska often omits per-track rates. Count only video packets so
     # large audio tracks cannot make a starved picture look acceptable.
     if not video.get('bit_rate') or video.get('bit_rate') == 'N/A':
@@ -1040,12 +1043,12 @@ def prepare(raw, trial, item, codes, interrupted, stage):
         with sizes.open('rb') as packets:
             total = sum(int(row.split(b',', 1)[0]) for row in packets if row[:1].isdigit())
         if not total:
-            return None
+            return reject('no_video_packets')
         video = dict(video, bit_rate=int(total * 8 / duration))
     if not cache_picture.usable_source(video, audio, duration, raw.stat().st_size):
-        return None
+        return reject('usable_source')
     if film and not matches_movie_runtime(runtime, duration):
-        return None
+        return reject('movie_runtime')
     if preferred:
         tracks = [(track, code) for track, code in tracks if code == preferred]
         if not tracks:
@@ -1055,26 +1058,42 @@ def prepare(raw, trial, item, codes, interrupted, stage):
                   cache_picture.mobile_video_args(video, duration, SOURCE_LIMIT, len(tracks),
                                                   hdr_lut=trial/'pq-linear.cube', source=raw))
     if not video_args:
-        return None
+        return reject('video_args')
     stage('Converting')
     staged = trial/'ready.mp4'
     cmd = [FFMPEG, '-nostdin', '-y', '-v', 'error', '-threads', '2', '-i', str(raw),
            '-map', '0:v:0', *video_args, *mux_audio(tracks),
            '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
     if not run(cmd, interrupted, 1800 if compatible else max(1800, int(duration * 8))):
-        return None
+        return reject('ffmpeg_failed')
     v, a, _, end = probe(staged)
-    if (not v or v['codec_name'] != 'h264' or not a or not abs(end-duration) <= 2
-            or v.get('width', 0) > 1920 or v.get('height', 0) > 1080
-            or v.get('pix_fmt') != 'yuv420p' or cache_picture.frame_rate(v) > 60.01
-            or v.get('color_transfer') in ('smpte2084', 'arib-std-b67')
-            or not abs(float(v.get('duration', end))-duration) <= 2
-            or any(x['codec_name'] != 'aac' or needs_channel_layout_fix(x) for x in a)
-            or [audio_language(x) for x in a] != [lang for _, lang in tracks]
-            or (film and not movie_video_matches(runtime, v, a, end))
-            or not 0 < staged.stat().st_size <= SOURCE_LIMIT
-            or not all(decode_sample(staged, p, interrupted) for p in (5, int(end)-8))):
-        return None
+    if not v or v['codec_name'] != 'h264':
+        return reject('video_codec')
+    if not a:
+        return reject('no_audio')
+    if not abs(end-duration) <= 2:
+        return reject(f'end_duration_diff:{end:.1f}_vs_{duration:.1f}')
+    if v.get('width', 0) > 1920 or v.get('height', 0) > 1080:
+        return reject('dimensions')
+    if v.get('pix_fmt') != 'yuv420p':
+        return reject('pix_fmt')
+    if cache_picture.frame_rate(v) > 60.01:
+        return reject('fps')
+    if v.get('color_transfer') in ('smpte2084', 'arib-std-b67'):
+        return reject('hdr_transfer')
+    if not abs(float(v.get('duration', end))-duration) <= 2:
+        return reject(f"video_duration_diff:{v.get('duration')}_vs_{duration:.1f}")
+    if any(x['codec_name'] != 'aac' or needs_channel_layout_fix(x) for x in a):
+        return reject('audio_codec_or_layout')
+    if [audio_language(x) for x in a] != [lang for _, lang in tracks]:
+        return reject('audio_lang_mismatch')
+    if film and not movie_video_matches(runtime, v, a, end):
+        return reject('movie_match')
+    if not 0 < staged.stat().st_size <= SOURCE_LIMIT:
+        return reject('size_limit')
+    for p in (5, int(end)-8):
+        if not decode_sample(staged, p, interrupted):
+            return reject(f'decode_sample:{p}')
     execute = lambda args: run(args, interrupted, 30)
     verify = cache_subtitles.sync_verifier(FFMPEG, staged, a, end, execute)
     captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, end, execute, verify, codes=codes)
