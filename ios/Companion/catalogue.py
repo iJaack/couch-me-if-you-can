@@ -146,14 +146,15 @@ def search(path, query, kind, page):
 class Trakt:
     """Use the installed daily reader and its normal cross-process refresh lock."""
 
-    def __init__(self, base, api):
+    def __init__(self, base, api, *, alexa=False):
+        self.alexa = alexa
         self.base, self.api = base, api
 
     def fetch(self, path, params):
         try:
             with (self.base / "job.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                get = self.api.reader(pagination=True)
+                get = self.api.reader(pagination=True,alexa=True) if self.alexa else self.api.reader(pagination=True)
             rows, headers = get(path + "?" + urlencode(params))
         except (self.api.Unavailable, http.client.HTTPException, KeyError) as error:
             raise OSError("Trakt unavailable") from error

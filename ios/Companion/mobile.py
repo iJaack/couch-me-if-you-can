@@ -1,5 +1,6 @@
 """Loopback-only TV Hub adapter for Tailscale Serve. Python standard library only."""
 import argparse
+import copy
 import contextlib
 import fcntl
 import hashlib
@@ -150,6 +151,21 @@ def card(data,identity,status="Unavailable"):
 
 
 class Companion:
+    viewer = "jaack"
+
+    def for_viewer(self, viewer):
+        if viewer not in ("jaack", "alexa"):
+            raise ValueError("Invalid viewer")
+        backend = copy.copy(self)
+        backend.viewer = viewer
+        backend.prefix += "profiles/"+viewer+"/"
+        if viewer == "alexa" and self.trakt:
+            backend.trakt = catalogue.Trakt(self.base, self.trakt.api, alexa=True)
+        return backend
+
+    def owns(self, identity):
+        return self.call("state")["items"].get(identity,{}).get("status")=="Ready"
+
     def __init__(self,base,index=None,trakt=None):
         self.base=base
         self.youtube=youtube.YouTube(base)
@@ -174,7 +190,10 @@ class Companion:
         return self.call("event",dict(id=identity,session=session,action=action)).get("ok") is True
 
     def items(self):
-        return read(self.base/"media-cache"/"state.json")["items"]
+        path=self.base/"media-cache"/("alexa-state.json" if self.viewer=="alexa" else "state.json")
+        if self.viewer=="alexa" and not path.exists():
+            return {}
+        return read(path)["items"]
 
     def availability(self,data):
         kind,identity,name=data.get("type"),data.get("trakt"),data.get("name")
@@ -204,10 +223,13 @@ class Companion:
 
     def library(self):
         public=self.call("state")
-        feed=read(self.base/"daily.json")
+        feed=({"up":public.get("upNext",[])} if self.viewer=="alexa" else read(self.base/"daily.json"))
         # TV delivery adds the guide in memory. The persisted daily feed on
         # the Mini only contains the shelves, even after a successful refresh.
         guide_feed=feed
+        if self.viewer=="alexa":
+            with contextlib.suppress(OSError, ValueError):
+                guide_feed={"guide": read(self.base/"daily.json").get("guide", {})}
         if (self.base/"extras.enabled").is_file():
             try:
                 extras=read(self.base/"extras.json")
@@ -242,12 +264,13 @@ class Companion:
         up=[]
         for item in feed.get("up",[])[:40]:
             key="|".join(str(item.get(k) or "") for k in ("slug","season","episode","name"))
-            up.append(row(item,public["up"].get(key,"up-"+digest(key)[:20])))
+            identity = item["id"] if self.viewer=="alexa" else public["up"].get(key,"up-"+digest(key)[:20])
+            up.append(row(item,identity))
         listed=public.get("watchlistShows",[])+public.get("films",[])
         library=[row(i,i["id"]) for i in listed[:100]]
         present={x["id"] for x in up+library}
         ready=[row(items[i],i) for i,v in public["items"].items() if i in items and i not in present
-               and v.get("status")=="Ready"][:80]
+               and v.get("status")=="Ready"]
         rec={}
         groups=[]
         releases=[]
@@ -278,7 +301,19 @@ class Companion:
         if (self.base/'live.enabled').is_file():
             from live_feed import channels
             live = channels(self.base, guide_feed.get('guide', {}))
-        return dict(liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
+        inventory = [row(items[i],i) for i,v in public["items"].items()
+                     if i in items and v.get("status")=="Ready"]
+        streaming = public.get("streaming")
+        if streaming:
+            for field in ("suggestions","charts","popular","additions"):
+                def listing(r):
+                    identity = (r["type"]+"-"+str(r["trakt"]) if r.get("trakt") else "netflix-"+str(r["netflix"]))
+                    return dict(card(r,identity),offers=r["offers"],rank=r.get("rank"),
+                                week=r.get("week"),added=r.get("added"))
+                streaming[field]=[listing(r) for r in streaming[field]]
+        return dict(streaming=streaming,viewer=self.viewer,movies=[i for i in inventory if i["id"].startswith("m-")],
+                    episodes=[i for i in inventory if i["id"].startswith("e-")],
+                    liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
                     capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences","skip-intro"],
                     health=public.get("health"),
@@ -380,19 +415,20 @@ class Mobile(ThreadingHTTPServer):
         self.leases={}
         super().__init__(("127.0.0.1",port),Handler)
 
-    def lease(self,key,identity,session,action):
+    def lease(self,key,identity,session,action,viewer="jaack"):
         if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
             return False
         with LOCK:
             now=time.monotonic()
             self.leases={k:v for k,v in self.leases.items() if v>now}
-            entry=(key,identity,session)
+            entry=(key,identity,session,viewer)
             if action=="start":
                 if sum(k[0]==key for k in self.leases)>=6:
                     return False
             elif entry not in self.leases:
                 return False
-            if not self.backend.event(identity,session,action):
+            backend = self.backend.for_viewer(viewer) if viewer=="alexa" else self.backend
+            if not backend.event(identity,session,action):
                 return False
             if action=="stop":
                 self.leases.pop(entry,None)
@@ -432,17 +468,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
                     continue
                 with contextlib.suppress(OSError):
-                    metadata=(self.server.backend.media/(identity+".mp4")).lstat()
+                    metadata=(self.backend.media/(identity+".mp4")).lstat()
                     if stat.S_ISREG(metadata.st_mode) and metadata.st_size>0:
                         row["bytes"]=metadata.st_size
         return self.reply(200,payload)
 
-    def stream(self,key,identity):
+    def stream(self,key,identity,viewer):
         session=self.headers.get("X-Playback-Session","")
-        entry=(key,identity,session)
+        entry=(key,identity,session,viewer)
         if not MEDIA.fullmatch(identity) or self.server.leases.get(entry,0)<=time.monotonic():
             return self.reply(403)
-        target=self.server.backend.media/(identity+".mp4")
+        if not self.backend.owns(identity):
+            return self.reply(403)
+        target=self.backend.media/(identity+".mp4")
         try:
             fd=os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         except OSError:
@@ -480,6 +518,15 @@ class Handler(BaseHTTPRequestHandler):
         if not access.trusted(self.headers.get("Tailscale-User-Login")):
             return self.reply(403)
         u=urlsplit(self.path)
+        viewer = "jaack"
+        self.backend = self.server.backend
+        if u.path.startswith("/v1/profiles/"):
+            parts = u.path.split("/", 4)
+            if len(parts)!=5 or parts[3] not in ("jaack","alexa") or parts[4]=="pair":
+                return self.reply(404)
+            _, _, _, viewer, route = parts
+            self.backend = self.server.backend.for_viewer(viewer)
+            u = u._replace(path="/v1/"+route)
         data={}
         if self.command=="POST":
             size=int(self.headers.get("Content-Length","0"))
@@ -496,12 +543,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401)
         if self.command=="POST":
             if u.path=="/v1/availability":
-                return self.reply(200,self.server.backend.availability(data))
+                return self.reply(200,self.backend.availability(data))
             if u.path=="/v1/keep":
                 identity=data.get("id")
                 if not isinstance(identity,str) or not MEDIA.fullmatch(identity) or type(data.get("pinned")) is not bool:
                     return self.reply(400)
-                if self.server.backend.keep(identity,data["pinned"]):
+                if self.backend.keep(identity,data["pinned"]):
                     return self.reply(200,dict(pinned=data["pinned"]))
                 return self.reply(409)
             if u.path=="/v1/future-language":
@@ -509,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (not isinstance(identity,str) or not identity.startswith("e-")
                         or not MEDIA.fullmatch(identity) or language not in ("ita","eng","original")):
                     return self.reply(400)
-                saved=self.server.backend.call("event",dict(id=identity,language=language,action="future-language"))
+                saved=self.backend.call("event",dict(id=identity,language=language,action="future-language"))
                 return self.reply(200,dict(language=language)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/track-preference":
                 identity, audio, subtitles = (data.get(key) for key in ("id", "audio", "subtitles"))
@@ -519,31 +566,31 @@ class Handler(BaseHTTPRequestHandler):
                                                   or not re.fullmatch(r"[a-z]{3}|original", audio))
                         or subtitles is not None and subtitles not in ("ita", "eng", "spa", "off")):
                     return self.reply(400)
-                saved = self.server.backend.call("event", dict(
+                saved = self.backend.call("event", dict(
                     id=identity, action="track-preference", audio=audio, subtitles=subtitles))
                 return self.reply(200, dict(ok=True)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/prioritize":
                 identity=data.get("id")
                 if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
                     return self.reply(400)
-                saved=self.server.backend.call("event",dict(id=identity,action="prioritize"))
+                saved=self.backend.call("event",dict(id=identity,action="prioritize"))
                 return self.reply(200,dict(ok=True,prioritized=True)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/youtube":
                 action=data.get("action")
                 if action not in ("start","poll","cancel","disconnect"):
                     return self.reply(400)
-                return self.reply(200,self.server.backend.youtube.command(key,action))
+                return self.reply(200,self.backend.youtube.command(key,action))
             if u.path=="/v1/television":
-                result=self.server.backend.rooms.command(key,data)
+                result=self.backend.rooms.command(key,data)
                 return self.reply(200,result) if result else self.reply(409)
             if u.path=="/v1/trakt":
                 data["source"]="iPhone"
-                return self.reply(200,self.server.backend.call("trakt",data))
+                return self.reply(200,self.backend.call("trakt",data))
             if u.path=="/v1/disconnect":
                 for entry in list(self.server.leases):
                     if entry[0]==key:
                         with contextlib.suppress(OSError):
-                            self.server.lease(*entry,"stop")
+                            self.server.lease(*entry[:3],"stop",entry[3])
                 access.forget(key)
                 return self.reply(200,dict(ok=True))
             if u.path=="/v1/lease":
@@ -551,12 +598,14 @@ class Handler(BaseHTTPRequestHandler):
                 session=data.get("session")
                 if action not in ("start","heartbeat","stop") or not isinstance(session,str) or not re.fullmatch("[a-f0-9-]{32,40}",session):
                     return self.reply(400)
-                if self.server.lease(key,data.get("id"),session,action):
-                    return self.reply(200,dict(ok=True))
                 identity=data.get("id")
+                if action=="start" and isinstance(identity,str) and MEDIA.fullmatch(identity) and not self.backend.owns(identity):
+                    return self.reply(403)
+                if self.server.lease(key,identity,session,action,viewer):
+                    return self.reply(200,dict(ok=True))
                 if action=="start" and isinstance(identity,str) and MEDIA.fullmatch(identity):
                     try:
-                        metadata=(self.server.backend.media/(identity+".mp4")).lstat()
+                        metadata=(self.backend.media/(identity+".mp4")).lstat()
                     except FileNotFoundError:
                         return self.reply(404)
                     except OSError:
@@ -565,16 +614,18 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(404)
                 return self.reply(409)
         elif u.path=="/v1/youtube":
-            return self.reply(200,self.server.backend.youtube.snapshot())
+            return self.reply(200,self.backend.youtube.snapshot())
         elif u.path=="/v1/rooms":
-            return self.reply(200,dict(rooms=self.server.backend.rooms.list()))
+            return self.reply(200,dict(rooms=self.backend.rooms.list()))
         elif u.path=="/v1/captions":
             args=parse_qs(u.query)
             identity=args.get("id",[""])[0]
             code=args.get("language",[""])[0]
             if not MEDIA.fullmatch(identity) or code not in ("ita","eng","spa"):
                 return self.reply(400)
-            media=self.server.backend.media
+            if not self.backend.owns(identity):
+                return self.reply(403)
+            media=self.backend.media
             video=media/(identity+".mp4")
             path=media/(identity+"."+code+".vtt")
             if not stat.S_ISREG(video.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
@@ -585,16 +636,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404)
             return self.reply(200,dict(text=raw.decode()))
         elif u.path.startswith("/v1/media/"):
-            return self.stream(key,u.path[len("/v1/media/"):])
+            return self.stream(key,u.path[len("/v1/media/"):],viewer)
         elif u.path=="/v1/trakt":
-            return self.reply(200,self.server.backend.call("trakt"))
+            return self.reply(200,self.backend.call("trakt"))
         elif u.path=="/v1/library":
-            return self.catalogue(self.server.backend.library())
+            return self.catalogue(self.backend.library())
         elif u.path=="/v1/recommendations":
             kind=parse_qs(u.query).get("type",[""])[0]
             if kind not in ("movie","show"):
                 return self.reply(400)
-            return self.catalogue(dict(titles=self.server.backend.recommendations(kind)))
+            return self.catalogue(dict(titles=self.backend.recommendations(kind)))
         elif u.path=="/v1/search":
             params=parse_qs(u.query,keep_blank_values=True)
             query=" ".join(params.get("q",[""])[0].split())
@@ -605,10 +656,10 @@ class Handler(BaseHTTPRequestHandler):
                 if (not 1<=len(query)<=80 or not re.fullmatch("[1-9][0-9]{0,6}",page)
                     or kind not in ("all","movie","show") or source not in ("all","imdb","trakt")):
                     return self.reply(400)
-                return self.catalogue(self.server.backend.search_page(query,kind,int(page),source))
+                return self.catalogue(self.backend.search_page(query,kind,int(page),source))
             if not 2<=len(query)<=80:
                 return self.reply(400)
-            return self.catalogue(dict(titles=self.server.backend.search(query)))
+            return self.catalogue(dict(titles=self.backend.search(query)))
         self.reply(404)
 
     def dispatch(self):

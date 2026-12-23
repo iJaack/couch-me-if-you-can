@@ -54,7 +54,7 @@ def discovery():
     for path in ['/tv','']:
         try:html=get('https://www.netflix.com/tudum/top10/italy'+path).decode()
         except Exception:continue
-        for part in html.split('"top10":')[1:]:
+        for index,part in enumerate(html.split('"top10":')[1:],1):
             try:
                 meta=parse(part)
                 video=parse(part.split('"top10Video":',1)[1])
@@ -64,7 +64,10 @@ def discovery():
                 name=(video.get('parentShow') or video)['title']
                 if not name or len(name)>85:continue
                 image=re.findall(r'"url":"(https://dnm.nflximg.net/[^"]+?\.jpg[^"]*)"',part.split('"top10Video":')[0])
-                found[key(name)]={'name':name,'netflix':ids[-1],'year':video.get('releaseYear'),'week':meta['weekEndDate'],'img':image[-1] if image else None}
+                rank=meta.get('rank', meta.get('weeklyRank', index))
+                if type(rank) is not int or not 1<=rank<=10:continue
+                kind='show' if path else 'movie'
+                found.setdefault((kind,rank),{'rank':rank,'type':kind,'name':name,'netflix':ids[-1],'year':video.get('releaseYear'),'week':meta['weekEndDate'],'img':image[-1] if image else None})
             except (TypeError,KeyError,ValueError,IndexError):continue
     return list(found.values())
 def images(rows):

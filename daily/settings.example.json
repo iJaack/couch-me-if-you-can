@@ -1,5 +1,7 @@
 {
   "trakt_username": "",
+  "alexa_trakt_username": "",
+  "streaming_services": ["netflix", "prime", "apple", "disney", "max", "now", "rai", "mediaset"],
   "trakt_display_name": "",
   "tv_ssh_target": "",
   "tv_ssh_host_key_alias": ""

@@ -2,6 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import copy
+import datetime as dt
+from zoneinfo import ZoneInfo
 import fcntl
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,9 +58,15 @@ CACHE_GUARD_TEXT = (
 
 
 class Service:
+    viewer = 'jaack'
+    secondary = None
+    streaming_rows = None
+
     def __init__(self, base, config):
         self.base = base
         self.youtube_discovery = Discovery(base)
+        self.services = policy.load(base/'settings.local.json',{}).get(
+            'streaming_services',list(dict.fromkeys(discover.SERVICES.values())))
         self.lan = config['lan']
         self.clients = config['clients']
         self.token = config['token']
@@ -100,6 +109,7 @@ class Service:
         self.youtube_topics = TopicPreferences(self.directory/'youtube-topics.json')
         self.download_rates = cache_media.DownloadRates(self.work/'download-rate')
         self.failed_sources = cache_media.FailedSources(self.directory/'failed-sources.sqlite3')
+        policy.migrate_household(self.directory)
         self.state = policy.State(self.directory/'state.json',self.media,
                                   default_languages=default_langs)
         config = policy.load(base/'stremio-up.json',{})
@@ -127,10 +137,44 @@ class Service:
         self.offers={}
         self._prioritize_cleared={}
         self.activity=trakt_sync.Activity(self)
+        # Keep the existing owner's paths, credentials and scheduled refresh unchanged.
+        other = copy.copy(self)
+        other.viewer = 'alexa'
+        other.state = policy.State(self.directory/'alexa-state.json',self.media,
+                                   default_languages=default_langs)
+        self.state.share_media(other.state)
+        other.offers = {}
+        other.trakt_ok = threading.Event()
+        other.dashboard = cache_dashboard.Dashboard(
+            other.state, other.trakt_ok.is_set, work=self.work,
+            clear_cooldowns=self.failed_sources.clear_cooldowns)
+        other.state._stages = other.dashboard.stages
+        other.activity = trakt_sync.Activity(other, alexa=True)
+        other.condition = threading.Event()
+        other.account_wake = threading.Event()
+        other.sync_guard = threading.Lock()
+        other.home_lock = threading.Lock()
+        other._prioritize_cleared = {}
+        other.details = {}
+        other.search_cache = {}
+        self.secondary = other
+
+    def authorize_media(self, uri):
+        # Caddy forwards the original URI before stripping the viewer prefix.
+        match = re.fullmatch(re.escape(self.prefix) + r'/media/(?:(jaack|alexa)/)?'
+                             r'([em]-[0-9-]+)\.(?:mp4|tv\.mp4|(?:ita|eng|spa)\.vtt)', uri)
+        if not match or not policy.ID.fullmatch(match[2]):
+            return False
+        service = self.secondary if match[1]=='alexa' else self
+        with service.state.lock:
+            return service.state.owns(match[2]) and service.state.ready(match[2])
+
 
     def reader(self):
         with (self.base/'job.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
+            if self.viewer=='alexa':
+                return trakt_api.reader(alexa=True)
             return trakt_api.reader()
 
     def details_for(self, get, path):
@@ -190,7 +234,11 @@ class Service:
             sections = trakt_api.exclusion_sections(get)
             dropped = sections['dropped']
             excluded = sections['progress_watched'].keys() | dropped.keys()
-            feed = policy.load(self.base/'daily.json',{})
+            if self.viewer=='alexa':
+                queue,_ = trakt_api.collect(get,now,allow_empty=True)
+                feed = {'up':queue}
+            else:
+                feed = policy.load(self.base/'daily.json',{})
             episodes,links = policy.episode_selection(
                 feed.get('up',[]), excluded, now, lambda p:self.details_for(get,p))
             seen = set()
@@ -216,7 +264,7 @@ class Service:
                 saved_shows[item['id']] = item
             with self.state.lock:
                 before = self.state.db['items'].copy()
-                active = self.state.live()
+                active = self.state.playing()
                 slow = self.state.slow_episodes()
                 retained = self.state.downloads.keys() & (
                     set(self.state.db['hot']) | set(self.state.db.get('prefetch', []))
@@ -320,6 +368,9 @@ class Service:
         identity,session,action = (data.get(k) for k in ('id','session','action'))
         if not isinstance(identity,str) or not policy.ID.fullmatch(identity):
             return False
+        with self.state.lock:
+            if action not in ('complete','stop','heartbeat') and not self.state.owns(identity):
+                return False
         if action=='future-language':
             return self.state.set_future_language(identity,data.get('language'))
         if action=='track-preference':
@@ -381,7 +432,7 @@ class Service:
                                 if hasattr(self, 'activity'): self.activity.request()
                                 needed=True
                         if check_home or needed:
-                            updated=event_refresh(force=bool(needed))
+                            updated=(event_refresh(force=bool(needed)) if self.viewer=='jaack' else True)
                             self.state.refresh_complete()
                             if needed or updated:self.condition.set()
                         check_home=False
@@ -400,7 +451,12 @@ class Service:
             self.search_cache={k:v for k,v in self.search_cache.items() if asked<v[0]}
             key=query.casefold()
             if key not in self.search_cache:
-                get=self.reader()
+                if self.viewer=='alexa':
+                    # Public search needs an app ID only, never the owner's bearer token.
+                    client = policy.load(self.base/'trakt-session.json',{})['client']
+                    get = lambda path: trakt_api.request(path,client)
+                else:
+                    get=self.reader()
                 rows=get('/search/movie,show?'+urlencode(dict(query=query,limit=15,extended='full,images')))
                 candidates=discover.search_titles(rows)
                 if len(self.search_cache)>=32:self.search_cache.pop(next(iter(self.search_cache)))
@@ -414,7 +470,7 @@ class Service:
             for identity in dict.fromkeys(db['up']+list(db['items'])):
                 item=db['items'][identity]
                 lookup=('movie' if item['kind']=='movie' else 'show',item['trakt'])
-                if lookup not in ready and self.state.ready(identity):
+                if lookup not in ready and self.state.owns(identity) and self.state.ready(identity):
                     ready[lookup]={k:item[k] for k in ('id','season','episode') if k in item}
         return [dict(row,cached=ready.get((row['type'],row['trakt']))) for row in candidates]
 
@@ -429,6 +485,55 @@ class Service:
                 if len(self.offers_cache)>=256:self.offers_cache.pop(next(iter(self.offers_cache)))
                 self.offers_cache[key]=(now+(900 if offers is not None else 60),offers)
         return dict(row,offers=offers)
+
+    def streaming(self):
+        today = dt.datetime.now(ZoneInfo('Europe/Rome')).date()
+        suggestions, popular, additions = [], [], []
+        if self.streaming_rows and self.streaming_rows[0] == today:
+            _,suggestions,popular,additions = self.streaming_rows
+        try:
+            charts = policy.load(self.base/'netflix-italy.json',[])
+        except (ValueError, OSError):
+            charts = []
+        return discover.streaming(self.services, charts if isinstance(charts,list) else [],
+                                  suggestions, popular, additions, today)
+
+    def update_streaming(self):
+        """Availability checks stay off the request and playback paths."""
+        while not self.stop.is_set():
+            try:
+                today = dt.datetime.now(ZoneInfo('Europe/Rome')).date()
+                popular = []
+                for kind in ('movie','show'):
+                    try:
+                        client = policy.load(self.base/'trakt-session.json',{})['client']
+                        rows = trakt_api.request('/'+kind+'s/popular?limit=15&extended=full,images',client)
+                        popular.extend(discover.search_titles([{'type':kind,kind:r} for r in rows]))
+                    except (OSError,ValueError,KeyError,TypeError,AttributeError,trakt_api.Unavailable):
+                        continue
+                try:
+                    additions = policy.load(self.base/'provider-additions-it.json',[])[:30]
+                except (OSError,ValueError,TypeError):
+                    additions = []
+                def checked(rows):
+                    result = []
+                    for row in rows:
+                        if self.stop.is_set():
+                            break
+                        if (isinstance(row,dict) and type(row.get('tmdb')) is int and row['tmdb']>0
+                                and type(row.get('trakt')) is int and row['trakt']>0
+                                and row.get('type') in ('movie','show')):
+                            result.append(self.title_availability(row))
+                    return result
+                popular = checked(popular)
+                additions = checked(additions)
+                for worker in (self,self.secondary):
+                    if worker:
+                        picks = worker.activity.snapshot()['recommendations']
+                        worker.streaming_rows = today, checked(picks), popular, additions
+            except (OSError,ValueError,KeyError,TypeError,trakt_api.Unavailable) as error:
+                print('Streaming listings unavailable', type(error).__name__, flush=True)
+            self.stop.wait(1800 if self.streaming_rows else 300)
 
     def plan(self):
         while not self.stop.is_set():
@@ -481,6 +586,8 @@ class Service:
             print('Cache TV copy deferred', identity, type(error).__name__, flush=True)
 
     def download(self, ports, prefer_movies=False, prioritize_next=True):
+        turn = 0
+        workers = [self, self.secondary] if self.secondary else [self]
         while not self.stop.is_set():
             blend = None
             repair = None
@@ -489,7 +596,14 @@ class Service:
                     return
                 if self.work.is_dir():
                     self.state.check_disk_recovery(self.work)
-                item = self.state.take(prefer_movies) if self.trakt_ok.is_set() else None
+                item = None
+                for _ in workers:
+                    worker = workers[turn]
+                    turn = (turn+1) % len(workers)
+                    if worker.trakt_ok.is_set():
+                        item = worker.state.take(prefer_movies)
+                        if item:
+                            break
                 if not item and self.trakt_ok.is_set():
                     blend = self.take_blend()
                     if not blend:
@@ -506,116 +620,119 @@ class Service:
             if repair:
                 self.upgrade_quality(*repair, ports)
                 continue
-            identity=item['id']
-            language, signature = item.get('preferred_language'),item.get('cache_signature')
-            committed_signature = None
+            worker.download_item(item, ports, prioritize_next)
 
-            def interrupted():
-                return (self.stop.is_set() or not self.trakt_ok.is_set() or
-                        self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
+    def download_item(self, item, ports, prioritize_next):
+        identity=item['id']
+        language, signature = item.get('preferred_language'),item.get('cache_signature')
+        committed_signature = None
 
-            def commit(path,captions,duration,*,reuse=False,fallback=False,code=None):
-                nonlocal committed_signature
-                with self.state.lock:
-                    if self.state.commit(identity,path,prioritize_next,captions,duration,
-                                         language=code if fallback else language,signature=signature,
-                                         fallback_for=language if fallback else None):
-                        committed_signature = self.state.file_signature(identity)
-                        if reuse:
-                            self.state.follow_uhd_remux(identity, signature)
-                        elif self.auto_4k and committed_signature:
-                            # Save before trying the native TV copy. The download reservation
-                            # keeps the background encoder off this title until we finish.
-                            limit = min(cache_media.TV_SOURCE_LIMIT, int(duration * AUTO_UHD_BYTES_PER_SECOND))
-                            self.state.db.setdefault('auto_uhd', {})[identity] = dict(
-                                source=list(committed_signature), max_bytes=limit)
-                            self.state.persist()
-                        self.inspect_wake.set()
-                        return True
-                    return False
+        def interrupted():
+            return (self.stop.is_set() or not self.trakt_ok.is_set() or
+                    self.state.should_stop(identity,prioritize_next,language=language,signature=signature))
 
-            def budget(size):
-                return self.state.download_budget(identity,size,self.work)
+        def commit(path,captions,duration,*,reuse=False,fallback=False,code=None):
+            nonlocal committed_signature
+            with self.state.lock:
+                if self.state.commit(identity,path,prioritize_next,captions,duration,
+                                     language=code if fallback else language,signature=signature,
+                                     fallback_for=language if fallback else None):
+                    committed_signature = self.state.file_signature(identity)
+                    if reuse:
+                        self.state.follow_uhd_remux(identity, signature)
+                    elif self.auto_4k and committed_signature:
+                        # Save before trying the native TV copy. The download reservation
+                        # keeps the background encoder off this title until we finish.
+                        limit = min(cache_media.TV_SOURCE_LIMIT, int(duration * AUTO_UHD_BYTES_PER_SECOND))
+                        self.state.db.setdefault('auto_uhd', {})[identity] = dict(
+                            source=list(committed_signature), max_bytes=limit)
+                        self.state.persist()
+                    self.inspect_wake.set()
+                    return True
+                return False
 
-            retry = 0
-            primary = None
-            fallback_code = False
-            waiting_for_space = False
-            outcome = 'Attempt interrupted'
-            self.dashboard.start(identity)
-            try:
-                print('Cache download',identity,'port',ports[0],flush=True)
-                reused = signature and cache_media.reuse_language(
-                    self.state.file(identity),language,self.work,partial(commit, reuse=True),interrupted,budget)
-                if not reused:
-                    def attempt(target, save):
-                        def target_picture(raw, trial, duration):
-                            self.upgrade_picture(target, raw, trial, duration, committed_signature)
-                        return cache_media.acquire(
-                            target,self.addon,self.work,save,interrupted,budget,ports,self.download_rates,
-                            stage=lambda status: self.dashboard.stage(identity, status),
-                            failures=self.failed_sources,
-                            tv_upgrade=target_picture if self.tv_picture else None,
-                            target_mbps=self.target_mbps if self.tv_picture else None)
+        def budget(size):
+            return self.state.download_budget(identity,size,self.work)
+
+        retry = 0
+        primary = None
+        fallback_code = False
+        waiting_for_space = False
+        outcome = 'Attempt interrupted'
+        self.dashboard.start(identity)
+        try:
+            print('Cache download',identity,'port',ports[0],flush=True)
+            reused = signature and cache_media.reuse_language(
+                self.state.file(identity),language,self.work,partial(commit, reuse=True),interrupted,budget)
+            if not reused:
+                def attempt(target, save):
+                    def target_picture(raw, trial, duration):
+                        self.upgrade_picture(target, raw, trial, duration, committed_signature)
+                    return cache_media.acquire(
+                        target,self.addon,self.work,save,interrupted,budget,ports,self.download_rates,
+                        stage=lambda status: self.dashboard.stage(identity, status),
+                        failures=self.failed_sources,
+                        tv_upgrade=target_picture if self.tv_picture else None,
+                        target_mbps=self.target_mbps if self.tv_picture else None)
+                try:
+                    primary = attempt(item, commit)
+                except cache_media.Unavailable as error:
+                    if not language or signature or item.get('original_audio'):
+                        raise
                     try:
-                        primary = attempt(item, commit)
-                    except cache_media.Unavailable as error:
-                        if not language or signature or item.get('original_audio'):
-                            raise
-                        try:
-                            primary, fallback_code = self.language_fallback(
-                                item, language, attempt, commit, interrupted)
-                        except cache_media.Unavailable:
-                            if isinstance(error, cache_media.UnwantedDub):
-                                raise error
-                            raise
-            except cache_media.Interrupted:
-                pass
-            except cache_media.WaitingForSpace:
-                retry = -900
-                waiting_for_space = self.state.note_space_wait(identity, self.work)
-                outcome = 'Waiting for cache space'
-            except cache_media.EngineBusy:
-                retry = -60
-                outcome = 'Download worker busy'
-            except cache_media.CatalogUnavailable as error:
-                retry = -CATALOG_RETRY
-                outcome = 'Source catalogs did not respond'
-                print('Cache catalogs unreachable',identity,error,flush=True)
-            except Exception as error:
-                source_unavailable = isinstance(error, cache_media.Unavailable)
-                retry = (EPISODE_SOURCE_RETRY if source_unavailable and item['kind'] == 'series'
-                         else DOWNLOAD_FAILURE_RETRY)
-                if source_unavailable and signature:
-                    # The current copy stays playable while the preferred one is missing.
-                    retry = -PREFERRED_UPGRADE_RETRY
-                reason = str(error) if source_unavailable else type(error).__name__
-                if isinstance(error, cache_media.UnwantedDub):
-                    outcome = 'Skipped unwanted dub'
-                elif reason.startswith('No eligible matching source'):
-                    outcome = 'No matching source yet'
-                elif reason.startswith('No complete playable file'):
-                    outcome = 'Retrying slow source'
-                else:
-                    outcome = 'No complete playable source was available'
-                print('Cache source deferred',identity,reason,flush=True)
+                        primary, fallback_code = self.language_fallback(
+                            item, language, attempt, commit, interrupted)
+                    except cache_media.Unavailable:
+                        if isinstance(error, cache_media.UnwantedDub):
+                            raise error
+                        raise
+        except cache_media.Interrupted:
+            pass
+        except cache_media.WaitingForSpace:
+            retry = -900
+            waiting_for_space = self.state.note_space_wait(identity, self.work)
+            outcome = 'Waiting for cache space'
+        except cache_media.EngineBusy:
+            retry = -60
+            outcome = 'Download worker busy'
+        except cache_media.CatalogUnavailable as error:
+            retry = -CATALOG_RETRY
+            outcome = 'Source catalogs did not respond'
+            print('Cache catalogs unreachable',identity,error,flush=True)
+        except Exception as error:
+            source_unavailable = isinstance(error, cache_media.Unavailable)
+            retry = (EPISODE_SOURCE_RETRY if source_unavailable and item['kind'] == 'series'
+                     else DOWNLOAD_FAILURE_RETRY)
+            if source_unavailable and signature:
+                # The current copy stays playable while the preferred one is missing.
+                retry = -PREFERRED_UPGRADE_RETRY
+            reason = str(error) if source_unavailable else type(error).__name__
+            if isinstance(error, cache_media.UnwantedDub):
+                outcome = 'Skipped unwanted dub'
+            elif reason.startswith('No eligible matching source'):
+                outcome = 'No matching source yet'
+            elif reason.startswith('No complete playable file'):
+                outcome = 'Retrying slow source'
             else:
-                outcome = 'Ready to play'
-                print('Cache ready',identity,flush=True)
-                if fallback_code is not False:
-                    # Keep looking for the preferred language later, without
-                    # replacing the playable fallback until that copy is verified.
-                    retry = -PREFERRED_UPGRADE_RETRY
-                    names = {'ita': 'Italian', 'eng': 'English'}
-                    outcome = (f"Ready with {names.get(fallback_code, 'original')} audio; "
-                               f"{names.get(language, language)} not found yet")
-                elif primary and committed_signature:
-                    with self.state.wake:
-                        if not self.state.is_dropped(identity):
-                            self.state.enqueue_blend(identity, primary, committed_signature)
-            finally:
-                self.dashboard.finish(identity,retry,language=language,message=outcome,
-                                      waiting_for_space=waiting_for_space)
+                outcome = 'No complete playable source was available'
+            print('Cache source deferred',identity,reason,flush=True)
+        else:
+            outcome = 'Ready to play'
+            print('Cache ready',identity,flush=True)
+            if fallback_code is not False:
+                # Keep looking for the preferred language later, without
+                # replacing the playable fallback until that copy is verified.
+                retry = -PREFERRED_UPGRADE_RETRY
+                names = {'ita': 'Italian', 'eng': 'English'}
+                outcome = (f"Ready with {names.get(fallback_code, 'original')} audio; "
+                           f"{names.get(language, language)} not found yet")
+            elif primary and committed_signature:
+                with self.state.wake:
+                    if not self.state.is_dropped(identity):
+                        self.state.enqueue_blend(identity, primary, committed_signature)
+        finally:
+            self.dashboard.finish(identity,retry,language=language,message=outcome,
+                                  waiting_for_space=waiting_for_space)
 
     @staticmethod
     def language_fallback(item, language, attempt, commit, interrupted):
@@ -808,7 +925,7 @@ class Service:
                 self.state.wake.notify_all()
 
     def handler(self):
-        service=self
+        root=self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args):
                 return
@@ -832,9 +949,21 @@ class Service:
                         pass
 
             def do_OPTIONS(self):
-                self.reply(204 if self.path.startswith(service.prefix+'/api/') else 404)
+                self.reply(204 if self.path.startswith(root.prefix+'/api/') else 404)
+
+            def scoped(self):
+                prefix = root.prefix+'/api/'
+                for viewer in ('jaack','alexa'):
+                    route = prefix+'profiles/'+viewer+'/'
+                    if self.path.startswith(route):
+                        self.path = prefix+self.path[len(route):]
+                        return root.secondary if viewer=='alexa' else root
+                return root  # Unversioned routes belong to legacy Jaack clients.
 
             def do_GET(self):
+                service = self.scoped()
+                if self.path==root.prefix+'/api/authorize':
+                    return self.reply(204 if root.authorize_media(self.headers.get('X-Forwarded-Uri','')) else 403)
                 if self.path==service.prefix+'/api/state':
                     data=service.state.public(
                         tv_picture=service.tv_picture, upscale=service.upscale,
@@ -842,7 +971,14 @@ class Service:
                         stages=service.dashboard.stages)
                     if hasattr(service, 'activity'):
                         data.setdefault('resume', {}).update(service.activity.shared_resume())
-                    data['feed']=policy.load(service.base/'delivered.json','')
+                    if hasattr(service,'services'):
+                        data['streaming']=service.streaming()
+                    data['viewer']=service.viewer
+                    data['feed']=policy.load(service.base/'delivered.json','') if service.viewer=='jaack' else ''
+                    if service.viewer=='alexa':
+                        with service.state.lock:
+                            data['upNext']=[service.state.db['items'][i] for i in service.state.db['up']
+                                            if i in data['items']]
                     data['corner']=True
                     data['youtubeTopics']=service.youtube_topics.snapshot()
                     subscriptions=policy.load(service.base/'youtube-feed.json',{})
@@ -878,6 +1014,7 @@ class Service:
                     self.reply(404)
 
             def do_POST(self):
+                service = self.scoped()
                 if self.path==service.prefix+'/api/home':
                     service.home()
                     self.reply(200,{'ok':True})
@@ -936,11 +1073,19 @@ class Service:
    remote_ip {clients}
  }}
  handle @allowed {{
-   handle_path {self.prefix}/media/* {{
+   handle {self.prefix}/media/* {{
+     route {{
+     forward_auth 127.0.0.1:19186 {{
+       uri {self.prefix}/api/authorize
+     }}
+     uri strip_prefix {self.prefix}/media
+     uri strip_prefix /jaack
+     uri strip_prefix /alexa
      root * "{self.media}"
      header Cache-Control no-store
      header Access-Control-Allow-Origin *
      file_server
+     }}
    }}
    handle {self.prefix}/api/* {{
      reverse_proxy 127.0.0.1:19186
@@ -1118,9 +1263,13 @@ class Service:
                     threading.Thread(target=self.plan,daemon=True),
                     threading.Thread(target=self.account,daemon=True),
                     threading.Thread(target=self.activity.run,daemon=True)]
+        if self.secondary:
+            for fn in (self.secondary.plan, self.secondary.account, self.secondary.activity.run):
+                background.append(threading.Thread(target=fn,daemon=True))
         for index,ports in enumerate(cache_media.ACTIVE_PORT_PAIRS):
             movies_first = index == len(cache_media.ACTIVE_PORT_PAIRS) - 1
             background.append(threading.Thread(target=self.download,args=(ports,movies_first,True),daemon=True))
+        background.append(threading.Thread(target=self.update_streaming, daemon=True))
         background.append(threading.Thread(target=self.backfill_captions, daemon=True))
         for thread in background:
             thread.start()

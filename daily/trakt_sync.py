@@ -41,6 +41,8 @@ def clean_card(row):
     card = dict(id=key, name=item['title'][:110], type=kind, status='Unavailable',
                 synopsis=(item.get('overview') or '')[:600], trakt=trakt,
                 poster=discover.trakt_art(item, kind, 'poster'))
+    if type(ids.get('tmdb')) is int:
+        card['tmdb'] = ids['tmdb']
     if episode:
         card.update(season=episode['season'], episode=episode['number'])
     if type(item.get('year')) == int:
@@ -123,15 +125,16 @@ def post_action(get, entry):
 
 class Activity:
     """Single writer with a durable inbox, scoped to the verified Trakt user."""
-    def __init__(self, service):
+    def __init__(self, service, *, alexa=False):
+        self.alexa = alexa
         self.service = service
-        self.path = service.directory / 'activity-v1.json'
+        self.path = service.directory / ('alexa-activity-v1.json' if alexa else 'activity-v1.json')
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.db = policy.load(self.path, {})
         self.available = False
         self.requested = True
-        self.expected = setting('trakt_username').casefold()
+        self.expected = (trakt_api.expected_username(True) if self.alexa else setting('trakt_username')).casefold()
         self.owner = hashlib.sha256(self.expected.encode()).hexdigest()[:24] if self.expected else ''
         if self.db.get('owner') != self.owner:
             self.db = {}
@@ -265,7 +268,7 @@ class Activity:
         get = self.service.reader()
         user = get('/users/settings')['user']
         if (not self.expected or user['username'].casefold() != self.expected or
-                setting('trakt_username').casefold() != self.expected):
+                (trakt_api.expected_username(True) if self.alexa else setting('trakt_username')).casefold() != self.expected):
             raise trakt_api.Unavailable('Reconnect the original account')
         identity = (user.get('ids') or {}).get('uuid') or self.expected
         account = hashlib.sha256((self.owner + '/' + identity).encode()).hexdigest()[:32]

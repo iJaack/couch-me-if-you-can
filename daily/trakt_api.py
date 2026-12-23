@@ -18,6 +18,7 @@ def request(path,client,token=None,body=None,*,pagination=False):
     if write and (path not in allowed or not token):raise ValueError('invalid route')
     conn=http.client.HTTPSConnection('auth.trakt.tv' if auth else 'api.trakt.tv',timeout=12,context=ssl.create_default_context())
     headers={'Content-Type':'application/json','User-Agent':'LettoOS/1.0'}
+    if not auth:headers.update({'trakt-api-key':client,'trakt-api-version':'2'})
     if token:headers.update({'Authorization':'Bearer '+token,'trakt-api-key':client,'trakt-api-version':'2'})
     try:
         conn.request('POST' if body is not None else 'GET',path,json.dumps(body) if body is not None else None,headers)
@@ -30,21 +31,29 @@ def request(path,client,token=None,body=None,*,pagination=False):
         return data
     finally:conn.close()
 
-def persist(client,auth):
+def persist(client,auth,*,session=None):
     data=dict(client=client,access=auth['access_token'],refresh=auth['refresh_token'],
               expires=int(auth.get('created_at',time.time()))+int(auth['expires_in']))
     with tempfile.NamedTemporaryFile('w',dir=ROOT,delete=False) as f:
         json.dump(data,f)
-    os.replace(f.name,SESSION)
+    os.replace(f.name,session or SESSION)
     return data
 
-def verify(client,token):
-    username=setting('trakt_username')
+def expected_username(alexa=False):
+    owner = setting('trakt_username')
+    if not alexa:
+        return owner
+    second = setting('alexa_trakt_username')
+    return second if owner and second.casefold() != owner.casefold() else ''
+
+
+def verify(client,token,*,alexa=False):
+    username=expected_username(alexa)
     if not username:raise Unavailable('Configure the expected Trakt username first')
     user=request('/users/settings',client,token)['user']
     if user['username'].casefold()!=username.casefold():raise Unavailable('Unexpected account')
 
-def connect(client):
+def connect(client,*,alexa=False):
     verifier=secrets.token_urlsafe(64)
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     state=secrets.token_urlsafe(32)
@@ -69,15 +78,18 @@ def connect(client):
         while not hasattr(server,'code') and time.monotonic()<end:server.handle_request()
         if not getattr(server,'code',None):raise Unavailable('No approval')
         auth=request('/oauth/token',client,body=dict(grant_type='authorization_code',code=server.code,client_id=client,code_verifier=verifier,redirect_uri=REDIRECT))
-        verify(client,auth['access_token'])
-        persist(client,auth)
+        verify(client,auth['access_token'],alexa=alexa)
+        persist(client,auth,session=ROOT/'alexa-trakt-session.json' if alexa else SESSION)
         print('Trakt authorized')
 
-def reader(*,pagination=False):
-    auth=json.loads(SESSION.read_text())
+def reader(*,pagination=False,alexa=False):
+    session=ROOT/'alexa-trakt-session.json' if alexa else SESSION
+    auth=json.loads(session.read_text())
     client=auth['client']
     if auth['expires']<time.time()+300:
-        auth=persist(client,request('/oauth/token',client,body=dict(grant_type='refresh_token',client_id=client,refresh_token=auth['refresh'],redirect_uri=REDIRECT)))
+        auth=persist(client,request('/oauth/token',client,body=dict(grant_type='refresh_token',client_id=client,refresh_token=auth['refresh'],redirect_uri=REDIRECT)),session=session)
+    if alexa:
+        verify(client,auth['access'],alexa=True)
     if pagination:
         return lambda path:request(path,client,auth['access'],pagination=True)
     return lambda path,body=None:request(path,client,auth['access'],body) if body is not None else request(path,client,auth['access'])
@@ -183,9 +195,9 @@ def rewatch(progress,last,previous):
     if not after:return None
     return dict(season=after[0][0],number=after[0][1])
 
-def collect(get,now,prior=()):
+def collect(get,now,prior=(),*,allow_empty=False):
     events=get('/users/me/history?limit=100')
-    if not isinstance(events,list) or not events:raise Unavailable('Missing watch history')
+    if not isinstance(events,list) or (not events and not allow_empty):raise Unavailable('Missing watch history')
     counts=collections.Counter()
     shows={};played={};repeats=set()
     for event in events:
@@ -258,5 +270,6 @@ def read():
 if __name__=='__main__':
     import sys
     if sys.argv[1:]==['connect']:connect(sys.stdin.readline().strip())
+    elif sys.argv[1:]==['connect','alexa']:connect(sys.stdin.readline().strip(),alexa=True)
     elif sys.argv[1:]==['check']:
         q,h=read();print('Up next',len(q),'history titles',len(h))

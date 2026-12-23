@@ -1,6 +1,6 @@
 # Couch Me If You Can
 
-Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, a shared Watchlist, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
+Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, profile-specific Watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
 
 Start with the [first public preview](https://github.com/iJaack/couch-me-if-you-can/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
@@ -62,11 +62,27 @@ The public packages use their own app IDs, so they can be installed alongside th
 
 ## Watch across devices
 
-The Mini shares one verified Trakt account with the paired iPhone and the TVs. The Library has a Watchlist, dated plays and personal ratings. Downloads stay on the phone. Select the saves to import on the phone or leave them there. Custom lists are outside this integration.
+The TV asks who's watching on a fresh wake. Jaack starts in Home and Alexa in Apps. Switch Profile changes viewer without a new pairing. The phone remembers the viewer after pairing. Each viewer has separate activity, resume positions, cache requests and Trakt linkage. Household members share a remote and pairing credentials. The picker is a preference, not an access PIN. The Library has a Watchlist, dated plays and personal ratings. Downloads stay on the phone. Select the saves to import on the phone or leave them there. Custom lists are outside this integration.
 
 Start a cached movie or episode on one device and resume on another. An interrupted video keeps its position. An episode counts as watched in the last ten seconds of playback and a movie at its natural end. A manual mark adds one play. Removing a play targets just that date, even after a rewatch. In Details, choose a rating from 1 to 10 for the movie, series or individual episode.
 
 Update the cache worker, including `trakt_sync.py`, and the mobile companion together. Keep the existing private settings, pairing records and media cache. The worker stores pending changes and the last confirmed activity in `media-cache/activity-v1.json`. Back up this file alongside `state.json` before an upgrade. For room names in Resume, map known TV client addresses to short display names under `tv_rooms` in the private `settings.local.json`. Unmapped clients appear as TV. If a service goes offline, changes wait for the same account. Review any competing offline positions on the phone before replacing the one on the Mini. Keep pending work during rollback and never replay it against a different account.
+
+### Household upgrade and rollback
+
+1. Stop the worker and companion. Back up the private settings, sessions and cache metadata. Upgrade the worker, its generated Caddy configuration and the companion together before updating clients. Existing unscoped clients and the original files remain assigned to Jaack. The first run copies legacy metadata to `media-cache/before-profiles` and writes `profiles-v1.json` last. Alexa starts empty with separate `alexa-state.json` and `alexa-activity-v1.json`. Both viewers use the same physical files and share one 75 GB budget with a 30 GB free-space floor.
+2. To link Alexa, set a distinct `alexa_trakt_username` in the private settings. From the worker directory run `python3 trakt_api.py connect alexa` with the Trakt client ID on standard input and approve the matching account. Leave `alexa-trakt-session.json` separate. Without a verified account, Alexa cannot sync to Trakt.
+3. Before downgrading, stop both services and run the following from the worker directory. Replace the destination with a new private sibling on the same volume, outside all served folders.
+
+```sh
+python3 -c "from pathlib import Path; from cache_policy import snapshot_for_rollback; snapshot_for_rollback(Path('media-cache'), Path('household-rollback'))"
+```
+
+Check for `complete.json` before starting legacy services. The snapshot keeps current metadata and moves media outside Jaack's inventory out of reach of legacy file serving. Leave separate sessions and profile files intact. Keep the current Jaack files for the downgrade. Restoring the first-run backup would lose later writes. When upgrading again, reconcile any partial snapshot first and restore moved media only where the destination is absent.
+
+### Streaming shelves
+
+Set `streaming_services` as in the example settings to choose enabled services. Suggestions use the viewer's Trakt recommendations. Netflix charts preserve the latest available Italy week and category ranks for up to 14 days. Popular uses Trakt popularity filtered by Italian offers. New Releases needs an optional local `provider-additions-it.json` array of sourced Italian additions. Each entry needs `name`, `type` (movie or show), numeric `trakt` and `tmdb` IDs, a `provider` service code, `added` (YYYY-MM-DD) and a `source` reference. Only recent additions within 30 days with a matching Italian offer qualify. There is no automatic supplier for this file. Missing data leaves the shelf empty.
 
 ## Run the backend tests
 

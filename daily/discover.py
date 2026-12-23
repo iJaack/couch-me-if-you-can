@@ -193,3 +193,56 @@ def fit(data):
         if size<2670000:break
         size-=len(row.pop('jpeg',''))
     return data
+
+
+def streaming(services, charts, suggestions, popular, additions, today):
+    """Build shelves only from confirmed IT offers. A release year is never an addition date."""
+    enabled=list(dict.fromkeys(s for s in services if s in SERVICES.values()))
+    def recent(value, days):
+        try:
+            return 0 <= (today-dt.date.fromisoformat(value)).days <= days
+        except (ValueError,TypeError):
+            return False
+
+    def named(row):
+        return (isinstance(row, dict) and row.get('type') in ('movie','show')
+                and isinstance(row.get('name'),str) and 0 < len(row['name'].strip()) <= 160)
+
+    def unique(rows):
+        result={}
+        for row in rows:
+            if not named(row) or type(row.get('trakt')) is not int or row['trakt'] <= 0:
+                continue
+            identity=(row['type'],row['trakt'])
+            offers=[s for s in row.get('offers') or [] if isinstance(s,str) and s.split(':')[0] in enabled]
+            if offers:
+                card=result.setdefault(identity,dict(row,offers=[]))
+                card['offers']=list(dict.fromkeys(card['offers']+offers))
+        return list(result.values())
+
+    official=[]
+    if 'netflix' in enabled:
+        for kind in ('movie','show'):
+            rows=[r for r in charts if named(r) and r['type']==kind and recent(r.get('week'),14)
+                  and type(r.get('rank')) is int and 1<=r['rank']<=10
+                  and re.fullmatch('[0-9]{7,9}',str(r.get('netflix',''))) and r.get('name')]
+            week=max((r['week'] for r in rows),default=None)
+            seen=set()
+            for row in sorted(rows,key=lambda r:r['rank']):
+                if row['week']==week and row['rank'] not in seen:
+                    seen.add(row['rank'])
+                    official.append(dict(row,offers=['netflix:'+str(row['netflix'])]))
+    # Only the named provider's dated addition counts, even on multi-service titles.
+    releases={}
+    for row in additions:
+        if (not named(row) or not recent(row.get('added'),30)
+                or not isinstance(row.get('source'),str) or not row['source'].strip()):
+            continue
+        for card in unique([row]):
+            card['offers']=[s for s in card['offers'] if s.split(':')[0]==row.get('provider')]
+            if card['offers']:
+                identity=(card['type'],card['trakt'],card['provider'])
+                if identity not in releases or releases[identity]['added'] < card['added']:
+                    releases[identity]=card
+    return dict(services=enabled, charts=official, suggestions=unique(suggestions),
+                popular=unique(popular), additions=sorted(releases.values(),key=lambda r:r['added'],reverse=True))
