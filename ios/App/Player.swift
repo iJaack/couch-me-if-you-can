@@ -28,6 +28,7 @@ struct Player: View {
   }
 
   private var next: Title? { model.nextEpisode(after: title) }
+  private var autoNext: Title? { model.autoNextEpisode(after: title) }
 
   private var currentIntro: IntroRange? {
     model.shelves.all.first { $0.id == title.id }?.intro ?? title.intro
@@ -206,7 +207,7 @@ struct Player: View {
     .onChange(of: stream.ended) {
       if stream.ended {
         guard title.id.hasPrefix("e-"), !autoNextCancelled, !picture.presenting, !showOptions,
-          stream.error == nil, next != nil else { return }
+          stream.error == nil, autoNext != nil else { return }
         autoNextSeconds = 5
         AccessibilityNotification.Announcement("Next episode in 5 seconds").post()
       } else {
@@ -217,14 +218,14 @@ struct Player: View {
     .onChange(of: showOptions) {
       if showOptions { autoNextSeconds = nil }
     }
-    .onChange(of: next?.id) {
-      if next == nil { autoNextSeconds = nil }
+    .onChange(of: autoNext?.id) {
+      if autoNext == nil { autoNextSeconds = nil }
     }
     .task(id: autoNextSeconds != nil) {
       while let remaining = autoNextSeconds {
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
         guard !Task.isCancelled, autoNextSeconds != nil, stream.ended, !autoNextCancelled,
-          !picture.presenting, !showOptions, stream.error == nil, let next
+          !picture.presenting, !showOptions, stream.error == nil, let next = autoNext
         else { autoNextSeconds = nil; return }
         if remaining <= 1 {
           advance(next)
@@ -298,7 +299,7 @@ struct Player: View {
     let paneWidth = panels.width - (panels.vertical?.maxX ?? 0)
     let short = paneHeight < 420 || type.isAccessibilitySize
     let aboveControls: CGFloat = visible && panels.horizontal == nil ? (short ? 92 : 150) : 18
-    if let remaining = autoNextSeconds, let next {
+    if let remaining = autoNextSeconds, let next = autoNext {
       VStack(alignment: .leading, spacing: short ? 6 : 12) {
         Text("Next episode in \(remaining)s")
           .font(.subheadline.monospacedDigit())

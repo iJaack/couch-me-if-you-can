@@ -126,6 +126,25 @@ final class ViewingTests: XCTestCase {
     XCTAssertNotEqual(other.trackKey, current.trackKey)
   }
 
+  func testAutoNextNeverSkipsAnEpisode() {
+    func episode(_ season: Int, _ number: Int) -> Title {
+      Title(id: "e-9-\(season)-\(number)", name: "Show", status: "Ready", synopsis: "",
+        season: season, episodeNumber: number)
+    }
+    let model = Screening(downloads: Downloads(watch: false))
+    model.downloads.update(.wifi)
+    model.route = .home
+    let current = episode(1, 1)
+    model.snapshot.shelves = Shelves()
+    model.snapshot.shelves.up = [current, episode(1, 4)]
+    XCTAssertEqual(model.nextEpisode(after: current)?.id, "e-9-1-4")
+    XCTAssertNil(model.autoNextEpisode(after: current))
+    model.snapshot.shelves.up.append(episode(1, 2))
+    XCTAssertEqual(model.autoNextEpisode(after: current)?.id, "e-9-1-2")
+    model.snapshot.shelves.following = [current.id: episode(2, 1)]
+    XCTAssertEqual(model.autoNextEpisode(after: current)?.id, "e-9-2-1")
+  }
+
   func testClosingPictureClearsPlayerState() {
     let model = Screening(downloads: Downloads(watch: false))
     let movie = Title(id: "m-1", name: "Film", status: "Ready", synopsis: "")
