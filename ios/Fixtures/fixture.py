@@ -33,14 +33,15 @@ class FixtureHandler(Handler):
     def route(self):
         if self.server.backend.live and self.path == "/live-fixture.mp4" and self.command in ("HEAD","GET"):
             session = self.headers.get("X-Playback-Session", "")
-            self.server.leases[("fixture", "m-1", session)] = time.monotonic() + 60
-            return self.stream("fixture", "m-1")
+            self.backend = self.server.backend
+            self.server.leases[("fixture", "m-1", session, "jaack")] = time.monotonic() + 60
+            return self.stream("fixture", "m-1", "jaack")
         return super().route()
 
 
 class DownloadFixture(FixtureHandler):
     """Slow full transfers for interaction tests. Keep streaming ranges fast."""
-    def stream(self,key,identity):
+    def stream(self,key,identity,viewer):
         if identity=="m-8":
             return self.reply(404)
         if identity=="m-6":
@@ -48,7 +49,7 @@ class DownloadFixture(FixtureHandler):
         if identity=="e-5-1-1":
             return self.reply(403)
         if self.command=="HEAD" or self.headers.get("Range"):
-            return super().stream(key,identity)
+            return super().stream(key,identity,viewer)
         original=self.wfile
         class Paced:
             def write(self,chunk):
@@ -60,7 +61,7 @@ class DownloadFixture(FixtureHandler):
         self.wfile=Paced()
         try:
             print("download",identity,flush=True)
-            return super().stream(key,identity)
+            return super().stream(key,identity,viewer)
         finally:
             self.wfile=original
 
@@ -97,6 +98,7 @@ class YouTubeFixture(YouTube):
 
 class Fixture:
     live = False
+    viewer = "jaack"
     def __init__(self,media):
         self.media=media
         def row(index,name,imdb,year,minutes,episode=None,status="Ready",synopsis=""):
@@ -146,6 +148,12 @@ class Fixture:
         self.youtube=YouTube(media)
         self.rooms=FixtureRooms(None)
         self.now=int(time.time())
+    def for_viewer(self, viewer):
+        return self.alexa if viewer == "alexa" else self
+
+    def owns(self, identity):
+        return any(row["id"] == identity and row["status"] == "Ready" for row in self.titles)
+
     def keep(self,identity,desired):
         for row in self.titles:
             if row["id"]==identity:
@@ -170,7 +178,7 @@ class Fixture:
         episode["captions"] = ["ita", "spa"]
         (self.media/(episode["id"]+".spa.vtt")).write_text("WEBVTT\n\n00:00:00.000 --> 00:00:41.000\nEl viaje continúa\n")
     def library(self):
-        result=dict(up=self.titles[:4],library=self.titles[4:8],ready=self.titles[9:],
+        result=dict(viewer=self.viewer,up=self.titles[:4],library=self.titles[4:8],ready=self.titles[9:],
                     discover=[item for _,items in self.groups for item in items],
                     recommendations=[dict(heading=heading,ids=[i["id"] for i in items]) for heading,items in self.groups])
         if self.parity:
@@ -305,6 +313,12 @@ if __name__=="__main__":
             backend.youtube.publish("disconnected")
             backend.rooms=FixtureRooms(None,backend.youtube.snapshot)
         backend.activity(args.trakt)
+        backend.alexa = Fixture(root)
+        backend.alexa.viewer = "alexa"
+        backend.alexa.titles.clear()
+        backend.alexa.groups.clear()
+        backend.alexa.dune.clear()
+        backend.alexa.activity(False)
         backend.index=args.catalogue
         (root/"video.mp4").write_bytes(args.video.read_bytes())
         for title in backend.titles:

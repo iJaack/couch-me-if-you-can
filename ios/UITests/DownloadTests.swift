@@ -31,6 +31,7 @@ import XCTest
         let code = app.textFields["Pairing code"].firstMatch
         code.tap()
         code.typeText("012345ABCDEF\n")
+        tap("Jaack")
       }
       XCTAssertTrue(app.buttons["Connection"].firstMatch.waitForExistence(timeout: 10))
     }

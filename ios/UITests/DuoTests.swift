@@ -33,6 +33,7 @@ final class DuoTests: XCTestCase {
         let code = app.textFields["Pairing code"].firstMatch
         tap(code)
         code.typeText("012345ABCDEF\n")
+        tap(app.buttons["Jaack"])
       }
     }
 
@@ -195,6 +196,7 @@ final class DuoTests: XCTestCase {
         let code = app.textFields["Pairing code"].firstMatch
         tap(code)
         code.typeText("012345ABCDEF\n")
+        tap(app.buttons["Jaack"])
       }
       XCTAssertTrue(app.buttons["Connection"].firstMatch.waitForExistence(timeout: 10))
       XCTAssertEqual(

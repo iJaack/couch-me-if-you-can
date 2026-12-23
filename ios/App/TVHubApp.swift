@@ -236,7 +236,7 @@ private struct Browser: View {
           } else {
             guide
           }
-        } else if tab == .home && current == nil {
+        } else if tab == .home && current == nil && model.shelves.streaming?.services.isEmpty != false {
           ContentUnavailableView {
             Label(model.busy ? "Loading library" : "No titles yet", systemImage: "play.tv")
           } description: {
@@ -244,7 +244,10 @@ private struct Browser: View {
           } actions: {
             Button("Refresh") { Task { await model.refresh() } }.disabled(model.busy).buttonStyle(
               .glass)
-            Button("Connection") { model.showConnection = true }
+            GlassConnectionButton(status: connectionStatus) { model.showConnection = true }
+            #if os(iOS)
+            profileButton
+            #endif
           }
         } else if panels.wide {
           HStack(spacing: panels.gutter) {
@@ -387,7 +390,7 @@ private struct Browser: View {
             compactActions: compactActions, space: space
           )
           .id("feature")
-        } else if tab != .home {
+        } else if tab != .home || compact {
           header(compact: compact, aligned: aligned)
             .frame(minHeight: 50)
             .padding(.horizontal, 18)
@@ -414,13 +417,7 @@ private struct Browser: View {
         }
         #if os(iOS)
         if tab == .home || tab == .library {
-          Button {
-            model.chooseProfile()
-          } label: {
-            Label("Switch Profile · " + model.viewer.capitalized, systemImage: "person.2")
-              .frame(minHeight: 44)
-          }.buttonStyle(.glass).padding(.horizontal, 18)
-            .disabled(model.playing != nil || model.busy)
+          profileButton.padding(.horizontal, 18)
         }
         #endif
         if (tab == .library || tab == .home)
@@ -610,6 +607,18 @@ private struct Browser: View {
     #endif
     .padding(.top, tab == .home ? -lift : aligned ? -bleed.top : 0)
   }
+
+  #if os(iOS)
+    private var profileButton: some View {
+      Button {
+        model.chooseProfile()
+      } label: {
+        Label("Switch Profile · " + model.viewer.capitalized, systemImage: "person.2")
+          .frame(minHeight: 44)
+      }.buttonStyle(.glass)
+        .disabled(model.playing != nil || model.busy)
+    }
+  #endif
 
   private static func headerLift(_ bleed: EdgeInsets) -> CGFloat {
     #if os(iOS)
