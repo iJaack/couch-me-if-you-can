@@ -64,8 +64,11 @@ def discovery():
                 name=(video.get('parentShow') or video)['title']
                 if not name or len(name)>85:continue
                 image=re.findall(r'"url":"(https://dnm.nflximg.net/[^"]+?\.jpg[^"]*)"',part.split('"top10Video":')[0])
-                found[key(name)]={'name':name,'netflix':ids[-1],'year':video.get('releaseYear'),'week':meta['weekEndDate'],'img':image[-1] if image else None}
-            except (TypeError,KeyError,ValueError,IndexError):continue
+                rank=meta.get('rank', meta.get('weeklyRank'))
+                if type(rank) is not int or not 1<=rank<=10:continue
+                kind='show' if path else 'movie'
+                found.setdefault((kind,meta['weekEndDate'],rank),{'rank':rank,'type':kind,'name':name,'netflix':ids[-1],'year':video.get('releaseYear'),'week':meta['weekEndDate'],'img':image[-1] if image else None})
+            except (AttributeError,TypeError,KeyError,ValueError,IndexError):continue
     return list(found.values())
 def images(rows):
     with concurrent.futures.ThreadPoolExecutor(4) as pool:list(pool.map(art,rows))

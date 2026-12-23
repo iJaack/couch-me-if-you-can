@@ -61,11 +61,14 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var captions: [String]?
   var intro: IntroRange?
   var offers: [String]?
+  var rank: Int?
+  var week: String?
+  var added: String?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
     case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, prioritized, stage, captions, offers
-    case detail, intro
+    case detail, intro, rank, week, added
     case originalLanguage = "original_language"
     case episodeNumber = "episode"
     case yearNumber = "year"
@@ -160,7 +163,20 @@ struct SyncedTrackPreference: Codable, Equatable, Sendable {
   var subtitles: String?
 }
 
+struct Streaming: Codable, Sendable {
+  let services: [String]
+  let charts, suggestions, popular, additions: [Title]
+
+  func available(_ titles: [Title], on service: String) -> [Title] {
+    titles.filter { $0.offers?.contains(where: { $0.split(separator: ":").first == service[...] }) == true }
+  }
+}
+
 struct Shelves: Codable, Sendable {
+  var viewer: String?
+  var movies: [Title]?
+  var episodes: [Title]?
+  var streaming: Streaming?
   var up: [Title] = []
   var library: [Title] = []
   var ready: [Title] = []
@@ -195,7 +211,8 @@ struct Shelves: Codable, Sendable {
     return rows
   }
   var all: [Title] {
-    (up + library + ready + discover + (releases ?? [])
+    let inventory = (movies ?? []) + (episodes ?? [])
+    return (up + library + ready + inventory + discover + (releases ?? [])
       + (following?.sorted { $0.key < $1.key }.map(\.value) ?? [])).unique
   }
   var featured: Title? { all.first(where: \.ready) ?? all.first }
@@ -229,6 +246,24 @@ final class LocalLibrary {
 
 @MainActor @Observable
 final class Screening {
+  #if os(iOS)
+  static let viewerKey = "household.viewer"
+  let viewer = UserDefaults.standard.string(forKey: viewerKey) == "alexa" ? "alexa" : "jaack"
+  var choosingProfile = false
+
+  func chooseProfile() {
+    persist()
+    requestID = UUID()
+    downloads.stopTasks()
+    client = nil
+    choosingProfile = true
+    UserDefaults.standard.removeObject(forKey: Self.viewerKey)
+  }
+  #else
+  let viewer = "jaack"
+  var choosingProfile: Bool { false }
+  #endif
+  private let alexaLibrary = URL.applicationSupportDirectory.appending(path: "alexa-library.json")
   var tab = GlassDestination.home
   var librarySection = LibrarySection.watchlist
   var syncingActivity = false
@@ -356,6 +391,10 @@ final class Screening {
     guard let context, client != nil else { return }
     do {
       let bytes = try JSONEncoder().encode(snapshot)
+      if viewer == "alexa" {
+        try bytes.write(to: alexaLibrary, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return
+      }
       if let record {
         record.payload = bytes
       } else {
@@ -374,10 +413,23 @@ final class Screening {
     self.context = context
     do {
       if let pair = try Pairing.current() {
-        client = Companion(pairing: pair)
-        record = try context.fetch(FetchDescriptor<LocalLibrary>()).first
-        if let record {
-          snapshot = (try? JSONDecoder().decode(Snapshot.self, from: record.payload)) ?? Snapshot()
+        #if os(iOS)
+        guard UserDefaults.standard.string(forKey: Self.viewerKey) == viewer else {
+          choosingProfile = true
+          loaded = true
+          return
+        }
+        #endif
+        client = Companion(pairing: pair, viewer: viewer)
+        let bytes: Data?
+        if viewer == "alexa" {
+          bytes = try? Data(contentsOf: alexaLibrary)
+        } else {
+          record = try context.fetch(FetchDescriptor<LocalLibrary>()).first
+          bytes = record?.payload
+        }
+        if let bytes {
+          snapshot = (try? JSONDecoder().decode(Snapshot.self, from: bytes)) ?? Snapshot()
         }
       }
       #if os(macOS)
@@ -405,7 +457,11 @@ final class Screening {
         try? await live.disconnect()
         throw error
       }
+      #if os(iOS)
+      chooseProfile()
+      #else
       client = live
+      #endif
       repairing = false
     } catch {
       busy = false
@@ -631,6 +687,12 @@ final class Screening {
     do { try await client.disconnect() } catch HubError.expired {} catch { localOnly = true }
     do {
       try downloads.erase()
+      #if os(iOS)
+      if FileManager.default.fileExists(atPath: alexaLibrary.path) {
+        try FileManager.default.removeItem(at: alexaLibrary)
+      }
+      UserDefaults.standard.removeObject(forKey: Self.viewerKey)
+      #endif
       try context?.delete(model: LocalLibrary.self)
       try context?.save()
       try Pairing.clear()

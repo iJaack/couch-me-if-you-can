@@ -26,7 +26,7 @@ from cache_media import (
 )
 
 
-CAP = 50_000_000_000
+CAP = 75_000_000_000
 FREE = 30_000_000_000
 DISK_LOW_HEADROOM = 2_000_000_000
 DISK_RECOVERY_HEADROOM = 4_000_000_000
@@ -162,7 +162,65 @@ def next_episode(show, detail, now):
     return item
 
 
+def migrate_household(directory):
+    """Legacy files stay authoritative for Jaack. Publish the marker last."""
+    marker = directory/'profiles-v1.json'
+    if marker.exists():
+        if load(marker, {}) != {'version': 1, 'legacy': 'jaack'}:
+            raise ValueError('Unknown viewer migration')
+        return
+    snapshot = directory/'before-profiles'
+    snapshot.mkdir(mode=0o700, exist_ok=True)
+    for name in ('state.json', 'activity-v1.json'):
+        source = directory/name
+        if source.exists() and not (snapshot/name).exists():
+            save(snapshot/name, load(source, {}))
+    save(marker, {'version': 1, 'legacy': 'jaack'})
+
+
+def snapshot_for_rollback(directory, destination):
+    """Run offline with both workers stopped, before reverting to a single-viewer build."""
+    if load(directory/'profiles-v1.json', {}) != {'version': 1, 'legacy': 'jaack'}:
+        raise ValueError('Missing household migration')
+    if destination.resolve().is_relative_to(directory.resolve()):
+        raise ValueError('Rollback destination must be outside the cache')
+    destination.mkdir(mode=0o700)
+    for name in ('profiles-v1.json', 'state.json', 'activity-v1.json',
+                 'alexa-state.json', 'alexa-activity-v1.json'):
+        path = directory/name
+        if path.exists():
+            save(destination/name, load(path, {}))
+    # Legacy Caddy cannot enforce ownership. Separate all non-owner media before it starts.
+    state = load(destination/'state.json', {})
+    owners = set(state.get('items', {})) - set(state.get('released', []))
+    dropped = set(state.get('dropped_shows', []))
+    media = destination/'media'
+    media.mkdir(mode=0o700)
+    for path in (directory/'media').iterdir():
+        identity = path.name.split('.')[0]
+        if path.is_symlink() or identity not in owners or (
+                identity.startswith('e-') and (not identity.split('-')[1].isdigit()
+                                               or int(identity.split('-')[1]) in dropped)):
+            path.rename(media/path.name)
+    save(destination/'complete.json', {'version': 1})
+
+
 class State:
+    peer = None
+
+    def share_media(self, peer):
+        if self.media != peer.media:
+            raise ValueError('Different media directories')
+        self.peer, peer.peer = peer, self
+        # All writes and space reservations serialize against the same physical files.
+        for key in ('lock', 'wake', 'downloads', 'picture_reservations', 'movie_checks',
+                    'quality_repairs', 'blends'):
+            setattr(peer, key, getattr(self, key))
+
+    def owns(self, identity):
+        return (identity in self.db['items'] and not self.is_dropped(identity)
+                and identity not in self.db.get('released', ()))
+
     def __init__(self, path, media, now=time.time, *, default_languages=DEFAULT_LANGUAGES):
         self.path,self.media,self.now = Path(path),Path(media),now
         self.default_languages = tuple(
@@ -465,8 +523,11 @@ class State:
             return self.movie_checks.get(identity)==(signature,runtime)
         return True
 
-    def live(self):
+    def playing(self):
         return {v['id'] for v in self.db['leases'].values() if v['until']>self.now()}
+
+    def live(self):
+        return self.playing() | (self.peer.playing() if self.peer else set())
 
     def persist(self):
         self.db['leases']={k:v for k,v in self.db['leases'].items() if v['until']>self.now()}
@@ -521,6 +582,11 @@ class State:
             pins = set(self.db['pins'])
             keep=(set(self.db['up']+self.db['films']+self.db['watchlist_shows']
                       +self.db['hot']+self.db['prefetch'])|pins|busy)
+            if self.peer:
+                # A peer's playback protects the blob but cannot grant a new reference.
+                wanted = set(self.db['up'] + self.db['films'] + self.db['watchlist_shows']
+                             + self.db['hot'] + self.db['prefetch']) | pins
+                self.db['released'] = sorted(set(self.db.get('released', ())) - wanted)
             with cache_subtitles.media_lock(self.media):
                 self.evict_dropped(busy)
                 for identity in idle_watched-pins:
@@ -576,6 +642,13 @@ class State:
             self.remove_media(identity)
 
     def remove_media(self, identity):
+        if self.peer:
+            if identity in self.live() or identity in self.downloads:
+                return
+            if identity in self.db['items'] and identity not in self.db.setdefault('released', []):
+                self.db['released'].append(identity)
+            if self.peer.owns(identity):
+                return
         video = self.file(identity)
         if not video.is_symlink() and video.is_file():
             self._planned_removals += 1
@@ -1131,6 +1204,8 @@ class State:
             return True
 
     def quarantine_movie(self, identity, duration):
+        if self.peer and self.peer.owns(identity):
+            return
         directory = self.media.parent/'rejected'
         if directory.is_symlink():
             raise ValueError('Unsafe rejected cache directory')
@@ -1155,7 +1230,7 @@ class State:
         with self.lock:
             if action=='complete':
                 return self.complete(identity,session)
-            if identity not in self.db['items']:
+            if identity not in self.db['items'] or (action in ('pin','start') and not self.owns(identity)):
                 return False
             if action=='pin':
                 if self.is_dropped(identity):
@@ -1322,7 +1397,7 @@ class State:
             stage_map = stages if stages is not None else self._stages
             statuses = {}
             for identity, metadata in self.db['items'].items():
-                if self.is_dropped(identity):
+                if not self.owns(identity):
                     continue
                 status = self.status(identity)
                 item = {'status':status,'pinned':identity in self.db['pins'],
@@ -1348,6 +1423,8 @@ class State:
                 statuses[identity] = item
             films=[]
             for identity in self.db['films']:
+                if not self.owns(identity):
+                    continue
                 item=self.db['items'][identity]
                 provider,_,target=(item.get('offer') or '').partition(':')
                 listed=item.get('aired') and provider in SERVICES.values()
@@ -1375,6 +1452,11 @@ class State:
                                                in self.db.get('future_languages',{}).items()},
                           futureLanguages={show:saved['language'] for show,saved
                                            in self.db.get('future_languages',{}).items()})
+            for name, prefix in (('movies', 'm-'), ('episodes', 'e-')):
+                result[name] = [{k: self.db['items'][i].get(k)
+                                 for k in ('id', 'name', 'art', 'year', 'season', 'episode')}
+                                for i, info in statuses.items()
+                                if i.startswith(prefix) and info['status']=='Ready']
             if work is not None:
                 result['health'] = self.health(work, trakt_ok=trakt_ok)
             return result
@@ -1396,7 +1478,8 @@ class State:
                 if not signature:
                     outputs += 1
                 elif (key in self.blends or key in self.quality_repairs
-                      or self.replacement(key,signature,self.future_language(key))):
+                      or self.replacement(key,signature,self.future_language(key))
+                      or (self.peer and self.peer.replacement(key,signature,self.peer.future_language(key)))):
                     growth += max(0,SOURCE_LIMIT-signature[1])
             growth += sum(size for key, size in self.picture_reservations.items()
                           if not picture or key != identity)
@@ -1410,6 +1493,8 @@ class State:
                     return False
                 # Make room for a primary only by retiring known, idle TV copies.
                 protected = self.live() | self.downloads.keys() | set(self.db['pins'])
+                if self.peer:
+                    protected.update(self.peer.db['pins'])
                 candidates = {key: row['file'][1] for key, row in self.db.get('pictures', {}).items()
                               if key not in protected
                               and self.signature(self.picture_file(key)) == tuple(row['file'])}

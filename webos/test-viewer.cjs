@@ -120,6 +120,8 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
 async function verifyPlaybackPrompts(page, nextEntry) {
   const panel = page.locator('#lettoLocalPlayer')
   const video = panel.locator('video')
+  const remainingTime = panel.getByRole('timer', { includeHidden: true })
+  const scrubber = panel.getByRole('slider', { includeHidden: true })
   const skip = panel.locator('.playerSkipIntro')
   const card = panel.locator('.playerAutoNext')
   const kick = card.locator('.playerAutoNextKicker')
@@ -143,7 +145,7 @@ async function verifyPlaybackPrompts(page, nextEntry) {
     el.paused = el.ended = true
     el.dispatchEvent(new Event('ended'))
   })
-  const seek = seconds => panel.locator('input').evaluate((input, target) => {
+  const seek = seconds => scrubber.evaluate((input, target) => {
     input.value = target
     input.dispatchEvent(new Event('input'))
   }, seconds)
@@ -156,16 +158,23 @@ async function verifyPlaybackPrompts(page, nextEntry) {
     file => document.querySelector('#lettoLocalPlayer video')?.src.endsWith(file),
     '/' + nextEntry.id + '.mp4')
 
+  assert.equal(await remainingTime.getAttribute('aria-label'), 'Time remaining')
+  assert.equal(await remainingTime.textContent(), '–')
   await configureMedia()
+  assert.equal(await remainingTime.textContent(), '−1:39')
+  assert.equal(await scrubber.getAttribute('max'), '100')
   await page.clock.runFor(3600)
   assert.equal(await panel.evaluate(el => el.classList.contains('playerPlaying')), true)
   await tick(7)
+  assert.equal(await panel.locator('.playerPosition').textContent(), '0:07')
+  assert.equal(await remainingTime.textContent(), '−1:33')
   assert.equal(await skip.isVisible(), true)
   await panel.locator('.playerSkipIntro:focus').waitFor()
   await page.keyboard.press('Escape')
   assert.equal(await panel.isVisible(), true)
   assert.equal(await skip.isVisible(), false)
   await seek(30)
+  assert.equal(await remainingTime.textContent(), '−1:10')
   await tick(30)
   await seek(7)
   await tick(7)
@@ -177,6 +186,7 @@ async function verifyPlaybackPrompts(page, nextEntry) {
   await tick(90)
   assert.equal(await card.isVisible(), false, 'Credits finish without an overlay')
   await finish()
+  assert.equal(await remainingTime.textContent(), '0:00')
   assert.equal(await kick.textContent(), 'Next episode in 5s')
   assert.equal(await card.locator('h3').textContent(), 'S2 E10 · Episode Title')
   await panel.locator('.playerAutoNextPlay:focus').waitFor()
@@ -298,12 +308,105 @@ async function verifyDefaultUpNext(browser, app, dockFirst) {
   }
 }
 
+async function verifyProfiles(browser, app) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
+  let release
+  const delayed = new Promise(resolve => { release = resolve })
+  try {
+    page.setDefaultTimeout(4500)
+    await page.addInitScript(() => {
+      window.webOSSystem = { launchParams: sessionStorage.getItem('shortcut') || '{"lettoWake":"first"}' }
+      localStorage.setItem('letto.completed.v1', JSON.stringify({ owner: 'e-12-2-9' }))
+    })
+    let alexaState = false
+    const alexaEvents = []
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url())
+      const send = json => route.fulfill({ json, headers: { 'Access-Control-Allow-Origin': '*' } })
+      if (url.href.startsWith(cache + '/api/')) {
+        const alexa = url.href.includes('/profiles/alexa/')
+        if (url.pathname.endsWith('/event') && alexa) alexaEvents.push(route.request().postData())
+        if (!url.pathname.endsWith('/state')) return send({ok:true})
+        if (alexa) {
+          alexaState = true
+          await delayed
+          return send({viewer:'alexa',items:{},up:{},pins:[],films:[{id:film,name:'Late Alexa'}]})
+        }
+        return send({viewer:'jaack', items:{}, up:{}, films:[], pins:[], streaming:{
+          services:['netflix','prime'], suggestions:[
+            {type:'movie',name:'Two offers',trakt:456,offers:['netflix:80183187','prime']},
+            {type:'show',name:'Suggested series',trakt:876,offers:['prime']}],
+          charts:[{name:'Chart film',type:'movie',netflix:'80183187',week:'2026-12-20',rank:4,offers:['netflix:80183187']}],
+          popular:[{name:'Popular series',type:'show',trakt:888,offers:['prime','netflix']}],
+          additions:[{name:'Recent film',type:'movie',trakt:123,offers:['prime'],added:'2026-12-18'}],
+        }})
+      }
+      if (url.origin !== origin) return route.abort()
+      if (url.pathname === '/daily.json') return send({
+        date:'2026-12-22', upSource:'trakt', cacheBase:cache,
+        up:[{name:'Owner episode',slug:'georgie-mandy-s-first-marriage',season:2,episode:9}],
+        picks:[{name:'Owner pick',netflix:'80183187'}],
+      })
+      return route.fulfill({path:path.join(app,url.pathname)})
+    })
+    await page.goto(origin + '/index.html')
+    const press = key => page.keyboard.press(key)
+    await page.locator('.pair .active').filter({hasText:'Jaack'}).waitFor()
+    await press('ArrowRight')
+    await press('Enter')
+    await page.locator('[data-mode="apps"] .dock .active').filter({hasText:'Home'}).waitFor()
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch',{detail:{lettoShortcut:true}})))
+    assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), 'Home')
+    await press('Enter')
+    await page.locator('[data-mode="cinema"]').waitFor()
+    await page.waitForFunction(() => window.lettoCache.enabled())
+    assert.equal(await page.getByText('Owner episode').count(),0)
+    assert.equal(await page.getByText('Owner pick').count(),0)
+    await page.getByText('Switch Profile').click()
+    await press('Enter')
+    await page.locator('.hero h1').filter({hasText:'Owner episode'}).waitFor()
+    await page.locator('.showCard').filter({hasText:'Chart film'}).waitFor({state:'attached'})
+    assert.ok(alexaState)
+    release()
+    await page.waitForTimeout(100)
+    assert.deepEqual(alexaEvents,[])
+    assert.equal(await page.getByText('Late Alexa').count(),0)
+    const headings = () => page.locator('.heading').allTextContents()
+    assert.deepEqual((await headings()).slice(0,5),['Up next','Suggested Movies','Suggested TV Shows','Streaming service','Top 10 Movies'])
+    const choose = name => page.locator('.showCard').filter({hasText:name}).first().evaluate(node => node.click())
+    assert.ok((await headings()).includes('Popular TV Shows'))
+    await choose('Two offers')
+    assert.deepEqual(await page.locator('.viewerDialog button').allTextContents(),['Netflix','Prime Video','Close'])
+    await press('Escape')
+    await page.locator('#rail3 .showCard').nth(1).evaluate(node => node.click())
+    assert.ok((await headings()).includes('Popular TV Shows'))
+    assert.ok((await headings()).includes('New Releases'))
+    assert.ok(!(await headings()).includes('Top 10 Movies'))
+    await page.locator('#rail3 .heading').evaluate(node => node.click())
+    await page.locator('#rail3 .showCard:focus').waitFor()
+    await page.evaluate(() => sessionStorage.setItem('shortcut', '{"lettoShortcut":true}'))
+    await page.reload()
+    await page.locator('#rail3 .showCard:focus').waitFor()
+    assert.ok((await headings()).includes('Popular TV Shows'))
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent('webOSRelaunch',{detail:{lettoWake:'second'}})))
+    await page.locator('.pair .active').waitFor()
+    assert.deepEqual(errors,[])
+    console.log('Viewer isolation, wake, shortcut, stale responses, offers and service shelves passed.')
+  } finally {
+    release()
+    await page.context().close()
+  }
+}
+
 async function main() {
   assert.ok(process.argv[2], 'Pass the staged webOS Home app directory')
-  const browser = await chromium.launch({ channel: process.env.TV_TEST_CHROMIUM_CHANNEL })
+  const browser = await chromium.launch({ channel: process.env.TV_TEST_CHROMIUM_CHANNEL, executablePath: process.env.TVHUB_CHROMIUM })
   try {
     const app = path.resolve(process.argv[2])
     const next = { id: 'e-12-2-10', name: 'Example', season: 2, episode: 10, episodeTitle: 'Episode Title' }
+    await verifyProfiles(browser, app)
     await verifyViewer(browser, app, null)
     await verifyViewer(browser, app, { ...next, status: 'Queued' })
     await verifyViewer(browser, app, { ...next, status: 'Ready' })

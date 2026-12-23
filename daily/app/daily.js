@@ -225,16 +225,17 @@ window.upNext = function (base, live) {
     req.onerror=function(){if(onError)onError();};
     try{req.open('GET','daily.json?v='+Date.now(),true);req.send();}catch(ignore){if(onError)onError();}
   }
-  function library(){
+  function library(inLibrary){
     if(pending){saved=pending;pending=null;}
     var cache=window.lettoCache;
     cache.configure(saved&&saved.cacheBase);
-    var up=[],rest=(saved?saved.picks:base).slice(),tv=live.slice(),used={};
+    var owner=cache.profile()==='jaack';
+    var up=[],rest=owner?(saved?saved.picks:base).slice():[],tv=live.slice(),used={};
     var premieres=cache.cards('watchlistShows','Watchlist',providers);
     var films=cache.cards('films','Watchlist',providers);
     var offline=cache.cards('pins','Keep offline',providers);
     var progress=cache.progress();
-    (saved?saved.up:[]).forEach(function(t){
+    (owner?(saved?saved.up:[]):cache.cards('upNext','Up next',providers)).forEach(function(t){
       if(premieres.some(function(premiere){return premiere.slug===t.slug;}))return;
       t.up=true;up.push(t);
     });
@@ -262,7 +263,10 @@ window.upNext = function (base, live) {
       });
       if(!alreadyHere){list.push(withProgress(t));used[':'+t.name.toLowerCase()]=true;}
     });
-    if(saved)saved.related.forEach(append);
+    var inventory=cache.cards('movies','Movies',providers).concat(cache.cards('episodes','Episodes',providers)).map(withProgress);
+    if(inLibrary)list=list.concat(inventory);
+    else inventory.forEach(function(t){if(t.progress&&!list.some(function(item){return cache.cardId(item)===t.cacheId;}))list.push(t);});
+    if(saved&&owner)saved.related.forEach(append);
     while(rest.length||tv.length){
       if(rest.length)append(rest.shift());
       if(tv.length)append(tv.shift());
@@ -270,5 +274,51 @@ window.upNext = function (base, live) {
     }
     return list;
   }
-  return {load:load,library:library,searchCard:searchCard,liveChannels:liveChannels};
+  function streaming(selected){
+    var data=window.lettoCache.streaming(),rows=[];
+    if(!data||!data.services.length)return rows;
+    if(data.services.indexOf(selected)<0)selected=data.services[0];
+    function available(r){return r.offers.some(function(o){return o.split(':')[0]===selected;});}
+    function add(r,collection){
+      var t=searchCard(r);
+      if(!t&&r.netflix)t=title(r,providers['provider-netflix']);
+      if(!t)return;
+      t.collection=collection;t.art=t.poster;
+      t.options=[];
+      r.offers.forEach(function(o){
+        var bits=o.split(':'),p=providers['provider-'+bits[0]];
+        if(p)t.options.push({app:p[1],source:p[0],name:t.name,params:offerTarget(bits[0],bits[1],r.type)});
+      });
+      if(!t.options.length)return;
+      Object.assign(t,t.options[0]);
+      t.description=t.options.map(function(o){return o.source;}).join(' · ');
+      if(r.rank){t.activityBadge='#'+r.rank;t.episode='Italy · Week of '+r.week;}
+      else if(r.added)t.episode='Added '+r.added;
+      else if(collection.indexOf('Popular')===0)t.episode='Trakt popularity · Italy availability';
+      rows.push(t);
+    }
+    function categories(items,label){
+      ['movie','show'].forEach(function(kind){
+        items.filter(function(r){return r.type===kind;}).slice(0,10).forEach(function(r){
+          add(r,label+(kind==='movie'?' Movies':' TV Shows'));
+        });
+      });
+    }
+    categories(data.suggestions,'Suggested');
+    var releases=data.additions.filter(available),charts=data.charts.filter(available);
+    var popular=data.popular.filter(available).filter(function(r){
+      return !charts.some(function(chart){return chart.type===r.type;});
+    });
+    data.services.forEach(function(service){
+      var p=providers['provider-'+service];
+      if(p)rows.push({collection:'Streaming service',name:p[0],source:'Select service',serviceChoice:service,
+        badge:service===selected?'Selected':'',color:'#214761',description:service!==selected?'Select '+p[0]:
+          [charts.length||popular.length?'':'Chart and popularity unavailable.',releases.length?'':'No verified new releases.'].join(' ')});
+    });
+    categories(charts,'Top 10');
+    categories(popular,'Popular');
+    releases.forEach(function(r){add(r,'New Releases');});
+    return rows;
+  }
+  return {streaming:streaming,load:load,library:library,searchCard:searchCard,liveChannels:liveChannels};
 };

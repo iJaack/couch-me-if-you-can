@@ -59,11 +59,26 @@ window.lettoCache = (function () {
   function address(value) {
     return typeof value==='string' && /^http:\/\/(?:10\.[0-9.]+|192\.168\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+):19187\/[a-f0-9]{48}$/.test(value);
   }
-  function request(method,path,data,done) {
+  var profile='jaack',epoch=0;
+  function selectProfile(name){
+    profile=name;
+    var suffix=name==='jaack'?'':'.'+name;
+    epoch++;generation++;
+    endpoint='';view=null;polling=opening=reachable=false;
+    pending={};pendingCheckpoints={};sending={};release={};sendingCheckpoint={};sendingSeed={};
+    receiptKey='letto.completed.v1'+suffix;
+    checkpointKey='letto.checkpoints.v1'+suffix;
+    try{pending=JSON.parse(localStorage.getItem(receiptKey))||{};}catch(ignore){}
+    try{pendingCheckpoints=JSON.parse(localStorage.getItem(checkpointKey))||{};}catch(ignore){}
+    window.lettoTrakt.selectProfile(suffix);
+  }
+  function request(method,path,data,callback) {
+    var stamp=epoch;
+    function done(reply){if(stamp===epoch)callback(reply);}
     if (!endpoint) { done(null); return; }
     var xhr=new XMLHttpRequest();
     try {
-      xhr.open(method,endpoint+'/api/'+path,true);
+      xhr.open(method,endpoint+'/api/'+(profile==='jaack'?'':'profiles/'+profile+'/')+path,true);
       xhr.timeout=/^(search|youtube\/for-you)\?/.test(path)?45000:1800;
       xhr.onload=function() {
         var parsed=null;
@@ -84,7 +99,7 @@ window.lettoCache = (function () {
     request('GET','state',null,function(data){
       if(stamp!==generation)return;
       polling=false;
-      reachable=!!(data&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
+      reachable=!!(data&&(data.viewer===profile||(!data.viewer&&profile==='jaack'))&&data.items&&data.up&&Array.isArray(data.films)&&Array.isArray(data.pins));
       if(reachable){
         view=data;
         if(Object.prototype.hasOwnProperty.call(data,'youtubeTopics')){
@@ -228,7 +243,7 @@ window.lettoCache = (function () {
     if (!data || data.status!=='Ready') { fallback(); return; }
     var session=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-play';
     opening=true;
-    var media=endpoint+'/media/'+data.id+'.mp4';
+    var media=endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.mp4';
     var shared=!!view.resume, step=0;
     var source='TV';
     request('POST','event',{id:data.id,session:session,action:'start',sharedResume:shared,tvPicture:true,
@@ -264,13 +279,13 @@ window.lettoCache = (function () {
       }
       // Play the Mini's checked 4K or HDR TV copy when it has one, with the ordinary file as fallback.
       var picture=/^(uhd|hdr|upscaled)$/.test(reply.picture||'');
-      window.openLettoLocalPlayer(item.name,picture?endpoint+'/media/'+data.id+'.tv.mp4':media,function(replaced){
+      window.openLettoLocalPlayer(item.name,picture?endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.tv.mp4':media,function(replaced){
         clearInterval(heartbeat);
         if(pending[session])release[session]=true;
         else event(data.id,'stop',null,session);
         if(!replaced&&onExit)onExit();
       },fallback,data.subtitles.map(function(code){
-        return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
+        return {code:code,url:endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.'+code+'.vtt'};
       }),data.id,{
         resume:reply.resume, future:future, originalLanguage:data.originalLanguage,
         trackPreference:view.trackPreferences&&view.trackPreferences[showKey],
@@ -346,7 +361,8 @@ window.lettoCache = (function () {
     return started;
   }
   setInterval(refresh,15000);
-  return {configure:configure,refresh:refresh,info:info,pin:pin,prioritize:prioritize,health:health,play:play,cards:cards,
+  return {selectProfile:selectProfile,profile:function(){return profile;},
+    streaming:function(){return reachable&&view&&view.streaming;},configure:configure,refresh:refresh,info:info,pin:pin,prioritize:prioritize,health:health,play:play,cards:cards,
     cardId:cardId,progress:progress,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
     youtubeTopics:youtubeTopics,saveYoutubeTopics:saveYoutubeTopics,

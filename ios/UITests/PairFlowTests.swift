@@ -89,6 +89,37 @@ final class PairFlowTests: XCTestCase {
       capture("panel-manual")
     }
 
+    func testChooseProfileAfterPairing() {
+      continueAfterFailure = false
+      app.launchEnvironment["TVHUB_TEST_PATH"] = "wifi"
+      app.launch()
+      if app.buttons["Connection"].firstMatch.waitForExistence(timeout: 2) {
+        disconnectFixture()
+      }
+      tap(app.buttons["Enter manually"])
+      let address = app.textFields.firstMatch
+      tap(address)
+      address.typeText(local + "\n")
+      let code = app.textFields["Pairing code"].firstMatch
+      tap(code)
+      code.typeText(sample + "\n")
+      XCTAssertTrue(app.buttons["Jaack"].waitForExistence(timeout: 8))
+      tap(app.buttons["Alexa"])
+      connected()
+
+      let switchProfile = app.buttons.matching(
+        NSPredicate(format: "label CONTAINS %@", "Switch Profile · Alexa")
+      ).firstMatch
+      tap(switchProfile)
+      tap(app.buttons["Jaack"])
+      connected()
+      app.terminate()
+      app.launch()
+      connected()
+      XCTAssertFalse(app.buttons["Jaack"].exists)
+      disconnectFixture()
+    }
+
     func testPairFlow() throws {
       continueAfterFailure = false
       guard #available(iOS 27.1, *), XCUIDevice.shared.hinge != nil else {
@@ -131,6 +162,7 @@ final class PairFlowTests: XCTestCase {
       capture("retry")
       XCTAssertTrue(app.buttons["Cancel"].isHittable)
       tap(app.buttons["Try again"])
+      tap(app.buttons["Jaack"])
       connected()
       app.terminate()
       app.launchEnvironment.removeValue(forKey: "TVHUB_DNS_ONCE")
@@ -153,6 +185,7 @@ final class PairFlowTests: XCTestCase {
       XCTAssertEqual(address.value as? String, local)
       tap(code)
       code.typeText(sample + "\n")
+      tap(app.buttons["Alexa"])
       connected()
       disconnectFixture()
     }

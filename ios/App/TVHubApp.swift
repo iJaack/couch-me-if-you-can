@@ -57,6 +57,20 @@ struct RootView: View {
     Group {
       if !model.loaded {
         ProgressView()
+      } else if model.choosingProfile {
+        #if os(iOS)
+        VStack(spacing: 24) {
+          Text("Who’s watching?").font(.largeTitle.bold())
+          ForEach(["Jaack", "Alexa"], id: \.self) { name in
+            Button {
+              UserDefaults.standard.set(name.lowercased(), forKey: Screening.viewerKey)
+              model = Screening()
+            } label: {
+              Label(name, systemImage: "person.crop.circle").frame(minWidth: 180, minHeight: 52)
+            }.buttonStyle(.glass)
+          }
+        }
+        #endif
       } else if model.client == nil || model.repairing {
         PairView()
           .safeAreaInset(edge: .bottom) {
@@ -102,7 +116,7 @@ struct RootView: View {
     .environment(model)
     .preferredColorScheme(.dark)
     .tint(.white)
-    .task { await model.restore(using: context) }
+    .task(id: ObjectIdentifier(model)) { await model.restore(using: context) }
     .task(id: phase) {
       while phase == .active && !Task.isCancelled {
         let delay = model.route == .disconnected || model.syncStatus == nil ? 30 : 6
@@ -159,6 +173,7 @@ struct Panels {
 private struct Browser: View {
   let tab: GlassDestination
   @Environment(Screening.self) private var model
+  @State private var service = "netflix"
   @State private var shelfID: String?
   @State private var inlineDetails = false
   @FocusState private var searching: Bool
@@ -221,7 +236,7 @@ private struct Browser: View {
           } else {
             guide
           }
-        } else if tab == .home && current == nil {
+        } else if tab == .home && current == nil && model.shelves.streaming?.services.isEmpty != false {
           ContentUnavailableView {
             Label(model.busy ? "Loading library" : "No titles yet", systemImage: "play.tv")
           } description: {
@@ -229,7 +244,10 @@ private struct Browser: View {
           } actions: {
             Button("Refresh") { Task { await model.refresh() } }.disabled(model.busy).buttonStyle(
               .glass)
-            Button("Connection") { model.showConnection = true }
+            GlassConnectionButton(status: connectionStatus) { model.showConnection = true }
+            #if os(iOS)
+            profileButton
+            #endif
           }
         } else if panels.wide {
           HStack(spacing: panels.gutter) {
@@ -372,7 +390,7 @@ private struct Browser: View {
             compactActions: compactActions, space: space
           )
           .id("feature")
-        } else if tab != .home {
+        } else if tab != .home || compact {
           header(compact: compact, aligned: aligned)
             .frame(minHeight: 50)
             .padding(.horizontal, 18)
@@ -381,6 +399,27 @@ private struct Browser: View {
         if tab == .home && !model.shelves.up.isEmpty {
           shelf("Up Next", titles: model.shelves.up.unique, compact: compact)
         }
+        if tab == .home {
+          if !model.continuing.isEmpty {
+            shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)
+          }
+          if let data = model.shelves.streaming, !data.services.isEmpty {
+            streamingShelves(data, compact: compact)
+          }
+        }
+        if tab == .library {
+          if let movies = model.shelves.movies, !movies.isEmpty {
+            shelf("Movies", titles: movies, compact: compact)
+          }
+          if let episodes = model.shelves.episodes, !episodes.isEmpty {
+            shelf("Episodes", titles: episodes, compact: compact)
+          }
+        }
+        #if os(iOS)
+        if tab == .home || tab == .library {
+          profileButton.padding(.horizontal, 18)
+        }
+        #endif
         if (tab == .library || tab == .home)
           && model.shelves.capabilities?.contains("guide") == true
         {
@@ -471,9 +510,6 @@ private struct Browser: View {
           }.padding(.horizontal, 18)
         }
         if tab == .home {
-          if !model.continuing.isEmpty {
-            shelf("Continue Watching", titles: model.continuing, landscape: true, compact: compact)
-          }
           if let releases = model.shelves.releases, !releases.isEmpty {
             shelf("New episodes", titles: releases.unique, compact: compact)
           }
@@ -572,6 +608,18 @@ private struct Browser: View {
     .padding(.top, tab == .home ? -lift : aligned ? -bleed.top : 0)
   }
 
+  #if os(iOS)
+    private var profileButton: some View {
+      Button {
+        model.chooseProfile()
+      } label: {
+        Label("Switch Profile · " + model.viewer.capitalized, systemImage: "person.2")
+          .frame(minHeight: 44)
+      }.buttonStyle(.glass)
+        .disabled(model.playing != nil || model.busy)
+    }
+  #endif
+
   private static func headerLift(_ bleed: EdgeInsets) -> CGFloat {
     #if os(iOS)
     guard #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone,
@@ -581,6 +629,43 @@ private struct Browser: View {
     #else
     return 0
     #endif
+  }
+
+  @ViewBuilder private func streamingShelves(_ data: Streaming, compact: Bool) -> some View {
+    let selected = data.services.contains(service) ? service : data.services[0]
+    let charts = data.available(data.charts, on: selected)
+    let popular = data.available(data.popular, on: selected)
+    let releases = data.available(data.additions, on: selected)
+    let names = ["netflix": "Netflix", "prime": "Prime Video", "disney": "Disney+",
+                 "apple": "Apple TV", "max": "HBO Max", "now": "NOW", "rai": "RaiPlay",
+                 "mediaset": "Mediaset Infinity"]
+    ForEach([SearchKind.movie, .show], id: \.self) { kind in
+      let suggestions = data.suggestions.filter { $0.category == kind }
+      if !suggestions.isEmpty {
+        shelf(kind == .movie ? "Suggested Movies" : "Suggested TV Shows",
+              titles: suggestions, compact: compact)
+      }
+    }
+    Picker("Streaming service", selection: Binding(get: { selected }, set: { service = $0 })) {
+      ForEach(data.services, id: \.self) { key in Text(names[key] ?? key).tag(key) }
+    }.pickerStyle(.menu).buttonStyle(.glass).padding(.horizontal, 18)
+    ForEach([SearchKind.movie, .show], id: \.self) { kind in
+      let ranked = charts.filter { $0.category == kind }
+      let official = !ranked.isEmpty
+      let titles = Array((official ? ranked : popular.filter { $0.category == kind }).prefix(10))
+      let label = (official ? "Top 10 " : "Popular ") + (kind == .movie ? "Movies" : "TV Shows")
+      if titles.isEmpty {
+        Text(label + " unavailable").foregroundStyle(.secondary).padding(.horizontal, 18)
+      } else {
+        let source = official ? "Italy · " + (titles.first?.week ?? "") : "Trakt · Available in Italy"
+        shelf(label + " · " + source, titles: titles, compact: compact)
+      }
+    }
+    if releases.isEmpty {
+      Text("No verified new releases").foregroundStyle(.secondary).padding(.horizontal, 18)
+    } else {
+      shelf("New Releases", titles: releases, compact: compact)
+    }
   }
 
   private func shelf(_ heading: String, titles: [Title], landscape: Bool = false, compact: Bool)
@@ -733,6 +818,13 @@ private struct Browser: View {
               .white.opacity(isSelected ? 1 : 0.12),
               lineWidth: isSelected ? 2.5 : 0.6)
           }
+        if let rank = title.rank {
+          Text("#\(rank) · " + title.name).font(.caption.bold()).lineLimit(2)
+        } else if let added = title.added {
+          Text("Added " + added).font(.caption)
+        } else if title.offers != nil && title.poster == nil {
+          Text(title.name).font(.caption.bold()).lineLimit(2)
+        }
         if landscape {
           VStack(alignment: .leading, spacing: 2) {
             Text(title.name).font(.subheadline.bold())

@@ -71,7 +71,11 @@ def make(activity_only=False):
         save('daily.json',data)
         save('progress.json',progress)
         return data
-    fresh=[r for r in discovery() if eligible(r['name']) and key(r['name']) not in {key(t[0]) for t in shows}]
+    charts=discovery()
+    if charts:
+        # Keep the original country chart independent of personal exclusions and reranking.
+        save('netflix-italy.json',[{k:v for k,v in row.items() if k!='img'} for row in charts])
+    fresh=[r for r in charts if eligible(r['name']) and key(r['name']) not in {key(t[0]) for t in shows}]
     if not fresh:
         fresh=[r.copy() for r in previous_feed.get('picks',[]) if 'netflix' in r and eligible(r['name'])]
     pool=[{'name':s[0],'fixed':i} for i,s in enumerate(shows) if eligible(s[0])]

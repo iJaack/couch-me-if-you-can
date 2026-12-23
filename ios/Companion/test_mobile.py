@@ -13,6 +13,12 @@ class Backend:
     def __init__(self,media):
         self.media=media
         self.events=[]
+    def owns(self,identity):
+        return True
+
+    def for_viewer(self,viewer):
+        return self if viewer=="jaack" else self.secondary
+
     def call(self,path,payload=None):
         self.events.append((path,payload))
         return {"account":"test"} if payload is None else {"ok":True}
@@ -246,6 +252,56 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(self.stream()[0],404)
         for value in ("bytes=4-1","bytes=1-2,3-4","items=0-1","bytes=-0","bytes=-"):
             self.assertIsNone(span(value,100))
+
+    def test_empty_secondary_profile_does_not_inherit_owner_feed_or_cache(self):
+        store(self.root/"lan-cache.json",{"token":"private"})
+        store(self.root/"daily.json",dict(up=[dict(name="Owner")],collections=[dict(cards=[dict(name="Private")])]))
+        (self.root/"media-cache").mkdir()
+        store(self.root/"media-cache/state.json",dict(items={"m-1":dict(name="Owner")}))
+        backend=Companion(self.root).for_viewer("alexa")
+        self.assertEqual(backend.prefix,"/private/api/profiles/alexa/")
+        backend.call=lambda path: dict(items={},up={})
+        data=backend.library()
+        for field in ("up","discover","ready","movies","episodes","library"):
+            self.assertEqual(data[field],[])
+        self.assertEqual(data["viewer"],"alexa")
+
+    def test_only_legacy_owner_can_accept_a_response_without_viewer(self):
+        store(self.root/"lan-cache.json",{"token":"private"})
+        owner=Companion(self.root)
+        guest=owner.for_viewer("alexa")
+        with patch("mobile.HTTPConnection") as conn:
+            reply=conn.return_value.getresponse.return_value
+            reply.status=200
+            reply.read.return_value=b'{"items":{}}'
+            self.assertTrue(owner.call("state") is not None)
+            with self.assertRaises(OSError):
+                guest.call("state")
+            reply.read.return_value=b'{"viewer":"alexa","items":{}}'
+            self.assertEqual(guest.call("state")["viewer"], "alexa")
+            with self.assertRaises(OSError):
+                owner.call("state")
+
+    def test_profile_leases_captions_and_outbox_are_isolated(self):
+        self.pair()
+        self.backend.secondary=Backend(self.root)
+        self.backend.secondary.owns=lambda _:False
+        self.assertEqual(self.lease("start"),200)
+        headers={"X-Playback-Session":self.session}
+        self.assertEqual(self.send("profiles/alexa/media/m-1",headers=headers)[0],403)
+        self.assertEqual(self.send("profiles/alexa/captions?id=m-1&language=ita")[0],403)
+        payload=dict(id="m-1",session=self.session,action="start")
+        self.assertEqual(self.send("profiles/alexa/lease",payload)[0],403)
+        self.assertEqual(self.send("profiles/unknown/trakt")[0],404)
+        self.assertEqual(self.send("profiles/alexa/trakt",{"op":"rate"})[0],200)
+        self.assertEqual(self.backend.secondary.events[0][0],"trakt")
+        self.assertEqual(len(self.backend.events),1)
+        self.backend.secondary.owns=lambda _:True
+        self.assertEqual(self.send("profiles/alexa/lease",payload)[0],200)
+        self.assertEqual(self.send("profiles/alexa/media/m-1",headers=headers)[0],200)
+        self.backend.secondary.owns=lambda _:False
+        self.assertEqual(self.send("profiles/alexa/media/m-1",headers=headers)[0],403)
+        self.assertEqual(self.stream()[0],206)
 
     def test_shelf_adaptation(self):
         f=self.root

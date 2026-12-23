@@ -1,20 +1,20 @@
 window.lettoResume = (function () {
   'use strict';
-  var prefix='letto.resume.v1.';
+  function prefix(){return 'letto.resume.v1.'+(window.lettoCache&&window.lettoCache.profile()==='alexa'?'alexa.':'');}
   function read(id) {
     if(!id)return null;
     try {
-      var saved=JSON.parse(localStorage.getItem(prefix+id));
+      var saved=JSON.parse(localStorage.getItem(prefix()+id));
       if(saved&&Number.isFinite(saved.position)&&Number.isFinite(saved.duration)&&
           saved.position>0&&saved.position<saved.duration)return saved;
     }catch(ignore){}
     return null;
   }
   function clear(id) {
-    try {localStorage.removeItem(prefix+id);}catch(ignore){}
+    try {localStorage.removeItem(prefix()+id);}catch(ignore){}
   }
   function save(id,position,duration,name) {
-    try {localStorage.setItem(prefix+id,JSON.stringify({position:position,duration:duration,name:name,updatedAt:Date.now()}));}
+    try {localStorage.setItem(prefix()+id,JSON.stringify({position:position,duration:duration,name:name,updatedAt:Date.now()}));}
     catch(ignore){}
   }
   return {read:read,clear:clear,save:save};
@@ -26,6 +26,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var previousFocus = document.activeElement;
   var panel = document.createElement('section');
   panel.id = 'lettoLocalPlayer';
+  panel.closeForProfile=close;
   panel.setAttribute('aria-label', live?'Live playback':'Local playback');
   panel.innerHTML =
     '<video playsinline></video><div class="playerShade"></div>' +
@@ -33,7 +34,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     '<div class="playerCaption" hidden></div>' +
     '<div class="playerControls"><h2></h2><div class="playerTimeline">' +
     '<span class="playerPosition">0:00</span><input type="range" min="0" max="0" step="1" value="0" aria-label="Playback position">' +
-    '<span class="playerDuration">0:00</span></div><div class="playerActions">' +
+    '<span class="playerRemaining" role="timer" aria-label="Time remaining">–</span></div><div class="playerActions">' +
     '<button type="button" class="playerBackTen" aria-label="Back 10 seconds">' + window.lettoIcon('backTen') + '</button>' +
     '<button type="button" class="playerPlay" aria-label="Pause"><span class="pauseIcon">' + window.lettoIcon('pause') +
     '</span><span class="playIcon">' + window.lettoIcon('play') + '</span></button>' +
@@ -82,7 +83,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var status = panel.querySelector('.playerStatus');
   var scrubber = panel.querySelector('input');
   var position = panel.querySelector('.playerPosition');
-  var duration = panel.querySelector('.playerDuration');
+  var remainingTime = panel.querySelector('.playerRemaining');
   var tracks = [];
   var choice = null;
   var started = false, closed = false, fault = '', hideTimer;
@@ -210,7 +211,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   var tracksKey = episodeIdentity ? episodeIdentity[1] : movieIdentity ? cacheId : '';
   var preferences = {}, restoredAudio = false;
   if(tracksKey){
-    tracksKey='letto.tracks.v1.'+tracksKey;
+    tracksKey='letto.tracks.v1.'+(window.lettoCache&&window.lettoCache.profile()==='alexa'?'alexa.':'')+tracksKey;
     try {preferences=JSON.parse(localStorage.getItem(tracksKey))||{};} catch(ignore){}
     if(typeof preferences!=='object'||Array.isArray(preferences))preferences={};
   }
@@ -281,7 +282,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   function display() {
     var length = isFinite(video.duration) ? video.duration : 0;
     position.textContent = time(video.currentTime);
-    duration.textContent = time(length);
+    var secondsLeft = Math.max(0, Math.ceil(length - video.currentTime));
+    remainingTime.textContent = length > 0 ? (secondsLeft ? '−' : '') + time(secondsLeft) : '–';
     scrubber.max = length;
     scrubber.value = video.currentTime;
     scrubber.style.setProperty('--played',(length ? 100*video.currentTime/length : 0)+'%');
