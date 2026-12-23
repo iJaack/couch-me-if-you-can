@@ -6,6 +6,16 @@ import XCTest
 @testable import TVHub
 
 final class TVHubTests: XCTestCase {
+  func testViewerMediaRoutes() throws {
+    let pairing = Pairing(origin: URL(string: "https://mini.example")!, token: "test")
+    let title = Title(id: "m-42", name: "Film", status: "Ready", synopsis: "")
+    for (viewer, path) in [("jaack", "/v1/media/m-42"), ("alexa", "/v1/profiles/alexa/media/m-42")] {
+      let request = try Companion(pairing: pairing, viewer: viewer).mediaRequest(
+        title, session: "test", cellular: false)
+      XCTAssertEqual(request.url?.path, path)
+    }
+  }
+
   func testLetteringOnPoster() {
     let small = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.03)
     let wordmark = CGRect(x: 0.12, y: 0.14, width: 0.76, height: 0.12)

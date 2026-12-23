@@ -194,6 +194,8 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 
 struct Companion: Sendable {
   let pairing: Pairing
+  var viewer = "jaack"
+  private var api: String { viewer == "jaack" ? "v1" : "v1/profiles/alexa" }
   private static let http = session()
   private static let libraryHTTP = session(resourceTimeout: 25)
 
@@ -292,7 +294,7 @@ struct Companion: Sendable {
     _ path: String, query: [URLQueryItem] = [],
     body: [String: Any]? = nil, traffic: Traffic = .regular
   ) async throws -> Value {
-    var url = pairing.origin.appending(path: "v1/\(path)")
+    var url = pairing.origin.appending(path: "\(api)/\(path)")
     if !query.isEmpty {
       var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
       components.queryItems = query
@@ -449,7 +451,7 @@ struct Companion: Sendable {
     guard start >= 0, end >= start, end - start < 1_048_576,
       id.range(of: #"^[me]-[0-9-]+$"#, options: .regularExpression) != nil
     else { throw HubError.invalid }
-    var req = URLRequest(url: pairing.origin.appending(path: "v1/media/\(id)"))
+    var req = URLRequest(url: pairing.origin.appending(path: "\(api)/media/\(id)"))
     req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
     req.setValue(session, forHTTPHeaderField: "X-Playback-Session")
     let (data, response) = try await send(req)
@@ -507,7 +509,7 @@ extension Companion {
 
   func mediaRequest(_ title: Title, session: String, cellular: Bool) throws -> URLRequest {
     guard title.ready, title.hasMediaID else { throw HubError.invalid }
-    var request = URLRequest(url: pairing.origin.appending(path: "v1/media/\(title.id)"))
+    var request = URLRequest(url: pairing.origin.appending(path: "\(api)/media/\(title.id)"))
     request.allowsCellularAccess = cellular
     request.allowsExpensiveNetworkAccess = cellular
     request.allowsConstrainedNetworkAccess = cellular

@@ -103,8 +103,8 @@ final class Downloads {
   }
 
   func attach(_ companion: Companion) {
-    if client?.pairing == companion.pairing { return }
-    let sameMini = client?.pairing.origin == companion.pairing.origin
+    if client?.pairing == companion.pairing && client?.viewer == companion.viewer { return }
+    let sameMini = client?.pairing.origin == companion.pairing.origin && client?.viewer == companion.viewer
     stopTasks()
     client = companion
     if sameMini {
@@ -114,7 +114,8 @@ final class Downloads {
       }
       return
     }
-    let disk = OfflineStore(base: base, origin: companion.pairing.origin)
+    let origin = companion.pairing.origin
+    let disk = OfflineStore(base: base, origin: companion.viewer == "jaack" ? origin : origin.appending(path: "alexa"))
     store = disk
     files = [:]
     jobs = [:]
@@ -137,7 +138,7 @@ final class Downloads {
     } catch { storageError = .storage }
   }
 
-  private func stopTasks() {
+  func stopTasks() {
     for task in tasks.values { task.cancel() }
     tasks.removeAll()
   }
@@ -145,6 +146,11 @@ final class Downloads {
   func erase() throws {
     stopTasks()
     try store?.clear()
+    if let client {
+      let origin = client.pairing.origin
+      let other = client.viewer == "jaack" ? origin.appending(path: "alexa") : origin
+      try OfflineStore(base: base, origin: other).clear()
+    }
     jobs = [:]
     files = [:]
     sizes = [:]
