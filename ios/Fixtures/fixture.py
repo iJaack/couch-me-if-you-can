@@ -161,6 +161,7 @@ class Fixture:
                 row.update(pinned=False,captions=["ita"])
         self.titles[1].update(trakt=2,episodeTitle="Hello, Ms. Cobel")
         self.titles.append(dict(self.titles[1],id="e-2-2-2",episode=2,episodeTitle="Goodbye, Mrs. Selvig",runtime=47))
+        self.titles[1]["intro"] = {"start": 5.0, "end": 18.0}
         (self.media/"m-1.ita.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:41.000\nIl viaggio continua\n")
         for row in self.titles:
             if row.get("captions") and row["id"]!="m-1":
@@ -173,7 +174,7 @@ class Fixture:
                     discover=[item for _,items in self.groups for item in items],
                     recommendations=[dict(heading=heading,ids=[i["id"] for i in items]) for heading,items in self.groups])
         if self.parity:
-            result.update(capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences"],
+            result.update(capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences","skip-intro"],
                           trackPreferences=self.tracks,
                           releases=[self.titles[-1]],following={"e-2-2-1":self.titles[-1]},
                           guide=[dict(id="channel-1",name="Rai 1",number=1,program="Il viaggio",

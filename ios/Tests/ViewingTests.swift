@@ -5,6 +5,70 @@ import XCTest
 
 @MainActor
 final class ViewingTests: XCTestCase {
+  func testIntroRangeAndTitlePersistence() throws {
+    let intro = IntroRange(start: 5, end: 18)
+    XCTAssertTrue(intro.contains(5, duration: 22))
+    XCTAssertTrue(intro.contains(17.49, duration: 22))
+    XCTAssertFalse(intro.contains(4.99, duration: 22))
+    XCTAssertFalse(intro.contains(17.5, duration: 22))
+    XCTAssertFalse(intro.contains(10, duration: 21.99))
+    XCTAssertFalse(intro.contains(.nan, duration: 22))
+    XCTAssertFalse(intro.contains(10, duration: .infinity))
+    XCTAssertFalse(IntroRange(start: -1, end: 18).contains(10, duration: 22))
+    XCTAssertFalse(IntroRange(start: 5, end: 9).contains(6, duration: 22))
+    XCTAssertFalse(IntroRange(start: 5, end: .nan).contains(6, duration: 22))
+
+    var episode = Title(id: "e-1-2-3", name: "Series", status: "Ready", synopsis: "")
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    XCTAssertNil(try decoder.decode(Title.self, from: encoder.encode(episode)).intro)
+    episode.intro = intro
+    XCTAssertEqual(try decoder.decode(Title.self, from: encoder.encode(episode)).intro, intro)
+  }
+
+  func testSkipPreservesPlaybackIntentAndHonorsGuards() {
+    let playback = Playback()
+    playback.duration = 90
+    playback.seconds = 5
+    playback.skip(to: 18)
+    XCTAssertEqual(playback.seconds, 5)
+    playback.loading = false
+    playback.scrubbing = true
+    playback.skip(to: 18)
+    XCTAssertEqual(playback.seconds, 5)
+    playback.scrubbing = false
+    playback.failure = .damaged
+    playback.skip(to: 18)
+    XCTAssertEqual(playback.seconds, 5)
+    playback.failure = nil
+    playback.playing = false
+    playback.skip(to: 18)
+    XCTAssertEqual(playback.seconds, 18)
+    XCTAssertFalse(playback.playing)
+    XCTAssertFalse(playback.ended)
+  }
+
+  func testOnlyNaturalEndMarksPlaybackEndedAndReplayResetsIt() {
+    let playback = Playback()
+    playback.duration = 90
+    playback.loading = false
+    playback.finishPlayback()
+    XCTAssertEqual(playback.seconds, 90)
+    XCTAssertTrue(playback.ended)
+    XCTAssertFalse(playback.playing)
+
+    playback.setPlaying(true)
+    XCTAssertEqual(playback.seconds, 0)
+    XCTAssertFalse(playback.ended)
+
+    playback.seek(1)
+    playback.finishPlayback()
+    XCTAssertFalse(playback.ended)
+    playback.seek(0.9)
+    playback.finishPlayback()
+    XCTAssertTrue(playback.ended)
+  }
+
   func testLiveChannelDecodesFixtureAndResolvesGuide() throws {
     let payload = Data("""
       {"id":"live.fixture","name":"Fixture News","number":"5","logo":null,"quality":"720p",
@@ -122,6 +186,40 @@ final class ViewingTests: XCTestCase {
       await runner.value
     }
 
+    func testNaturalEndNotificationStillWorksAfterReplay() async throws {
+      let model = Screening(downloads: Downloads(watch: false))
+      model.downloads.update(.wifi)
+      model.client = Companion(
+        pairing: try await Companion.pair(address: "http://127.0.0.1:19190", code: "012345ABCDEF"))
+      await model.refresh()
+      let title = try XCTUnwrap(model.shelves.up.first { $0.id == "e-2-2-1" })
+      let playback = Playback()
+      let runner = Task { await playback.run(title, model: model) }
+      defer { runner.cancel() }
+      for _ in 0..<90 where playback.loading {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertNil(playback.error)
+      let duration = playback.duration
+      guard duration > 2 else { XCTFail("Fixture did not load"); return }
+
+      playback.seek(1)
+      try await Task.sleep(for: .milliseconds(750))
+      XCTAssertFalse(playback.ended)
+
+      for _ in 0..<2 {
+        playback.seek((duration - 0.8) / duration)
+        playback.setPlaying(true)
+        for _ in 0..<50 where !playback.ended {
+          try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(playback.ended)
+        XCTAssertFalse(playback.playing)
+      }
+      runner.cancel()
+      await runner.value
+    }
+
     func testFixtureControlsAndTracks() async throws {
       let model = Screening(downloads: Downloads(watch: false))
       model.downloads.update(.wifi)
@@ -137,6 +235,8 @@ final class ViewingTests: XCTestCase {
       }
       XCTAssertEqual(model.shelves.guide?.first?.number, 1)
       let first = try XCTUnwrap(model.shelves.up.first(where: { $0.id == "e-2-2-1" }))
+      XCTAssertEqual(first.intro, IntroRange(start: 5, end: 18))
+      XCTAssertTrue(model.shelves.capabilities?.contains("skip-intro") == true)
       XCTAssertEqual(model.nextEpisode(after: first)?.id, "e-2-2-2")
       let services = try await client.providers(first)
       XCTAssertEqual(services.map(\.id), ["netflix", "prime", "apple"])

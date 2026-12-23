@@ -20,6 +20,17 @@ struct CatalogueQuery: Equatable, Sendable {
   }
 }
 
+struct IntroRange: Codable, Hashable, Sendable {
+  let start: Double
+  let end: Double
+
+  func contains(_ seconds: Double, duration: Double) -> Bool {
+    start.isFinite && end.isFinite && seconds.isFinite && duration.isFinite && duration > 0
+      && start >= 0 && end - start >= 5 && end <= duration - 4
+      && seconds >= start && seconds < end - 0.5
+  }
+}
+
 struct Title: Codable, Hashable, Identifiable, Sendable {
   let id: String
   let name: String
@@ -48,12 +59,13 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var detail: String?
   var originalLanguage: String?
   var captions: [String]?
+  var intro: IntroRange?
   var offers: [String]?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
     case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, prioritized, stage, captions, offers
-    case detail
+    case detail, intro
     case originalLanguage = "original_language"
     case episodeNumber = "episode"
     case yearNumber = "year"
@@ -445,6 +457,17 @@ final class Screening {
       return
     }
     await syncActivity()
+  }
+
+  func refreshFollowingQuietly() async {
+    guard let client, !busy, !repairing, downloads.path != .offline else { return }
+    guard var fresh = try? await client.library(), !Task.isCancelled,
+      !busy, !repairing, downloads.path != .offline, client.pairing == self.client?.pairing
+    else { return }
+    fresh.personalized = shelves.personalized
+    snapshot.shelves = fresh
+    snapshot.updated = Date()
+    persist()
   }
 
   func reconcileSelection(with cards: [Title]) {

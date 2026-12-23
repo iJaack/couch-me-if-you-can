@@ -162,3 +162,48 @@
 .liveChannelList button[aria-current] { background: #f4f6f8; color: #111; }
 .liveChannelList small { display: block; font-size: 22px; }
 .liveListOpen .playerControls { left: 35%; }
+
+#lettoLocalPlayer .playerSkipIntro {
+  position: absolute;
+  right: 4.7%;
+  bottom: 34%;
+  z-index: 2;
+  border-radius: 999px;
+  padding: 16px 34px;
+  font-size: 32px;
+  font-weight: 600;
+  background: #14171de0;
+  border: 2px solid #ffffff55;
+}
+#lettoLocalPlayer.playerPlaying .playerSkipIntro { bottom: 8%; }
+.playerAutoNext {
+  position: absolute;
+  right: 4.7%;
+  bottom: 34%;
+  z-index: 3;
+  width: 560px;
+  padding: 28px 30px;
+  border: 1px solid #ffffff35;
+  border-radius: 28px;
+  background: #14171deb;
+}
+@supports (backdrop-filter: blur(12px)) {
+  .playerAutoNext { backdrop-filter: blur(12px); }
+}
+.playerAutoNextKicker {
+  margin: 0 0 8px;
+  font-size: 26px;
+  color: #c6d3db;
+  font-variant-numeric: tabular-nums;
+}
+.playerAutoNextTitle { margin: 0 0 22px; font-size: 34px; line-height: 1.2; }
+.playerAutoNextActions { display: flex; gap: 16px; }
+#lettoLocalPlayer .playerAutoNextPlay {
+  flex: 1;
+  background: #b8bdca;
+  color: #191c24;
+  font-weight: 600;
+}
+#lettoLocalPlayer .playerAutoNextActions button { border-radius: 999px; text-align: center; }
+#lettoLocalPlayer .playerSkipIntro:focus,
+#lettoLocalPlayer .playerAutoNextActions button:focus { background: #f5f6fb; color: #191c24; }

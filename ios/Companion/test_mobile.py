@@ -256,8 +256,9 @@ class TestMobile(unittest.TestCase):
         store(f/"media-cache/state.json",dict(items={"e-2-2-3":dict(name="Two",season=2,episode=3,secret="private")}))
         b=Companion(f)
         b.call=lambda x: dict(up={"two|2|3|Two":"e-2-2-3"},films=[dict(id="m-1",name="Film")],
-                              items={"e-2-2-3":dict(status="Ready", original_language="jpn"),
-                                     "m-1":dict(status="Queued", detail="Waiting for cache space")},
+                              items={"e-2-2-3":dict(status="Ready", original_language="jpn", intro={"start":5, "end":18}),
+                                     "m-1":dict(status="Queued", detail="Waiting for cache space",
+                                                intro={"start":True, "end":18})},
                               trackPreferences={"2":{"audio":"jpn","subtitles":"off"}},
                               futureLanguages={"2":"eng"},futureLanguageAfter={"2":[2,2]})
         data=b.library()
@@ -265,6 +266,10 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(data["up"][0]["status"],"Ready")
         self.assertEqual(data["up"][0]["original_language"],"jpn")
         self.assertEqual(data["library"][0]["detail"],"Waiting for cache space")
+        self.assertEqual(data["up"][0]["intro"], {"start": 5.0, "end": 18.0})
+        self.assertIs(type(data["up"][0]["intro"]["start"]), float)
+        self.assertNotIn("intro", data["library"][0])
+        self.assertIn("skip-intro", data["capabilities"])
         self.assertIn("track-preferences",data["capabilities"])
         self.assertEqual(data["trackPreferences"],{"2":{"audio":"jpn","subtitles":"off"}})
         self.assertEqual(data["futureLanguageAfter"],{"2":[2,2]})

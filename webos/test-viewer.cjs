@@ -8,7 +8,7 @@ const cache = 'http://192.168.10.2:19187/' + 'a'.repeat(48)
 const episode = 'e-12-2-9'
 const film = 'm-41'
 
-async function verifyViewer(browser, app, nextEntry) {
+async function verifyViewer(browser, app, nextEntry, prompts = false) {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
   try {
     page.setDefaultTimeout(5000)
@@ -39,7 +39,11 @@ async function verifyViewer(browser, app, nextEntry) {
         films: [{ id: film, name: 'Watchlist Film', year: 2026, service: 'netflix', providerId: '12345678' }],
         next: nextEntry ? { [episode]: nextEntry } : {},
         pins: [],
-        items: { [episode]: { status: 'Ready', subtitles: ['spa', 'bad'] }, [film]: { status: 'Queued' } },
+        items: {
+          [episode]: { status: 'Ready', subtitles: ['spa', 'bad'], intro: { start: 5, end: 18 } },
+          [film]: { status: 'Queued' },
+          ...(nextEntry && { [nextEntry.id]: { status: nextEntry.status } }),
+        },
       })
       if (url.href === cache + '/api/trakt') return send({
         account: 'fixture', watchlist: [{ id: film, name: 'Watchlist Film' }], ratings: [], history: [],
@@ -97,6 +101,11 @@ async function verifyViewer(browser, app, nextEntry) {
     assert.equal(await next.isVisible(), Boolean(nextEntry))
     assert.equal(await page.locator('.playerNextLabel').isVisible(), Boolean(nextEntry))
     if (nextEntry) assert.equal(await next.isEnabled(), nextEntry.status === 'Ready')
+    if (prompts) {
+      await page.clock.install()
+      await verifyPlaybackPrompts(page, nextEntry)
+      return
+    }
     await page.keyboard.press('Escape')
 
     await page.keyboard.press('ArrowDown')
@@ -106,6 +115,101 @@ async function verifyViewer(browser, app, nextEntry) {
   } finally {
     await page.context().close()
   }
+}
+
+async function verifyPlaybackPrompts(page, nextEntry) {
+  const panel = page.locator('#lettoLocalPlayer')
+  const video = panel.locator('video')
+  const skip = panel.locator('.playerSkipIntro')
+  const card = panel.locator('.playerAutoNext')
+  const kick = card.locator('.playerAutoNextKicker')
+  const play = card.getByRole('button', { name: 'Play now' })
+  const cancel = card.getByRole('button', { name: 'Cancel' })
+  const configureMedia = () => video.evaluate(el => {
+    Object.defineProperties(el, {
+      duration: { value: 100 },
+      currentTime: { value: 1, writable: true },
+      paused: { value: false, writable: true },
+      ended: { value: false, writable: true },
+    })
+    el.dispatchEvent(new Event('playing'))
+  })
+  const tick = time => video.evaluate((el, seconds) => {
+    el.currentTime = seconds
+    el.dispatchEvent(new Event('timeupdate'))
+  }, time)
+  const finish = () => video.evaluate(el => {
+    el.currentTime = el.duration
+    el.paused = el.ended = true
+    el.dispatchEvent(new Event('ended'))
+  })
+  const seek = seconds => panel.locator('input').evaluate((input, target) => {
+    input.value = target
+    input.dispatchEvent(new Event('input'))
+  }, seconds)
+  const restart = () => video.evaluate(el => {
+    el.currentTime = 80
+    el.paused = el.ended = false
+    el.dispatchEvent(new Event('playing'))
+  })
+  const waitForNext = () => page.waitForFunction(
+    file => document.querySelector('#lettoLocalPlayer video')?.src.endsWith(file),
+    '/' + nextEntry.id + '.mp4')
+
+  await configureMedia()
+  await page.clock.runFor(3600)
+  assert.equal(await panel.evaluate(el => el.classList.contains('playerPlaying')), true)
+  await tick(7)
+  assert.equal(await skip.isVisible(), true)
+  await panel.locator('.playerSkipIntro:focus').waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await panel.isVisible(), true)
+  assert.equal(await skip.isVisible(), false)
+  await seek(30)
+  await tick(30)
+  await seek(7)
+  await tick(7)
+  await panel.locator('.playerSkipIntro:focus').waitFor()
+  await page.keyboard.press('Enter')
+  assert.equal(await video.evaluate(el => el.currentTime), 18)
+  assert.equal(await skip.isVisible(), false)
+
+  await tick(90)
+  assert.equal(await card.isVisible(), false, 'Credits finish without an overlay')
+  await finish()
+  assert.equal(await kick.textContent(), 'Next episode in 5s')
+  assert.equal(await card.locator('h3').textContent(), 'S2 E10 · Episode Title')
+  await panel.locator('.playerAutoNextPlay:focus').waitFor()
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await cancel.evaluate(el => el === document.activeElement), true)
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await cancel.evaluate(el => el === document.activeElement), true)
+  await page.keyboard.press('Enter')
+  await page.clock.runFor(5100)
+  assert.equal(await card.isVisible(), false)
+  assert.ok((await video.evaluate(el => el.src)).endsWith('/' + episode + '.mp4'))
+
+  await restart()
+  await seek(100)
+  await finish()
+  assert.equal(await card.isVisible(), false, 'A seek to the end does not launch the countdown')
+
+  await restart()
+  await finish()
+  await play.click()
+  await waitForNext()
+  await page.keyboard.press('Escape')
+
+  await page.locator('.resumeAction').click()
+  await panel.waitFor()
+  await configureMedia()
+  await tick(90)
+  assert.equal(await card.isVisible(), false)
+  await finish()
+  await page.clock.runFor(4100)
+  assert.equal(await kick.textContent(), 'Next episode in 1s')
+  await page.clock.runFor(1000)
+  await waitForNext()
 }
 
 async function verifyDefaultUpNext(browser, app, dockFirst) {
@@ -199,13 +303,15 @@ async function main() {
   const browser = await chromium.launch({ channel: process.env.TV_TEST_CHROMIUM_CHANNEL })
   try {
     const app = path.resolve(process.argv[2])
-    const next = { id: 'e-12-2-10', name: 'Example', season: 2, episode: 10 }
+    const next = { id: 'e-12-2-10', name: 'Example', season: 2, episode: 10, episodeTitle: 'Episode Title' }
     await verifyViewer(browser, app, null)
     await verifyViewer(browser, app, { ...next, status: 'Queued' })
     await verifyViewer(browser, app, { ...next, status: 'Ready' })
+    await verifyViewer(browser, app, { ...next, status: 'Ready' }, true)
     await verifyDefaultUpNext(browser, app, false)
     await verifyDefaultUpNext(browser, app, true)
     console.log('TV viewer regression checks passed at 1920×1080 with absent, queued, and ready next episodes.')
+    console.log('Skip Intro and natural-end Next Episode remote, cancel, and countdown checks passed.')
     console.log('Delayed Up next landing, explicit shelf selection, and dock focus checks passed.')
   } finally {
     await browser.close()

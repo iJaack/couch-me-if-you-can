@@ -24,6 +24,7 @@ import cache_dashboard
 import paths
 import cache_media
 import cache_picture
+import cache_segments
 import cache_policy as policy
 import cache_subtitles
 import cache_uhd
@@ -114,6 +115,7 @@ class Service:
         self.state._stages = self.dashboard.stages
         self.condition = threading.Event()
         self.account_wake = threading.Event()
+        self.inspect_wake = threading.Event()
         self.last_home_trigger = 0
         self.home_lock = threading.Lock()
         self.search_lock = threading.Lock()
@@ -236,7 +238,8 @@ class Service:
                 item = policy.next_episode(current,seasons,now)
                 if item:
                     immediate[item['id']] = item
-                    successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
+                    successors[current['id']] = {k: item[k] for k in ('id', 'name', 'season', 'episode')}
+                    successors[current['id']].update(policy.episode_metadata(item.get('episodeTitle')))
                     prefetch_seeds[item['id']] = (item, seasons)
             for item in episodes:
                 identity, show = item['id'], item['trakt']
@@ -527,6 +530,7 @@ class Service:
                             self.state.db.setdefault('auto_uhd', {})[identity] = dict(
                                 source=list(committed_signature), max_bytes=limit)
                             self.state.persist()
+                        self.inspect_wake.set()
                         return True
                     return False
 
@@ -1042,6 +1046,7 @@ class Service:
         """Probe each published file once so clients can show what they really play."""
         checked = {}
         while not self.stop.is_set():
+            self.inspect_wake.clear()
             for identity, kind, path, signature in self.state.unchecked_quality():
                 if self.stop.is_set():
                     return
@@ -1054,7 +1059,22 @@ class Service:
                     self.state.record_quality(identity, kind, signature, cache_picture.describe(video))
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
                     print('Cache quality check deferred', identity, type(error).__name__, flush=True)
-            self.stop.wait(60)
+            for identity, path, signature, item in self.state.unchecked_intros():
+                if self.stop.is_set():
+                    return
+                try:
+                    _, _, _, duration = cache_media.probe(path)
+                    intro, source, complete = cache_segments.detect_intro(
+                        path, item, duration, ffprobe=cache_media.FFPROBE)
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+                    print('Cache intro check deferred', identity, type(error).__name__, flush=True)
+                    intro, source, complete = None, None, False
+                try:
+                    self.state.record_intro(identity, signature, intro, source, complete=complete)
+                except OSError as error:
+                    print('Cache intro check deferred', identity, type(error).__name__, flush=True)
+            if not self.stop.is_set():
+                self.inspect_wake.wait(60)
 
     def backfill_captions(self):
         next_check = {}
@@ -1126,6 +1146,7 @@ class Service:
                     raise RuntimeError('Cache listener stopped')
             finally:
                 self.stop.set()
+                self.inspect_wake.set()
                 self.corner.join()
                 self.condition.set()
                 self.account_wake.set()

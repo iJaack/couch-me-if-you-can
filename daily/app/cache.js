@@ -135,9 +135,11 @@ window.lettoCache = (function () {
       return data.subtitles.indexOf(code)>=0;
     }):[];
     var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';
+    var intro=data.intro;
+    if(!intro||!Number.isFinite(intro.start)||!Number.isFinite(intro.end)||intro.start<0||intro.start>=intro.end)intro=null;
     var stage=typeof data.stage==='string'?data.stage.trim().slice(0,60):'';
     return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
-      prioritized:data.prioritized===true,stage:stage,
+      prioritized:data.prioritized===true,stage:stage,intro:intro,
       subtitles:subtitles,originalLanguage:data.original_language,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
   }
   function health() {
@@ -213,6 +215,7 @@ window.lettoCache = (function () {
     if(!entry||!identity.test(entry.id)||typeof entry.name!=='string'||
        !Number.isInteger(entry.season)||!Number.isInteger(entry.episode))return null;
     return {name:entry.name,cacheId:entry.id,episode:'S'+entry.season+' E'+entry.episode,
+      episodeTitle:typeof entry.episodeTitle==='string'?entry.episodeTitle.trim().slice(0,120):'',
       status:reachable?entry.status:'Mini offline'};
   }
   function home(){if(endpoint)request('POST','home',{},function(){});}
@@ -293,6 +296,7 @@ window.lettoCache = (function () {
           pendingCheckpoints[data.id]={id:data.id,session:session,action:'checkpoint',step:++step,point:point,source:source};
           storeCheckpoints();sendCheckpoint(data.id);
         },
+        intro:function(){var latest=info(item);return latest&&latest.intro||null;},
         next:function(){return next(data.id);},
         playNext:function(entry,close,error){play(entry,error,onExit,close);},
         complete:function(){

@@ -80,6 +80,8 @@ final class Playback {
   var error: String? { failure?.localizedDescription }
   var loading = true
   var stalled = false
+  var ended = false
+  private var seekedToEnd = false
   private var seeking = false
   private var generation = UUID()
   private var seekID = UUID()
@@ -99,6 +101,7 @@ final class Playback {
   var fraction: Double { duration > 0 ? min(max(seconds / duration, 0), 1) : 0 }
 
   func setPlaying(_ play: Bool) {
+    if play && ended { seek(0) }
     playing = play
     if play && !scrubbing && !loading && error == nil { player.play() } else { player.pause() }
   }
@@ -116,7 +119,9 @@ final class Playback {
   }
 
   func seek(_ value: Double) {
-    guard duration > 0 else { return }
+    guard duration > 0, value.isFinite else { return }
+    seekedToEnd = value >= 1
+    ended = false
     advanced = false
     seconds = max(0, min(value, 1)) * duration
     if scrubbing { return }
@@ -132,6 +137,17 @@ final class Playback {
         self.seeking = false
       }
     }
+  }
+
+  func skip(to targetSeconds: Double) {
+    guard duration > 0, targetSeconds.isFinite, !loading, !scrubbing, failure == nil else { return }
+    seek(targetSeconds / duration)
+  }
+
+  func finishPlayback() {
+    seconds = duration
+    setPlaying(false)
+    ended = !seekedToEnd
   }
 
   func scrub(_ active: Bool) {
@@ -168,6 +184,8 @@ final class Playback {
     let loader = local == nil ? MediaLoader(client: client, title: title, session: session) : nil
     duration = 0
     seconds = 0
+    ended = false
+    seekedToEnd = false
     loading = true
     reporting = false
     advanced = false
@@ -217,7 +235,6 @@ final class Playback {
           named: AVPlayerItem.didPlayToEndTimeNotification, object: item
         ).map({ _ in true }) {
           didEnd = true
-          return
         }
       }
       defer { ending.cancel() }
@@ -268,7 +285,12 @@ final class Playback {
               }
             }
             seconds = max(0, min(actual, duration))
-            let ended = didEnd && seconds >= duration - 0.05
+            if actual < duration - 1 && playing {
+              didEnd = false
+              seekedToEnd = false
+              ended = false
+            }
+            let reachedEnd = didEnd && seconds >= duration - 0.05
             if !completed,
               Self.reachedWatchedCutoff(
                 title, seconds: seconds, duration: duration, advanced: advanced)
@@ -279,9 +301,9 @@ final class Playback {
               model.enqueue("finish", key: title.id, title: title)
               model.persist()
             }
-            if ended {
-              seconds = duration
-              setPlaying(false)
+            if reachedEnd {
+              didEnd = false
+              finishPlayback()
             }
           }
           if Date().timeIntervalSince(savedAt) > 10 {
@@ -304,6 +326,7 @@ final class Playback {
         let issue = HubError.connection(error)
         if issue == .damaged { model.downloads.markDamaged(title) }
         if issue == .unavailable { model.downloads.unavailable(title) }
+        ended = false
         failure = issue
         loading = false
         stalled = false
