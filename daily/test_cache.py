@@ -689,6 +689,92 @@ class MediaCache(unittest.TestCase):
         self.cache.finish(identity,language='eng')
         self.assertEqual(self.cache.task()['id'],second['id'])
 
+    def test_original_preference_resolves_native_language_and_retains_all_captions(self):
+        native = dict(NEXT, original_language='ja')
+        self.sync()
+        self.complete(CURRENT)
+        self.sync(hot=[native])
+        self.assertTrue(self.cache.set_future_language(CURRENT['id'], 'original'))
+        self.assertEqual(self.cache.target_languages(native['id']), ['jpn'])
+        self.assertEqual(self.cache.target_languages(CURRENT['id']), ['ita', 'eng', 'jpn'])
+        self.assertNotIn('original_language', CURRENT)
+        task = self.cache.task()
+        self.assertEqual(task['preferred_language'], 'jpn')
+        self.assertTrue(task['original_audio'])
+        staged = self.root/'native.mp4'
+        staged.write_bytes(b'validated original audio')
+        captions = {}
+        for code in subtitles.CODES:
+            captions[code] = self.root/f'{code}.vtt'
+            captions[code].write_text(code)
+        self.assertTrue(self.cache.commit(native['id'], staged, captions=captions, language='jpn'))
+        self.assertEqual(self.cache.public()['futureLanguages'], {'12': 'original'})
+        self.assertEqual(self.cache.public()['items'][native['id']]['subtitles'], list(subtitles.CODES))
+        self.assertFalse(self.cache.replacement(native['id'], self.cache.file_signature(native['id']), 'jpn'))
+        self.cache.db['items'][native['id']].pop('original_language')
+        self.assertIsNone(self.cache.future_language(native['id']))
+        self.assertEqual(self.cache.target_languages(native['id']), ['ita', 'eng'])
+
+    def test_track_preferences_merge_fields_and_persist_by_show_or_movie(self):
+        self.sync(hot=[NEXT])
+        self.assertEqual(self.cache.public()['trackPreferences'], {})
+        self.assertFalse(self.cache.set_track_preference(CURRENT['id']))
+        self.assertFalse(self.cache.set_track_preference(CURRENT['id'], audio='Japanese'))
+        self.assertFalse(self.cache.set_track_preference(CURRENT['id'], subtitles='jpn'))
+        self.assertTrue(self.cache.set_track_preference(CURRENT['id'], audio='jpn'))
+        self.assertTrue(self.cache.set_track_preference(NEXT['id'], subtitles='off'))
+        self.assertTrue(self.cache.set_track_preference(FILM_ITEM['id'], audio='original', subtitles='ita'))
+        restored = policy.State(self.cache.path, self.cache.media, lambda: self.now)
+        self.assertEqual(restored.public()['trackPreferences'], {
+            '12': dict(audio='jpn', subtitles='off', at=NOW),
+            FILM_ITEM['id']: dict(audio='original', subtitles='ita', at=NOW),
+        })
+
+    def test_audio_repair_commit_keeps_movie_picture_quality_and_language_current(self):
+        self.sync()
+        identity = FILM_ITEM['id']
+        video = self.cache.file(identity)
+        video.write_bytes(b'old media')
+        original = self.cache.file_signature(identity)
+        self.cache.movie_checks[identity] = original, FILM_ITEM['runtime']
+        self.cache.db['quality'] = {identity: dict(file=list(original), height=1080)}
+        self.cache.db['pictures'] = {identity: dict(base=original)}
+        self.cache.record_language(identity, original, 'eng')
+        staged = self.root/'staged.mp4'
+        staged.write_bytes(b'repaired media')
+        caption = subtitles.sidecar(video, 'eng')
+        caption.write_text('existing subtitle')
+
+        self.assertTrue(self.cache.claim(identity, 'movie-lease', 'start'))
+        self.assertFalse(self.cache.commit_audio_repair(identity, original, staged))
+        self.assertTrue(self.cache.claim(identity, 'movie-lease', 'stop'))
+        self.assertFalse(self.cache.commit_audio_repair(identity, (0, 0, 0), staged))
+        with patch.object(policy, 'SOURCE_LIMIT', 1):
+            self.assertFalse(self.cache.commit_audio_repair(identity, original, staged))
+        self.assertTrue(self.cache.commit_audio_repair(identity, original, staged))
+        updated = self.cache.file_signature(identity)
+        self.assertNotEqual(updated, original)
+        self.assertTrue(self.cache.ready(identity))
+        self.assertEqual(self.cache.quality(identity), {'height': 1080})
+        self.assertEqual(self.cache.db['pictures'][identity]['base'], updated)
+        self.assertEqual(self.cache.db['language_versions'][identity], [list(updated), 'eng'])
+        self.assertEqual(caption.read_text(), 'existing subtitle')
+        self.assertEqual(video.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(staged.exists())
+
+    def test_worker_detail_reaches_client_api_and_dashboard(self):
+        from cache_dashboard import Dashboard
+        self.sync()
+        identity = CURRENT['id']
+        dashboard = Dashboard(self.cache, lambda: True)
+        dashboard.finish(identity, 300, language=None, message='No matching source yet')
+        self.assertEqual(self.cache.public()['items'][identity]['detail'], 'No matching source yet')
+        self.assertEqual(dashboard.snapshot()['items'][0]['detail'], 'No matching source yet')
+        self.complete(CURRENT)
+        self.cache.caption_stages[identity] = 'Generating subtitles'
+        self.assertEqual(self.cache.public()['items'][identity]['detail'], 'Generating subtitles')
+        self.assertEqual(dashboard.snapshot()['items'][0]['caption_stage'], 'Generating subtitles')
+
     def test_existing_off_queue_video_gets_full_grace_and_expires_after_restart(self):
         self.sync()
         self.complete(CURRENT)
@@ -837,16 +923,16 @@ class MediaCache(unittest.TestCase):
             immediate=[NEXT['id'],'e-13-2-12']
             additional=['e-12-3-1', 'e-12-3-2']
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[])
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
             self.assertEqual(self.cache.take(),NEXT)
             self.now += policy.SLOW_EPISODE_SECONDS - 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[])
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
             self.now += 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],additional)
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1', additional[1]])
             self.cache.finish(NEXT['id'],retry=3600)
             # Do not jump over an unaired episode even when the head has stalled.
             seasons[0]['episodes'][0]['first_aired']='2027-01-01'
@@ -856,7 +942,7 @@ class MediaCache(unittest.TestCase):
             seasons[0]['episodes'][0]['first_aired']='2026-12-01'
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],additional)
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1', additional[1]])
             self.assertEqual(self.cache.take()['id'],immediate[1])
             self.assertEqual(self.cache.take()['id'],additional[0])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
@@ -868,7 +954,7 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],additional[:1])
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
             # Speculative prefetch yields while an active hot episode is still waiting.
             self.assertTrue(self.cache.should_stop(additional[0]))
             self.cache.file(immediate[1]).write_bytes(b'ready')
@@ -876,7 +962,7 @@ class MediaCache(unittest.TestCase):
             self.cache.finish(additional[0])
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[])
+            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
             # Move forward one episode, with only the local session remaining.
             playback.clear()
             self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
@@ -884,6 +970,7 @@ class MediaCache(unittest.TestCase):
             self.assertTrue(self.cache.claim(NEXT['id'],'tv','start'))
             svc.sync()
             self.assertEqual(self.cache.db['hot'],additional[:1])
+            self.assertEqual(self.cache.db['prefetch'], additional[1:])
             self.assertEqual(self.cache.public()['next'][NEXT['id']]['id'],'e-12-3-1')
 
     def test_up_next_prefetch_expands_after_source_failure_without_playback(self):
@@ -1550,12 +1637,49 @@ class MediaCache(unittest.TestCase):
                entry('Movie.Name.2010.720p.x264.mkv')]
         self.assertEqual(len(media.select(FILM_ITEM,films)),1)
 
+    def test_large_healthy_source_wins_and_equal_health_prefers_fast_remux(self):
+        def entry(marker, peers, size, source, resolution='1080p'):
+            return dict(name=f'Torrentio {resolution}', title=f'👤 {peers} 💾 {size}',
+                        infoHash=marker * 40, fileIdx=0,
+                        behaviorHints={'filename': f'Example.S02E11.{resolution}.{source}.H264.mkv'})
+        healthy = entry('1', 27, '3.73 GB', 'WEB-DL')
+        slow = entry('2', 2, '854 MB', 'REENCODE')
+        over_limit = entry('3', 60, '5.1 GB', 'WEB-DL')
+        lower_resolution = entry('4', 70, '1.8 GB', 'WEB-DL', '720p')
+        choices = media.select(CURRENT, [slow, healthy, over_limit, lower_resolution])
+        self.assertEqual([choice[1] for choice in choices], ['1' * 40, '2' * 40, '4' * 40])
+        self.assertGreater(choices[0][3], media.SOURCE_LIMIT)
+        self.assertLess(choices[0][3], media.INPUT_SOURCE_LIMIT)
+        compact = entry('5', 20, '1.8 GB', 'WEB-DL')
+        large = entry('6', 20, '3.7 GB', 'WEB-DL')
+        self.assertEqual([choice[1] for choice in media.select(CURRENT, [large, compact])],
+                         ['5' * 40, '6' * 40])
+
+        self.sync()
+        incoming = 2 * media.source_budget(choices[0][3]) + media.SOURCE_LIMIT + 100_000_000
+        disk = Mock(free=policy.FREE + incoming - 1)
+        with patch.object(policy.shutil, 'disk_usage', return_value=disk):
+            self.assertFalse(self.cache.download_budget(CURRENT['id'], incoming, self.root))
+            disk.free += 1
+            self.assertTrue(self.cache.download_budget(CURRENT['id'], incoming, self.root))
+        self.assertEqual(self.cache.downloads[CURRENT['id']], incoming)
+
     def test_video_selection_prefers_promising_bilingual_sources(self):
         labels=['Example.S02E11.720p.ENG.mkv','Example.S02E11.720p.MULTI.mkv',
                 'Example.S02E11.720p.ITA.ENG.mkv']
         entries=[dict(name='Torrentio 720p',title='👤 20 💾 412 MB',infoHash=str(i)*40,
                       fileIdx=0,behaviorHints=dict(filename=label)) for i,label in enumerate(labels,1)]
         self.assertEqual([x[1] for x in media.select(CURRENT,entries)],['3'*40,'2'*40,'1'*40])
+
+    def test_acquire_reports_unwanted_dub_when_it_is_the_only_listing(self):
+        dub = dict(name='Torrentio 1080p', title='👤 20 💾 854 MB',
+                   infoHash='1' * 40, fileIdx=0,
+                   behaviorHints={'filename': 'Example.S02E11.1080p.RUSSIAN.mkv'})
+        with patch.object(media, 'fetch_listing', return_value=[dub]), \
+                patch.object(media, 'toastflix_sources', return_value=[]), \
+                self.assertRaisesRegex(media.UnwantedDub, 'Skipped unwanted dub'):
+            media.acquire(CURRENT, 'test', self.root, Mock(), lambda: False,
+                          Mock(return_value=True), media.PORT_PAIRS[0], {})
 
     def test_preferred_audio_routes_ahead_of_bilingual_sources(self):
         labels = ['ENG','MULTI','ITA.ENG','ITA']
@@ -1839,7 +1963,7 @@ class MediaCache(unittest.TestCase):
         self.assertEqual([c[1] for c in ranked], ['5'*40, '4'*40, '3'*40])
         ru_show = dict(show, original_language='rus')
         ru_ranked = media.select(ru_show, [ru_ultradox, eng_megusta])
-        self.assertEqual([c[1] for c in ru_ranked], ['1'*40, '3'*40])
+        self.assertEqual([c[1] for c in ru_ranked], ['3'*40, '1'*40])
 
     def test_audio_plan_skips_explicit_unwanted_foreign_only_tracks(self):
         rus = dict(index=1, codec_name='aac', tags={'language': 'rus'})
@@ -1876,6 +2000,65 @@ class MediaCache(unittest.TestCase):
             result = media.prepare(raw, self.root, item, ('ita', 'eng'), lambda: False, lambda _: None)
         self.assertIsNotNone(result)
         self.assertIn('language=eng', captured['cmd'])
+
+    def test_prepare_transcodes_large_compatible_h264_and_preserves_original_subtitle_choices(self):
+        raw = self.root/'source.mkv'
+        with raw.open('wb') as handle:
+            handle.truncate(4_000_000_000)
+        video = dict(codec_name='h264', width=1920, height=1080, pix_fmt='yuv420p',
+                     avg_frame_rate='24/1', bit_rate='8000000', duration='3600')
+        jpn = dict(index=1, codec_name='aac', tags={'language': 'jpn'})
+        info = (video, [jpn], [], 3600)
+        self.assertFalse(media.mobile_compatible(video, raw.stat().st_size))
+
+        def execute(args, interrupted, timeout):
+            if args[-1].endswith('ready.mp4'):
+                self.assertEqual(args[args.index('-fs') + 1], str(media.SOURCE_LIMIT))
+                self.assertEqual(args[args.index('-c:v') + 1], 'h264_videotoolbox')
+                Path(args[-1]).write_bytes(b'transcoded')
+            return True
+
+        item = dict(CURRENT, preferred_language='jpn', original_language='ja', original_audio=True)
+        with patch.object(media, 'probe', return_value=info), \
+                patch.object(media, 'run', side_effect=execute), \
+                patch.object(media, 'decode_sample', return_value=True), \
+                patch.object(subtitles, 'extract', return_value={}) as extract, \
+                patch.object(subtitles, 'find_missing', return_value={}):
+            result = media.prepare(raw, self.root, item, subtitles.CODES, lambda: False, lambda _: None)
+        self.assertIsNotNone(result)
+        self.assertEqual(extract.call_args.kwargs['codes'], subtitles.CODES)
+
+    def test_repair_cached_audio_requires_complete_decode_and_normalizes_detection(self):
+        video = dict(index=0, codec_name='h264')
+        audio = dict(index=1, codec_name='aac', channels=6, channel_layout=None, tags={'language': 'eng'})
+        healthy = dict(audio, channel_layout='5.1')
+        source = self.root/'source.mp4'
+
+        def execute(args, interrupted, timeout):
+            Path(args[-1]).write_bytes(b'fixture')
+            return True
+
+        with patch.object(media, 'run', side_effect=execute) as run, \
+                patch.object(media, 'probe', side_effect=[(video, [audio], [], 60),
+                                                         (video, [healthy], [], 60)]), \
+                patch.object(media, 'decode_sample', side_effect=[True, False]) as decode:
+            self.assertIsNone(media.repair_cached_audio(source, self.root, lambda: False))
+        self.assertIn('aformat=channel_layouts=5.1', run.call_args.args[0])
+        self.assertEqual([c.args[1] for c in decode.call_args_list], [5, 52])
+        untagged = dict(healthy, tags={})
+        japanese = dict(healthy, tags={'language': 'jpn'})
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL':'fixture'}), \
+                patch.object(media, 'detect_audio_language', return_value='ja'), \
+                patch.object(media, 'probe', side_effect=[(video, [untagged], [], 60),
+                                                         (video, [japanese], [], 60)]), \
+                patch.object(media, 'decode_sample', return_value=True), \
+                patch.object(media, 'run', side_effect=execute) as run:
+            staged, reason = media.repair_cached_audio(source, self.root, lambda: False)
+        self.assertTrue(staged.is_file())
+        self.assertIn('jpn', reason)
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index('-c') + 1], 'copy')
+        self.assertIn('language=jpn', args)
 
     def test_mux_audio_reencodes_unknown_channel_layout_multichannel_aac(self):
         broken_6ch = dict(index=1, codec_name='aac', channels=6, channel_layout='unknown')

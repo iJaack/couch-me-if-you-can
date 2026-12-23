@@ -342,6 +342,14 @@ struct Companion: Sendable {
     guard result.language == language else { throw HubError.invalid }
   }
 
+  func setTrackPreference(audio: String?, subtitles: String?, for title: Title) async throws {
+    var body = ["id": title.id]
+    body["audio"] = audio
+    body["subtitles"] = subtitles
+    let result: Reply = try await request("track-preference", body: body)
+    guard result.ok else { throw HubError.unavailable }
+  }
+
   func providers(_ title: Title) async throws -> [Provider] {
     guard let trakt = title.trakt else { throw HubError.unavailable }
     struct Availability: Decodable {

@@ -11,7 +11,7 @@ import cache_policy
 import cache_subtitles as captions
 import caption_japanese
 from cache_server import Service
-from test_cache import CURRENT
+from test_cache import CURRENT, FILM_ITEM
 
 
 class AutoCaptionTests(unittest.TestCase):
@@ -74,7 +74,7 @@ class AutoCaptionTests(unittest.TestCase):
                 patch.dict('os.environ', {'LETTO_JAPANESE_TRANSLATION_MODEL':
                                           str(self.service.work) if japanese_model else '',
                                           'LETTO_JAPANESE_TRANSLATION_PYTHON': ''}), \
-                patch.object(cache_media, 'probe', return_value=({}, audio, [], 60)), \
+                patch.object(cache_media, 'probe', return_value=({'avg_frame_rate': '24/1'}, audio, [], 60)), \
                 patch.object(cache_media, 'run', side_effect=run), \
                 patch('cache_server.shutil.disk_usage', return_value=SimpleNamespace(free=cache_policy.FREE + 50_000_000)):
             result = self.service.caption_episode(self.identity, self.signature)
@@ -188,11 +188,94 @@ class AutoCaptionTests(unittest.TestCase):
 
     def test_video_conversion_does_not_block_background_captions(self):
         with self.service.picture_worker, \
+                patch.object(captions, 'auto_model', return_value='fixture-model'), \
                 patch('cache_server.shutil.disk_usage', return_value=SimpleNamespace(free=cache_policy.FREE + 50_000_000)), \
                 patch.object(self.service.stop, 'wait', side_effect=lambda timeout: self.service.stop.set()), \
                 patch.object(self.service, 'caption_episode', return_value=True) as caption:
             self.service.backfill_captions()
         caption.assert_called_once_with(self.identity, self.signature)
+
+    def test_movie_checks_verified_external_captions_before_whisper(self):
+        state = self.service.state
+        state.update([CURRENT], {}, [FILM_ITEM], [], set())
+        identity = FILM_ITEM['id']
+        video = state.file(identity)
+        video.write_bytes(b'validated movie')
+        signature = state.file_signature(identity)
+        state.movie_checks[identity] = signature, FILM_ITEM['runtime']
+        track = dict(index=2, tags={'language': 'eng'})
+        picture = {'avg_frame_rate': '24/1'}
+        verifier = object()
+
+        def find(ffmpeg, source, work, item, stream, duration, existing, execute, verify):
+            self.assertEqual(source, video)
+            self.assertEqual(item['kind'], 'movie')
+            self.assertIs(verify, verifier)
+            candidate = work/'eng.vtt'
+            candidate.write_text('verified external captions')
+            return {'eng': candidate}
+
+        def generate(ffmpeg, source, audio, work, duration, execute, publish, *, existing):
+            self.assertEqual(existing, {'eng'})
+            self.assertEqual(state.public()['items'][identity]['detail'], 'Generating subtitles')
+            self.assertEqual(captions.sidecar(video, 'eng').read_text(), 'verified external captions')
+            return True
+
+        with patch.object(cache_media, 'probe', return_value=(picture, [track], [], 8400)), \
+                patch('cache_server.shutil.disk_usage',
+                      return_value=SimpleNamespace(free=cache_policy.FREE + 500_000_000)), \
+                patch.object(captions, 'sync_verifier', return_value=verifier), \
+                patch.object(captions, 'find_missing', side_effect=find) as external, \
+                patch.object(captions, 'generate_missing', side_effect=generate) as local:
+            self.assertTrue(self.service.caption_episode(identity, signature))
+        external.assert_called_once()
+        local.assert_called_once()
+        self.assertNotIn(identity, state.caption_stages)
+        self.assertEqual(state.public()['items'][identity]['subtitles'], ['eng'])
+
+    def test_maintenance_prioritizes_episodes_and_checks_audio_once_per_signature(self):
+        state = self.service.state
+        state.update([CURRENT], {}, [FILM_ITEM], [], set())
+        identity = FILM_ITEM['id']
+        state.file(identity).write_bytes(b'validated movie')
+        movie_signature = state.file_signature(identity)
+        state.movie_checks[identity] = movie_signature, FILM_ITEM['runtime']
+        calls = []
+        cycles = 0
+
+        def wait(_):
+            nonlocal cycles
+            cycles += 1
+            if cycles == 1:
+                replacement = self.video.with_suffix('.next')
+                replacement.write_bytes(b'updated episode')
+                replacement.replace(self.video)
+            if cycles == 2:
+                self.service.stop.set()
+
+        with patch.object(self.service.stop, 'wait', side_effect=wait), \
+                patch('cache_server.shutil.disk_usage', return_value=SimpleNamespace(free=cache_policy.FREE)), \
+                patch.object(captions, 'auto_model', return_value='fixture'), \
+                patch.object(self.service, 'backfill_audio',
+                             side_effect=lambda *args: calls.append(('audio', *args)) or True), \
+                patch.object(self.service, 'caption_episode',
+                             side_effect=lambda *args: calls.append(('captions', *args)) or True):
+            self.service.backfill_captions()
+        self.assertEqual(calls, [
+            ('audio', self.identity, self.signature), ('captions', self.identity, self.signature),
+            ('audio', identity, movie_signature), ('captions', identity, movie_signature),
+            ('audio', self.identity, state.file_signature(self.identity)),
+            ('captions', self.identity, state.file_signature(self.identity)),
+        ])
+
+    def test_foreground_queue_pauses_backfill(self):
+        self.video.unlink()
+        with patch.object(self.service.stop, 'wait', side_effect=lambda _: self.service.stop.set()), \
+                patch.object(self.service, 'caption_episode') as caption, \
+                patch.object(self.service, 'backfill_audio') as repair:
+            self.service.backfill_captions()
+        caption.assert_not_called()
+        repair.assert_not_called()
 
     def test_recognition_ignores_empty_instantaneous_segments(self):
         transcript = {'segments': [

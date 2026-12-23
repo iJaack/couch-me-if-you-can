@@ -138,7 +138,7 @@ window.lettoCache = (function () {
     var stage=typeof data.stage==='string'?data.stage.trim().slice(0,60):'';
     return {id:id,status:reachable?data.status:'Mini offline',pinned:data.pinned===true,
       prioritized:data.prioritized===true,stage:stage,
-      subtitles:subtitles,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
+      subtitles:subtitles,originalLanguage:data.original_language,episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
   }
   function health() {
     return reachable&&view&&view.health&&typeof view.health.status==='string'?view.health:null;
@@ -250,6 +250,15 @@ window.lettoCache = (function () {
           });
         }
       } : null;
+      var showKey=show?show[1]:data.id;
+      // Keep consecutive selections in order even if the viewer changes tracks quickly.
+      var trackWrites=[];
+      function sendTrackPreference() {
+        request('POST','event',trackWrites[0],function(){
+          trackWrites.shift();
+          if(trackWrites.length)sendTrackPreference();
+        });
+      }
       // Play the Mini's checked 4K or HDR TV copy when it has one, with the ordinary file as fallback.
       var picture=/^(uhd|hdr|upscaled)$/.test(reply.picture||'');
       window.openLettoLocalPlayer(item.name,picture?endpoint+'/media/'+data.id+'.tv.mp4':media,function(replaced){
@@ -260,7 +269,18 @@ window.lettoCache = (function () {
       },fallback,data.subtitles.map(function(code){
         return {code:code,url:endpoint+'/media/'+data.id+'.'+code+'.vtt'};
       }),data.id,{
-        resume:reply.resume, future:future,
+        resume:reply.resume, future:future, originalLanguage:data.originalLanguage,
+        trackPreference:view.trackPreferences&&view.trackPreferences[showKey],
+        saveTrackPreference:function(kind,code){
+          if(!view||!view.trackPreferences)return;
+          var saved=view.trackPreferences[showKey]||{};
+          saved[kind]=code;
+          view.trackPreferences[showKey]=saved;
+          var update={id:data.id,action:'track-preference'};
+          update[kind]=code;
+          trackWrites.push(update);
+          if(trackWrites.length===1)sendTrackPreference();
+        },
         episodeTitle:item.episodeTitle||data.episodeTitle,
         compatibleUrl:picture?media:null,
         activity:function(op,position,duration){

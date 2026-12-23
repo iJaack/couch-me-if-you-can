@@ -314,7 +314,7 @@ def write_generated_caption(path, segments):
     path.chmod(0o600)
 
 
-def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
+def generate_missing(ffmpeg, video, audio, work, duration, execute, publish, *, existing=()):
     """Fill missing sidecars from the exact cached audio. Return False for a retry."""
     model = auto_model()
     if not model or not audio or not math.isfinite(duration) or duration <= 0:
@@ -322,7 +322,7 @@ def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
 
     def exists(code):
         path = sidecar(video, code)
-        return path.exists() or path.is_symlink()
+        return code in existing or path.exists() or path.is_symlink()
 
     ordered = sorted(audio, key=lambda track: (
         bool(re.search(r'commentary|audio description|descrizione audio|audiodescripci',
@@ -465,7 +465,7 @@ def fetch(host, path):
 
 
 def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None):
-    code = item.get('preferred_language')
+    code = None if item.get('original_audio') else item.get('preferred_language')
     default_codes = CODES if item.get('kind') == 'series' else PREFERRED_CODES
     missing = set((code,) if code else default_codes) - set(existing)
     if not missing:

@@ -12,8 +12,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "0.3"
+    CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1,2"
     GENERATE_INFOPLIST_FILE: YES
 targets:
@@ -77,8 +77,8 @@ targets:
       base:
         PRODUCT_NAME: Couch Me If You Can
         PRODUCT_BUNDLE_IDENTIFIER: me.jaack.tvhub.mac
-        MARKETING_VERSION: "0.3"
-        CURRENT_PROJECT_VERSION: "19"
+        MARKETING_VERSION: "0.4"
+        CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: ""
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Couch Me If You Can reaches the TVs in your home to deliver the daily feed and follow what they are playing.

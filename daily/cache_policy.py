@@ -178,6 +178,7 @@ class State:
         self._planned_removals = 0
         self._was_low_disk = False
         self._stages = None
+        self.caption_stages = {}
         self.db = load(self.path, {'items':{},'leases':{},'links':{},'films':[],
                                   'up':[],'hot':[],'prefetch':[],'urgent':[],
                                   'pins':[],'watched':[],'retry':{},
@@ -366,6 +367,28 @@ class State:
             self.persist()
             return True
 
+    def commit_audio_repair(self, identity, original_sig, staged):
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (not self.ready(identity) or identity in self.live() or identity in self.downloads
+                    or self.file_signature(identity) != original_sig):
+                return False
+            new_sig = self.signature(staged)
+            if not new_sig or new_sig[1] > SOURCE_LIMIT:
+                return False
+            staged.chmod(0o600)
+            os.replace(staged, self.file(identity))
+            if identity.startswith('m-'):
+                self.movie_checks[identity] = new_sig, self.db['items'][identity]['runtime']
+            for table, field in (('quality', 'file'), ('pictures', 'base')):
+                row = self.db.get(table, {}).get(identity)
+                if row and tuple(row.get(field) or ()) == original_sig:
+                    row[field] = new_sig
+            language = self.db.get('language_versions', {}).get(identity)
+            if language and tuple(language[0]) == original_sig:
+                self.record_language(identity, new_sig, language[1])
+            self.persist()
+            return True
+
     def record_quality(self, identity, kind, signature, found):
         with self.lock:
             path = self.file(identity) if kind == 'quality' else self.picture_file(identity)
@@ -412,10 +435,10 @@ class State:
         """Only call after a complete, successful Trakt snapshot."""
         with self.lock:
             self.db['dropped_shows']=sorted(dropped_shows)
-            episodes=[item for item in episodes if not self.is_dropped(item['id'])]
-            hot=[item for item in hot if not self.is_dropped(item['id'])]
-            prefetch=[item for item in prefetch if not self.is_dropped(item['id'])]
-            watchlist_shows=[item for item in watchlist_shows if not self.is_dropped(item['id'])]
+            episodes=[item.copy() for item in episodes if not self.is_dropped(item['id'])]
+            hot=[item.copy() for item in hot if not self.is_dropped(item['id'])]
+            prefetch=[item.copy() for item in prefetch if not self.is_dropped(item['id'])]
+            watchlist_shows=[item.copy() for item in watchlist_shows if not self.is_dropped(item['id'])]
             links={key:identity for key,identity in links.items() if not self.is_dropped(identity)}
             show_languages = {}
             for existing in self.db['items'].values():
@@ -731,11 +754,13 @@ class State:
             return True
 
     def target_languages(self, identity, default_languages=None):
-        explicit = self.future_language(identity)
-        if explicit:
-            return [explicit]
+        explicit = self.future_language_choice(identity)
         base = list(default_languages or self.default_languages)
         native = normalize_language(self.db['items'].get(identity, {}).get('original_language'))
+        if explicit == 'original':
+            return [native] if native else base
+        if explicit:
+            return [explicit]
         if native and native not in base:
             base.append(native)
         return base
@@ -779,7 +804,7 @@ class State:
                         continue
                 self.enqueue_blend(identity, (), sig)
 
-    def future_language(self, identity):
+    def future_language_choice(self, identity):
         if not identity.startswith('e-'):
             return None
         show, season, episode = map(int,identity.split('-')[1:])
@@ -788,8 +813,43 @@ class State:
             return saved['language']
         return None
 
+    def future_language(self, identity):
+        saved = self.future_language_choice(identity)
+        if saved == 'original':
+            return normalize_language(self.db['items'].get(identity, {}).get('original_language'))
+        return saved
+
+    def set_track_preference(self, identity, *, audio=None, subtitles=None):
+        if (audio is None and subtitles is None
+                or audio is not None and (not isinstance(audio, str)
+                                          or not re.fullmatch(r'[a-z]{3}|original', audio))
+                or subtitles is not None and subtitles not in (*cache_subtitles.CODES, 'off')):
+            return False
+        with self.lock:
+            item = self.db['items'].get(identity)
+            if not item or self.is_dropped(identity):
+                return False
+            key = identity if identity.startswith('m-') else str(item['trakt'])
+            preferences = self.db.setdefault('show_tracks', {})
+            previous = preferences.get(key)
+            saved = dict(previous or {}, at=self.now())
+            if audio is not None:
+                saved['audio'] = audio
+            if subtitles is not None:
+                saved['subtitles'] = subtitles
+            preferences[key] = saved
+            try:
+                self.persist()
+            except OSError:
+                if previous is None:
+                    preferences.pop(key)
+                else:
+                    preferences[key] = previous
+                raise
+            return True
+
     def set_future_language(self, identity, code):
-        if code not in cache_subtitles.PREFERRED_CODES:
+        if code not in (*cache_subtitles.PREFERRED_CODES, 'original'):
             return False
         with self.wake:
             item = self.db['items'].get(identity,{})
@@ -821,9 +881,12 @@ class State:
         if not code or (identity not in self.db['hot'] and identity not in self.db['up']):
             return False
         caption = cache_subtitles.sidecar(self.file(identity),code)
-        return (identity not in self.live() and
-                (self.db.get('language_versions',{}).get(identity)!=[list(signature),code]
-                 or caption.is_symlink() or not caption.is_file()))
+        if identity in self.live():
+            return False
+        if self.db.get('language_versions', {}).get(identity) != [list(signature), code]:
+            return True
+        return (self.future_language_choice(identity) != 'original'
+                and (caption.is_symlink() or not caption.is_file()))
 
     def record_language(self, identity, signature, code):
         self.db.setdefault('language_versions',{})[identity]=[list(signature),code]
@@ -848,6 +911,8 @@ class State:
                 chosen = next((row for row in eligible if self.db['items'][row[0]]['kind'] == 'movie'), chosen)
             i, signature, code = chosen
             item = self.db['items'][i].copy()
+            if self.future_language_choice(i) == 'original':
+                item['original_audio'] = True
             if code:
                 item.update(preferred_language=code,cache_signature=signature)
             return item
@@ -905,7 +970,8 @@ class State:
             if self.should_stop(identity,prioritize_next,language=language,signature=signature,
                                 fallback_for=fallback_for):
                 return False
-            if language and (not captions or language not in captions):
+            original_audio = self.future_language_choice(identity) == 'original'
+            if language and not original_audio and (not captions or language not in captions):
                 return False
             if film and (duration is None or not matches_movie_runtime(runtime,duration)):
                 return False
@@ -914,9 +980,8 @@ class State:
                 # Publish the pair under the media lock. Restore the old cut's
                 # captions if either file cannot be installed.
                 with tempfile.TemporaryDirectory(dir=self.media) as backup:
-                    target = cache_subtitles.sidecar(video,language)
                     moved = []
-                    installed = False
+                    installed = []
                     try:
                         for code in cache_subtitles.CODES:
                             old = cache_subtitles.sidecar(video,code)
@@ -924,11 +989,14 @@ class State:
                                 saved = Path(backup)/old.name
                                 os.replace(old,saved)
                                 moved.append((saved,old))
-                        os.replace(captions[language],target)
-                        installed = True
+                        for code in cache_subtitles.CODES:
+                            if captions and code in captions:
+                                target = cache_subtitles.sidecar(video, code)
+                                os.replace(captions[code], target)
+                                installed.append(target)
                         os.replace(staged,video)
                     except OSError:
-                        if installed:
+                        for target in installed:
                             target.unlink(missing_ok=True)
                         for saved,old in moved:
                             os.replace(saved,old)
@@ -1183,6 +1251,19 @@ class State:
             return 'Source unavailable'
         return 'Queued'
 
+    def detail(self, identity):
+        if caption_stage := self.caption_stages.get(identity):
+            return caption_stage
+        if identity in self.db.get('space_waiters', ()):
+            return 'Waiting for cache space'
+        history = self.db.get('dashboard_history', {}).get(identity, ())
+        if history:
+            message = history[0]['message']
+            if message != 'Ready to play' and (abs(self.db['retry'].get(identity, 0)) > self.now()
+                                               or message.startswith('Ready with ')):
+                return message
+        return None
+
     def public(self, *, tv_picture=True, upscale=False, work=None, trakt_ok=True, stages=None):
         with self.lock:
             urgent = set(self.db.get('urgent', ()))
@@ -1196,6 +1277,10 @@ class State:
                         'prioritized':identity in urgent}
                 if status != 'Ready' and stage_map and identity in stage_map:
                     item['stage'] = stage_map[identity]
+                if detail := self.detail(identity):
+                    item['detail'] = detail
+                if native := normalize_language(metadata.get('original_language')):
+                    item['original_language'] = native
                 item.update(episode_metadata(metadata.get('episodeTitle')))
                 if status=='Ready':
                     if found := self.quality(identity):
@@ -1230,6 +1315,8 @@ class State:
                     if 'point' in entry and statuses.get(identity,{}).get('status')=='Ready'}
             result = dict(up=self.db['links'].copy(),films=films,watchlistShows=premieres,pins=pins,
                           items=statuses,next=successors,resume=resume,
+                          trackPreferences={show: dict(saved) for show, saved
+                                            in self.db.get('show_tracks', {}).items()},
                           futureLanguageAfter={show:saved['after'] for show,saved
                                                in self.db.get('future_languages',{}).items()},
                           futureLanguages={show:saved['language'] for show,saved

@@ -139,6 +139,16 @@ def activity_marker(get):
     for name in ('hidden_at','dropped_at'):
         value=activities.get('shows',{}).get(name)
         if value:marker[name]=value
+    try:
+        from trakt_api import stamp
+        current = now()
+        yesterday = current.date() - dt.timedelta(days=1)
+        calendar = get(f'/calendars/my/shows/{yesterday.isoformat()}/3')
+        aired = sorted({row['episode']['ids']['trakt'] for row in calendar
+                        if row.get('first_aired') and stamp(row['first_aired']) <= current.timestamp()})
+        marker['aired'] = hashlib.sha256(json.dumps(aired).encode()).hexdigest()
+    except Exception:
+        pass
     return marker
 
 def event_refresh(force=False):
@@ -154,6 +164,8 @@ def event_refresh(force=False):
         marker=activity_marker(get)
         prior=read('last-trakt.json',{}).copy()
         prior.pop('stremioWindow',None)
+        if 'aired' not in marker and 'aired' in prior:
+            marker['aired'] = prior['aired']
         if not force and marker in (read('event-trakt.json',{}),prior):return False
         current=now()
         previous={key(x['name']):x for x in data.get('up',[])}
@@ -206,7 +218,10 @@ def run_locked(lock):
             marker=activity_marker(trakt_api.reader())
             if (ROOT/'stremio-up.json').is_file():
                 marker['stremioWindow']=int(current.timestamp())//10800
-            if marker!=read('last-trakt.json',{}):
+            prior=read('last-trakt.json',{})
+            if 'aired' not in marker and 'aired' in prior:
+                marker['aired'] = prior['aired']
+            if marker!=prior:
                 data=make(True)
                 status.update(up=len(data['up']),picks=len(data['picks']))
                 save('last-trakt.json',marker)
