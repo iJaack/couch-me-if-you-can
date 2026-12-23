@@ -36,7 +36,7 @@ HLS_TIMEOUT = 45 * 60
 INCOMPLETE_TRANSFER_COOLDOWN = 30 * 60
 UNVERIFIED_CAPTIONS_COOLDOWN = 6 * 60 * 60
 TRIAL_MIN_SPEED = 128 * 1024
-TRIAL_SPEED_WINDOW = 35
+TRIAL_SPEED_WINDOW = 60
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
 ACTIVE_PORT_PAIRS = PORT_PAIRS[:3]
@@ -124,6 +124,19 @@ AUDIO_ALIGN_RADIUS = 18
 AUDIO_ALIGN_WINDOW = 10
 COARSE_OFFSET_SECONDS = 15
 UNKNOWN_AUDIO = {'', 'und', 'unknown', 'mul', 'zxx', 'mis'}
+FOREIGN_DUB_TOKENS = {
+    'rus': frozenset({'ru', 'rus', 'russian', 'coldfilm', 'lostfilm', 'ultradox', 'hdrezka',
+                      'newstudio', 'baibako', 'jaskier', 'kubik', 'redheadsound', 'rhs', 'amedia'}),
+    'ukr': frozenset({'ukr', 'ukrainian'}),
+    'pol': frozenset({'lektor', 'polish'}),
+    'fre': frozenset({'vff', 'vfq', 'vfi', 'truefrench', 'french'}),
+    'ger': frozenset({'german', 'deutsch'}),
+    'por': frozenset({'dublado'}),
+}
+FOREIGN_DUB_FLAGS = {
+    '🇷🇺': 'rus', '🇺🇦': 'ukr', '🇵🇱': 'pol', '🇫🇷': 'fre', '🇩🇪': 'ger', '🇧🇷': 'por',
+}
+_FOREIGN_TOKEN_TO_LANG = {token: lang for lang, tokens in FOREIGN_DUB_TOKENS.items() for token in tokens}
 
 
 class Unavailable(Exception):
@@ -287,6 +300,28 @@ def audio_hints(value, name=''):
     return found
 
 
+def foreign_dub_hints(value, name='', *, title_words=()):
+    """Detect unwanted foreign-dub markers while ignoring subtitle-flag dumps and title words."""
+    ignored = set(title_words)
+    found = {_FOREIGN_TOKEN_TO_LANG[word] for word in words(name)
+             if word in _FOREIGN_TOKEN_TO_LANG and word not in ignored}
+    text = str(value)
+    lines = text.splitlines()
+    flags = set(FLAG_PAIR.findall(text))
+    if len(flags) <= MAX_TRUSTED_AUDIO_FLAGS:
+        found.update(_FOREIGN_TOKEN_TO_LANG[word] for word in words(text)
+                     if word in _FOREIGN_TOKEN_TO_LANG and word not in ignored)
+        for flag, code in FOREIGN_DUB_FLAGS.items():
+            if flag in text:
+                found.add(code)
+    else:
+        for line in lines:
+            if not FLAG_PAIR.search(line):
+                found.update(_FOREIGN_TOKEN_TO_LANG[word] for word in words(line)
+                             if word in _FOREIGN_TOKEN_TO_LANG and word not in ignored)
+    return found
+
+
 def audio_language(stream):
     tags = stream.get('tags') or {}
     raw = str(tags.get('language') or '').strip().lower()
@@ -321,7 +356,9 @@ def audio_plan(streams, native_language=None):
         return desired
     if 'jpn' in found:
         return [(found['jpn'],'jpn')]
-    return [(track, code) for code, track in found.items()][:1]
+    if 'und' in found:
+        return [(found['und'],'und')]
+    return []
 
 
 def audio_bitrate(track):
@@ -335,21 +372,40 @@ def audio_bitrate(track):
     return '512k'
 
 
+def needs_channel_layout_fix(track):
+    channels = track.get('channels') or 0
+    layout = str(track.get('channel_layout') or '').strip().lower()
+    return channels > 2 and (
+        layout == 'unknown' or (track.get('codec_name') == 'aac' and 'channel_layout' in track and not layout)
+    )
+
+
 def mux_audio(tracks):
     args=[]
     for i,(track,language) in enumerate(tracks):
         cod=f'a:{i}'
-        copy=track['codec_name']=='aac'
+        fix_layout=needs_channel_layout_fix(track)
+        copy=track['codec_name']=='aac' and not fix_layout
         args+=['-map',f"0:{track['index']}",f'-c:{cod}','copy' if copy else 'aac',
                f'-metadata:s:{cod}',f'language={language}',f'-disposition:{cod}','default' if i==0 else '0']
         if not copy:
             args += [f'-b:{cod}', audio_bitrate(track)]
+        if fix_layout:
+            target_layout = '5.1' if (track.get('channels') or 0) == 6 else 'stereo'
+            args += [f'-filter:{cod}', f'aformat=channel_layouts={target_layout}']
     return args
 
 
 def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0):
     choices = []
     preferred = item.get('preferred_language')
+    allowed_langs = set(cache_subtitles.CODES)
+    if preferred:
+        allowed_langs.add(preferred)
+    original_lang = normalize_language(item.get('original_language'))
+    if original_lang:
+        allowed_langs.add(original_lang)
+    title_words = words(item.get('name', ''))
     for stream in streams:
         if not isinstance(stream, dict):
             continue
@@ -384,6 +440,9 @@ def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0):
         avc = bool(re.search(r'(?i)(?:x264|h[. ]?264|avc)', name))
         hints = audio_hints(label, name)
         multilingual = bool(re.search(r'(?i)\b(?:multi(?:lingual|audio)?|dual[ ._-]*audio)\b',name))
+        foreign = foreign_dub_hints(label, name, title_words=title_words) - allowed_langs
+        if foreign and not hints and not multilingual:
+            continue
         language_rank = 3 if len(hints)==2 else 2 if multilingual else len(hints)
         if preferred:
             language_rank = (4 if hints=={preferred} and not multilingual else
@@ -887,6 +946,50 @@ def mobile_compatible(video, size):
             and video.get('pix_fmt') == 'yuv420p' and size <= SOURCE_LIMIT)
 
 
+def detect_audio_language(path, stream_index, duration, interrupted):
+    model = os.environ.get('LETTO_CAPTION_MODEL')
+    if (not model or not Path(model).is_dir() or not Path(cache_subtitles.WHISPER).is_file()
+            or not math.isfinite(duration) or duration <= 0):
+        return None
+    starts = []
+    for pos in (round(min(max(0, duration - 20), max(30, duration * 0.15))),
+                round(min(max(0, duration - 20), duration * 0.5))):
+        if pos not in starts:
+            starts.append(pos)
+    clip_len = min(20, max(1, round(duration)))
+    try:
+        with tempfile.TemporaryDirectory(prefix='.lang-detect-', dir=path.parent) as temp:
+            folder = Path(temp)
+            wave = folder/'sample.wav'
+            transcript = folder/'sample.json'
+            for start in starts:
+                if interrupted():
+                    raise Interrupted()
+                wave.unlink(missing_ok=True)
+                transcript.unlink(missing_ok=True)
+                if not run([FFMPEG, '-nostdin', '-v', 'error', '-y', '-ss', str(start), '-i', str(path),
+                            '-map', f'0:{stream_index}', '-t', str(clip_len),
+                            '-ac', '1', '-ar', '16000', str(wave)], interrupted, 25):
+                    continue
+                if not run([cache_subtitles.WHISPER, str(wave), '--model', model,
+                            '--task', 'transcribe', '--output-dir', str(folder),
+                            '--output-format', 'json', '--verbose', 'False'], interrupted, 90):
+                    continue
+                try:
+                    payload = json.loads(transcript.read_text())
+                except (OSError, ValueError):
+                    continue
+                segments = payload.get('segments') or []
+                if any(seg.get('no_speech_prob', 0) <= 0.6 and cache_subtitles.words(str(seg.get('text', '')))
+                       for seg in segments):
+                    detected = normalize_language(payload.get('language'))
+                    if detected:
+                        return detected
+    except OSError:
+        return None
+    return None
+
+
 def prepare(raw, trial, item, codes, interrupted, stage):
     preferred = item.get('preferred_language')
     film = item['kind'] == 'movie'
@@ -895,6 +998,24 @@ def prepare(raw, trial, item, codes, interrupted, stage):
     tracks = audio_plan(audio, native_language=None if preferred else item.get('original_language'))
     if not video or not tracks or not 240 < duration < 18000:
         return None
+    if len(tracks) == 1 and tracks[0][1] == 'und':
+        detected = detect_audio_language(raw, tracks[0][0]['index'], duration, interrupted)
+        if detected:
+            native = normalize_language(item.get('original_language'))
+            general_allowed = set(cache_subtitles.CODES) | {'jpn'} | ({native} if native else set())
+            if preferred:
+                if detected == preferred:
+                    tracks = [(tracks[0][0], detected)]
+                elif detected in general_allowed:
+                    return False
+                else:
+                    return None
+            else:
+                allowed = (set(cache_subtitles.PREFERRED_CODES) | {native}) if native else general_allowed
+                if detected in allowed:
+                    tracks = [(tracks[0][0], detected)]
+                else:
+                    return None
     # Matroska often omits per-track rates. Count only video packets so
     # large audio tracks cannot make a starved picture look acceptable.
     if not video.get('bit_rate') or video.get('bit_rate') == 'N/A':

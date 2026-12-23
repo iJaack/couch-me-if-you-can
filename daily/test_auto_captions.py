@@ -213,3 +213,21 @@ class AutoCaptionTests(unittest.TestCase):
         cues = captions.recognized_segments(transcript, 60)
         self.assertEqual(len(cues), 46)
         self.assertEqual(cues[19:21], [(19, 20, 'Dialogue 19'), (24, 25, 'Dialogue 24')])
+
+    def test_auto_model_falls_back_when_primary_auto_model_dir_is_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            whisper = root/'mlx_whisper'
+            whisper.write_text('')
+            fallback = root/'small-mlx'
+            fallback.mkdir()
+            with patch.object(captions, 'WHISPER', str(whisper)), patch.dict('os.environ', {
+                'LETTO_AUTO_CAPTION_MODEL': str(root/'deleted-hf-snapshot'),
+                'LETTO_CAPTION_MODEL': str(fallback),
+            }):
+                self.assertEqual(captions.auto_model(), str(fallback))
+            with patch.object(captions, 'WHISPER', str(whisper)), patch.dict('os.environ', {
+                'LETTO_AUTO_CAPTION_MODEL': str(root/'deleted-hf-snapshot'),
+                'LETTO_CAPTION_MODEL': str(root/'also-missing'),
+            }):
+                self.assertIsNone(captions.auto_model())

@@ -337,3 +337,17 @@ class SubtitleReviewTests(unittest.TestCase):
                 self.assertTrue(call())
                 generate.assert_called_once()
                 self.assertEqual(subs.sidecar(video, 'eng').read_text(), 'existing')
+
+    def test_included_model_accepts_live_codex_check_reason_suffix(self):
+        _, policy, status = self.availability()
+        route = policy['choose'].return_value
+        route.update(
+            action='select',
+            reason='Included allowance reported. (live Codex check; T3 snapshot stale)',
+            target=dict(providerInstanceId='codex', model=review.TERRA,
+                        options=policy['ROUTES']['general'][2]),
+        )
+        self.assertTrue(review.included_model(review.TERRA, 'codex'))
+        route['reason'] = 'Existing OpenAI credits available.'
+        self.assertFalse(review.included_model(review.TERRA, 'codex'))
+        status.assert_not_called()

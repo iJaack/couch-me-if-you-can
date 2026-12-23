@@ -1811,6 +1811,131 @@ class MediaCache(unittest.TestCase):
         self.assertFalse(svc.trakt_ok.is_set())
         self.assertTrue(svc.state.ready(CURRENT['id']))
 
+    def test_select_excludes_russian_and_foreign_dubs_for_english_show(self):
+        show = dict(CURRENT, name='My Next Guest', original_language='eng')
+        def stream(name, title, hash_char, peers=10, size='1.75 GB'):
+            return dict(
+                name='Torrentio\n1080p',
+                title=f'{title}\n👤 {peers} 💾 {size}',
+                infoHash=hash_char*40, fileIdx=0,
+                behaviorHints=dict(filename=name),
+            )
+        ru_ultradox = stream(
+            'My.Next.Guest.S02E11.1080p.Ru.Ultradox.mkv',
+            'My.Next.Guest.S02.1080p.Ru.Ultradox', '1', peers=10, size='1.75 GB')
+        ru_coldfilm = stream(
+            'My.Next.Guest.S02E11.1080p.ColdFilm.mkv',
+            'My.Next.Guest.S02.1080p.Rus.ColdFilm', '2', peers=2, size='1.74 GB')
+        eng_megusta = stream(
+            'My.Next.Guest.S02E11.1080p.HEVC.x265-MeGusta.mkv',
+            'My Next Guest S02E11 1080p HEVC x265-MeGusta', '3', peers=14, size='544 MB')
+        dual_eng_pl = stream(
+            'My.Next.Guest.S02E11.1080p.WEB-DL.H265.ENG-Lektor.PL.mkv',
+            'My Next Guest S02E11 [AUDIO #1 ENGLISH] [AUDIO #0 POLISH]', '4', peers=3, size='410 MB')
+        cakes = stream(
+            'My.Next.Guest.S02E11.1080p.WEB.H264-CAKES.mkv',
+            'My Next Guest S02E11 1080p WEB H264-CAKES\n🇬🇧 / 🇮🇹 / 🇩🇪', '5', peers=9, size='1.84 GB')
+        ranked = media.select(show, [ru_ultradox, ru_coldfilm, eng_megusta, dual_eng_pl, cakes])
+        self.assertEqual([c[1] for c in ranked], ['5'*40, '4'*40, '3'*40])
+        ru_show = dict(show, original_language='rus')
+        ru_ranked = media.select(ru_show, [ru_ultradox, eng_megusta])
+        self.assertEqual([c[1] for c in ru_ranked], ['1'*40, '3'*40])
+
+    def test_audio_plan_skips_explicit_unwanted_foreign_only_tracks(self):
+        rus = dict(index=1, codec_name='aac', tags={'language': 'rus'})
+        und = dict(index=1, codec_name='aac', tags={'language': 'und'})
+        self.assertEqual(media.audio_plan([rus]), [])
+        self.assertEqual(media.audio_plan([rus], native_language='eng'), [])
+        self.assertEqual(media.audio_plan([rus], native_language='rus'), [(rus, 'rus')])
+        self.assertEqual(media.audio_plan([und], native_language='eng'), [(und, 'und')])
+
+    def test_prepare_rejects_und_russian_audio_and_labels_und_english_audio(self):
+        raw = self.root/'source.mkv'
+        raw.write_bytes(b'raw')
+        video = dict(codec_name='h264', width=1280, height=720, pix_fmt='yuv420p',
+                     avg_frame_rate='24/1', bit_rate='2000000', duration='1200.0')
+        und = dict(index=1, codec_name='aac', tags={'language': 'und'})
+        item = dict(CURRENT, original_language='eng')
+        with patch.object(media, 'probe', return_value=(video, [und], [], 1200.0)), \
+                patch.object(media, 'detect_audio_language', return_value='rus'):
+            self.assertIsNone(media.prepare(raw, self.root, item, ('ita', 'eng'), lambda: False, lambda _: None))
+        staged_probe = (video, [dict(index=1, codec_name='aac', tags={'language': 'eng'})], [], 1200.0)
+        captured = {}
+        def fake_run(args, interrupted, timeout):
+            if args[0] == media.FFMPEG and str(args[-1]).endswith('ready.mp4'):
+                captured['cmd'] = args
+                Path(args[-1]).write_bytes(b'mp4')
+            return True
+        with patch.object(media, 'probe', side_effect=[(video, [und], [], 1200.0), staged_probe]), \
+                patch.object(media, 'detect_audio_language', return_value='eng'), \
+                patch.object(media, 'run', side_effect=fake_run), \
+                patch.object(media, 'decode_sample', return_value=True), \
+                patch.object(subtitles, 'sync_verifier', return_value=None), \
+                patch.object(subtitles, 'extract', return_value={}), \
+                patch.object(subtitles, 'find_missing', return_value={}):
+            result = media.prepare(raw, self.root, item, ('ita', 'eng'), lambda: False, lambda _: None)
+        self.assertIsNotNone(result)
+        self.assertIn('language=eng', captured['cmd'])
+
+    def test_mux_audio_reencodes_unknown_channel_layout_multichannel_aac(self):
+        broken_6ch = dict(index=1, codec_name='aac', channels=6, channel_layout='unknown')
+        ok_stereo = dict(index=2, codec_name='aac', channels=2, channel_layout='stereo')
+        ok_51 = dict(index=3, codec_name='aac', channels=6, channel_layout='5.1')
+        args = media.mux_audio([(broken_6ch, 'eng'), (ok_stereo, 'ita'), (ok_51, 'spa')])
+        self.assertEqual(args[args.index('-c:a:0')+1], 'aac')
+        self.assertEqual(args[args.index('-b:a:0')+1], '384k')
+        self.assertEqual(args[args.index('-filter:a:0')+1], 'aformat=channel_layouts=5.1')
+        self.assertEqual(args[args.index('-c:a:1')+1], 'copy')
+        self.assertEqual(args[args.index('-c:a:2')+1], 'copy')
+        self.assertNotIn('-filter:a:1', args)
+        self.assertNotIn('-filter:a:2', args)
+
+    def test_extract_accepts_embedded_non_forced_subs_for_foreign_audio_but_keeps_same_lang_strict(self):
+        cues = '\n\n'.join(
+            f'{0:02d}:{i:02d}:00.000 --> {0:02d}:{i:02d}:03.000\nLine {i}'
+            for i in range(1, 15)
+        )
+        def execute(cmd):
+            Path(cmd[-1]).write_text('WEBVTT\n\n' + cues + '\n')
+            return True
+        tracks = [
+            dict(index=2, codec_name='subrip', tags={'language': 'eng'}, disposition={'forced': 1}),
+            dict(index=3, codec_name='subrip', tags={'language': 'eng'}, disposition={'default': 1}),
+        ]
+        jpn_audio = [dict(index=1, codec_name='aac', tags={'language': 'jpn'})]
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL': str(self.root)}), \
+                patch.object(subtitles, 'WHISPER', str(self.root/'whisper')):
+            (self.root/'whisper').write_text('')
+            verify_jpn = subtitles.sync_verifier('ffmpeg', self.root/'v.mp4', jpn_audio, 1200.0, lambda *_: True)
+            got = subtitles.extract('ffmpeg', self.root/'raw.mkv', self.root, tracks, 1200.0, execute, verify_jpn)
+            self.assertEqual(list(got), ['eng'])
+            # Same-language audio still calls the timing verifier.
+            eng_audio = [dict(index=1, codec_name='aac', tags={'language': 'eng'})]
+            verify_eng = subtitles.sync_verifier('ffmpeg', self.root/'v.mp4', eng_audio, 1200.0, lambda *_: False)
+            self.assertEqual(
+                subtitles.extract('ffmpeg', self.root/'raw.mkv', self.root, tracks, 1200.0, execute, verify_eng),
+                {},
+            )
+            # Forced-only track on foreign audio is rejected.
+            self.assertEqual(
+                subtitles.extract('ffmpeg', self.root/'raw.mkv', self.root, tracks[:1], 1200.0, execute, verify_jpn),
+                {},
+            )
+        # Missing model fails closed even for foreign audio.
+        with patch.dict(os.environ, {'LETTO_CAPTION_MODEL': str(self.root/'missing')}):
+            verify_missing = subtitles.sync_verifier('ffmpeg', self.root/'v.mp4', jpn_audio, 1200.0, lambda *_: True)
+            self.assertEqual(
+                subtitles.extract('ffmpeg', self.root/'raw.mkv', self.root, tracks, 1200.0, execute, verify_missing),
+                {},
+            )
+
+    def test_state_update_propagates_original_language_to_successor_episodes(self):
+        first = dict(policy.episode(dict(SHOW, language='en'), 2, 11), aired=True)
+        second = dict(policy.episode(SHOW, 2, 12), aired=True)
+        self.assertNotIn('original_language', second)
+        self.cache.update([first], {}, [], [second], set())
+        self.assertEqual(self.cache.db['items'][second['id']]['original_language'], 'eng')
+
 
 if __name__=='__main__':
     unittest.main()

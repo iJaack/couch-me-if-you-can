@@ -112,7 +112,8 @@ def included_model(model, codex):
         return False
     route = policy['choose'](role, credits=lambda: False)
     if route['action'] == 'select':
-        return (route['reason'] == 'Included allowance reported.'
+        return (isinstance(route.get('reason'), str)
+                and route['reason'].startswith('Included allowance reported.')
                 and route['target'] == dict(providerInstanceId='codex', model=model, options=target[2]))
     if (route['action'] != 'hold' or route['reason'] not in
             ('T3 provider unavailable or stale.', 'Stale allowance snapshot.')):

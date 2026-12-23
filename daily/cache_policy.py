@@ -417,7 +417,23 @@ class State:
             prefetch=[item for item in prefetch if not self.is_dropped(item['id'])]
             watchlist_shows=[item for item in watchlist_shows if not self.is_dropped(item['id'])]
             links={key:identity for key,identity in links.items() if not self.is_dropped(identity)}
+            show_languages = {}
+            for existing in self.db['items'].values():
+                if existing.get('kind') == 'series' and existing.get('original_language'):
+                    show_languages[existing['trakt']] = existing['original_language']
+            for incoming in (*episodes, *hot, *prefetch, *watchlist_shows):
+                if incoming.get('kind') == 'series' and incoming.get('original_language'):
+                    show_languages[incoming['trakt']] = incoming['original_language']
+            for group in (episodes, hot, prefetch, watchlist_shows):
+                for item in group:
+                    if (item.get('kind') == 'series' and not item.get('original_language')
+                            and item['trakt'] in show_languages):
+                        item['original_language'] = show_languages[item['trakt']]
             self.db['items'].update({x['id']:x for x in (*episodes,*movies,*hot,*prefetch,*watchlist_shows)})
+            for existing in self.db['items'].values():
+                if (existing.get('kind') == 'series' and not existing.get('original_language')
+                        and existing['trakt'] in show_languages):
+                    existing['original_language'] = show_languages[existing['trakt']]
             self.db.update(links=links,up=[x['id'] for x in episodes],films=[x['id'] for x in movies],
                            watchlist_shows=[x['id'] for x in watchlist_shows],
                            hot=[x['id'] for x in hot],prefetch=[x['id'] for x in prefetch],
