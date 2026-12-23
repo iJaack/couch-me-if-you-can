@@ -113,7 +113,7 @@ class Dashboard:
                 item = state.db["items"].get(identity)
                 if item is None:
                     continue
-                language = state.future_language(identity)
+                language = state.future_language_choice(identity)
                 deadline = abs(state.db["retry"].get(identity, 0))
                 scheduled = identity in ordered and self.can_retry(identity)
                 prioritized = identity in urgent
@@ -136,6 +136,8 @@ class Dashboard:
                                  episode=item.get("episode"), status=status, canRetry=scheduled,
                                  retryAt=deadline if scheduled else None, language=language,
                                  prioritized=prioritized, canPrioritize=can_prioritize,
+                                 detail=state.detail(identity),
+                                 caption_stage=state.caption_stages.get(identity),
                                  attempts=state.db.get("dashboard_history", {}).get(identity, [])))
                 if len(rows) == 128:
                     break

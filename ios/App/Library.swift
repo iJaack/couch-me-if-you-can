@@ -45,12 +45,16 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var pinned: Bool?
   var prioritized: Bool?
   var stage: String?
+  var detail: String?
+  var originalLanguage: String?
   var captions: [String]?
   var offers: [String]?
 
   enum CodingKeys: String, CodingKey {
     case id, name, status, synopsis, imdb, poster, jpeg, season, type, miniseries, bytes
     case trakt, score, rating, historyId, watchedAt, episodeTitle, aired, pinned, prioritized, stage, captions, offers
+    case detail
+    case originalLanguage = "original_language"
     case episodeNumber = "episode"
     case yearNumber = "year"
     case minutes = "runtime"
@@ -63,6 +67,7 @@ struct Title: Codable, Hashable, Identifiable, Sendable {
   var availability: String {
     if ready { return "Cached on the Mini" }
     if let stage, !stage.isEmpty { return "\(stage) on Mini" }
+    if let detail, !detail.isEmpty { return detail }
     if prioritized == true { return "Prioritized" }
     return queued ? "Queued" : "Not cached"
   }
@@ -138,6 +143,11 @@ struct CacheHealth: Codable, Equatable, Sendable {
   }
 }
 
+struct SyncedTrackPreference: Codable, Equatable, Sendable {
+  var audio: String?
+  var subtitles: String?
+}
+
 struct Shelves: Codable, Sendable {
   var up: [Title] = []
   var library: [Title] = []
@@ -150,6 +160,7 @@ struct Shelves: Codable, Sendable {
   var health: CacheHealth?
   var futureLanguageAfter: [String: [Int]]?
   var futureLanguages: [String: String]?
+  var trackPreferences: [String: SyncedTrackPreference]?
   var guide: [Channel]?
   var liveChannels: [LiveChannel]?
   var personalized: [String: [Title]]?

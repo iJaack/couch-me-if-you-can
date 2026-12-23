@@ -136,6 +136,9 @@ def card(data,identity,status="Unavailable"):
         row["jpeg"]=jpeg
     if isinstance(data.get("episodeTitle"),str):
         row["episodeTitle"]=data["episodeTitle"][:120]
+    native = data.get("original_language")
+    if isinstance(native, str) and re.fullmatch(r"[a-z]{2,3}", native):
+        row["original_language"] = native
     if type(data.get("aired")) is bool:
         row["aired"]=data["aired"]
     service=data.get("service")
@@ -222,6 +225,10 @@ class Companion:
                 result["prioritized"]=state["prioritized"]
             if isinstance(state.get("stage"),str) and state["stage"]:
                 result["stage"]=state["stage"]
+            if isinstance(state.get("detail"), str) and state["detail"]:
+                result["detail"] = state["detail"]
+            if state.get("original_language"):
+                result["original_language"] = state["original_language"]
             if state.get("subtitles"):
                 result["captions"]=[k for k in ("ita","eng","spa") if k in state["subtitles"]]
             return result
@@ -266,8 +273,9 @@ class Companion:
             live = channels(self.base, guide_feed.get('guide', {}))
         return dict(liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
-                    capabilities=["guide","providers","retention","captions","prioritize","health"],
+                    capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences"],
                     health=public.get("health"),
+                    trackPreferences=public.get("trackPreferences"),
                     futureLanguageAfter=public.get("futureLanguageAfter"),
                     futureLanguages=public.get("futureLanguages"))
 
@@ -492,10 +500,21 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=="/v1/future-language":
                 identity, language = data.get("id"),data.get("language")
                 if (not isinstance(identity,str) or not identity.startswith("e-")
-                        or not MEDIA.fullmatch(identity) or language not in ("ita","eng")):
+                        or not MEDIA.fullmatch(identity) or language not in ("ita","eng","original")):
                     return self.reply(400)
                 saved=self.server.backend.call("event",dict(id=identity,language=language,action="future-language"))
                 return self.reply(200,dict(language=language)) if saved.get("ok") is True else self.reply(409)
+            if u.path=="/v1/track-preference":
+                identity, audio, subtitles = (data.get(key) for key in ("id", "audio", "subtitles"))
+                if (not isinstance(identity, str) or not MEDIA.fullmatch(identity)
+                        or audio is None and subtitles is None
+                        or audio is not None and (not isinstance(audio, str)
+                                                  or not re.fullmatch(r"[a-z]{3}|original", audio))
+                        or subtitles is not None and subtitles not in ("ita", "eng", "spa", "off")):
+                    return self.reply(400)
+                saved = self.server.backend.call("event", dict(
+                    id=identity, action="track-preference", audio=audio, subtitles=subtitles))
+                return self.reply(200, dict(ok=True)) if saved.get("ok") is True else self.reply(409)
             if u.path=="/v1/prioritize":
                 identity=data.get("id")
                 if not isinstance(identity,str) or not MEDIA.fullmatch(identity):

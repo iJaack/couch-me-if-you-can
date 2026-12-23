@@ -330,6 +330,70 @@ final class TVHubTests: XCTestCase {
     }
   #endif
 
+  func testOriginalFutureLanguageHonorsCutoffAndTrackPreferencesDecode() throws {
+    let source = """
+      {
+        "up": [
+          {"id":"e-42-1-3","name":"Series","status":"Ready","synopsis":"","original_language":"jpn"},
+          {"id":"e-42-2-1","name":"Series","status":"Queued","synopsis":"","detail":"Retrying slow source"}
+        ],
+        "ready": [{"id":"m-42","name":"Film","status":"Ready","synopsis":""}],
+        "discover": [], "library": [],
+        "futureLanguageAfter":{"42":[1,3]},
+        "futureLanguages":{"42":"original"},
+        "trackPreferences":{"42":{"audio":"jpn","subtitles":"off"},"m-42":{"subtitles":"ita"}}
+      }
+      """
+    let shelves = try JSONDecoder().decode(Shelves.self, from: Data(source.utf8))
+    XCTAssertNil(shelves.playbackLanguage(for: shelves.up[0]))
+    XCTAssertEqual(shelves.playbackLanguage(for: shelves.up[1]), "original")
+    XCTAssertEqual(shelves.up[0].originalLanguage, "jpn")
+    XCTAssertNil(shelves.ready[0].originalLanguage)
+    XCTAssertEqual(shelves.up[1].availability, "Retrying slow source")
+    XCTAssertEqual(shelves.trackPreferences?[shelves.up[1].showKey]?.subtitles, "off")
+    XCTAssertEqual(shelves.trackPreferences?[shelves.ready[0].showKey]?.subtitles, "ita")
+  }
+
+  func testTrackLanguageKeepsExplicitOffAndDefaultsToEnglishThenItalian() {
+    XCTAssertEqual(TrackLanguage.code("ja-JP"), "jpn")
+    XCTAssertEqual(TrackLanguage.code("fr-CA"), "fre")
+    XCTAssertNil(TrackLanguage.code("und"))
+    XCTAssertEqual(TrackLanguage.subtitlePreference(future: "ita", synced: "off", local: "eng"), "ita")
+    XCTAssertEqual(
+      TrackLanguage.subtitlePreference(future: "original", synced: "off", local: "eng"), "off")
+    XCTAssertEqual(TrackLanguage.subtitlePreference(future: nil, synced: nil, local: "off"), "off")
+    XCTAssertEqual(
+      TrackLanguage.subtitlePreference(future: "original", synced: "ita", local: "off"), "ita")
+    XCTAssertEqual(
+      TrackLanguage.subtitlePreference(future: nil, synced: nil, local: "vtt-eng"), "vtt-eng")
+    XCTAssertNil(TrackLanguage.subtitlePreference(future: "original", synced: nil, local: nil))
+    XCTAssertEqual(TrackLanguage.automaticSubtitles(audio: "jpn", available: ["ita", "eng"]), "eng")
+    XCTAssertEqual(TrackLanguage.automaticSubtitles(audio: "ja", available: ["ita", "spa"]), "ita")
+    XCTAssertNil(TrackLanguage.automaticSubtitles(audio: "it-IT", available: ["eng"]))
+    XCTAssertNil(TrackLanguage.automaticSubtitles(audio: "eng", available: ["ita"]))
+    XCTAssertNil(TrackLanguage.automaticSubtitles(audio: "und", available: ["eng"]))
+  }
+
+  #if DEBUG && targetEnvironment(simulator)
+    func testTrackPreferenceRoundTripAcrossPairedClients() async throws {
+      let address = "http://127.0.0.1:19190"
+      let writer = Companion(
+        pairing: try await Companion.pair(address: address, code: "012345ABCDEF"))
+      let reader = Companion(
+        pairing: try await Companion.pair(address: address, code: "012345ABCDEF"))
+      let initial = try await writer.library()
+      try XCTSkipUnless(initial.capabilities?.contains("track-preferences") == true)
+      let title = try XCTUnwrap(initial.up.first(where: { $0.id == "e-3-2-9" }))
+      try await writer.setTrackPreference(audio: "original", subtitles: nil, for: title)
+      try await writer.setTrackPreference(audio: nil, subtitles: "off", for: title)
+      let refreshed = try await reader.library()
+      XCTAssertEqual(refreshed.trackPreferences?[title.showKey]?.audio, "original")
+      XCTAssertEqual(refreshed.trackPreferences?[title.showKey]?.subtitles, "off")
+      try await writer.disconnect()
+      try await reader.disconnect()
+    }
+  #endif
+
   func testCacheHealthAndPrioritizedDecodingBackwardCompatible() throws {
     let legacy =
       #"{"up":[{"id":"e-1-2-9","name":"Legacy","season":2,"episode":9,"status":"Queued","synopsis":""}],"library":[],"ready":[],"discover":[]}"#

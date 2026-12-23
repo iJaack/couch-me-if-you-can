@@ -217,6 +217,23 @@ class TestMobile(unittest.TestCase):
         self.assertEqual((status,reply),(200,{"language":"ita"}))
         self.assertEqual(self.backend.events[-1],("event",dict(payload,action="future-language")))
 
+    def test_track_preferences_require_pairing_and_preserve_explicit_off(self):
+        payload = dict(id="e-2-2-1", subtitles="off")
+        self.assertEqual(self.send("track-preference", payload)[0], 401)
+        self.pair()
+        self.assertEqual(self.send("track-preference", dict(id="m-2"))[0], 400)
+        self.assertEqual(self.send("track-preference", dict(payload, audio="ja"))[0], 400)
+        self.assertEqual(self.send("track-preference", dict(payload, subtitles="jpn"))[0], 400)
+        self.assertEqual(self.send("track-preference", payload)[:2], (200, {"ok": True}))
+        self.assertEqual(self.backend.events[-1], ("event", dict(payload, action="track-preference", audio=None)))
+        self.assertEqual(self.send("track-preference", dict(id="m-2", audio="jpn"))[0], 200)
+
+    def test_original_is_a_valid_future_choice(self):
+        self.pair()
+        payload = dict(id="e-2-2-1", language="original")
+        self.assertEqual(self.send("future-language", payload)[:2], (200, {"language": "original"}))
+        self.assertEqual(self.backend.events[-1], ("event", dict(payload, action="future-language")))
+
     def test_no_other_controls(self):
         self.pair()
         self.assertEqual(self.send("home")[0],404)
@@ -239,11 +256,17 @@ class TestMobile(unittest.TestCase):
         store(f/"media-cache/state.json",dict(items={"e-2-2-3":dict(name="Two",season=2,episode=3,secret="private")}))
         b=Companion(f)
         b.call=lambda x: dict(up={"two|2|3|Two":"e-2-2-3"},films=[dict(id="m-1",name="Film")],
-                              items={"e-2-2-3":dict(status="Ready"),"m-1":dict(status="Queued")},
+                              items={"e-2-2-3":dict(status="Ready", original_language="jpn"),
+                                     "m-1":dict(status="Queued", detail="Waiting for cache space")},
+                              trackPreferences={"2":{"audio":"jpn","subtitles":"off"}},
                               futureLanguages={"2":"eng"},futureLanguageAfter={"2":[2,2]})
         data=b.library()
         self.assertEqual([x["name"] for x in data["up"]],["Two","First"])
         self.assertEqual(data["up"][0]["status"],"Ready")
+        self.assertEqual(data["up"][0]["original_language"],"jpn")
+        self.assertEqual(data["library"][0]["detail"],"Waiting for cache space")
+        self.assertIn("track-preferences",data["capabilities"])
+        self.assertEqual(data["trackPreferences"],{"2":{"audio":"jpn","subtitles":"off"}})
         self.assertEqual(data["futureLanguageAfter"],{"2":[2,2]})
         self.assertEqual(data["futureLanguages"],{"2":"eng"})
         self.assertEqual(data["library"][0]["status"],"Queued")

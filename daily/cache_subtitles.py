@@ -143,8 +143,8 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
         return None
     if not Path(WHISPER).is_file() or not Path(model).is_dir():
         return lambda _path, _code: False
-    track_indices = {language((track.get('tags') or {}).get('language')): track['index']
-                     for track in audio}
+    track_indices = {code: track['index'] for track in audio
+                     if (code := language((track.get('tags') or {}).get('language')))}
     transcribed = {}
 
     def sample_audio(code):
@@ -182,6 +182,8 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
             transcribed[code] = sample_audio(code)
         return synchronized(path,transcribed[code])
 
+    verify.languages = frozenset(track_indices)
+    verify.audio_languages = frozenset(code for track in audio if (code := tagged_audio(track)))
     return verify
 
 
@@ -222,8 +224,13 @@ def tagged_audio(track):
 
 
 def auto_model():
-    configured = os.environ.get('LETTO_AUTO_CAPTION_MODEL') or os.environ.get('LETTO_CAPTION_MODEL')
-    return configured if configured and Path(configured).is_dir() and Path(WHISPER).is_file() else None
+    if not Path(WHISPER).is_file():
+        return None
+    for key in ('LETTO_AUTO_CAPTION_MODEL', 'LETTO_CAPTION_MODEL'):
+        configured = os.environ.get(key)
+        if configured and Path(configured).is_dir():
+            return configured
+    return None
 
 
 def recognized_segments(transcript, duration):
@@ -307,7 +314,7 @@ def write_generated_caption(path, segments):
     path.chmod(0o600)
 
 
-def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
+def generate_missing(ffmpeg, video, audio, work, duration, execute, publish, *, existing=()):
     """Fill missing sidecars from the exact cached audio. Return False for a retry."""
     model = auto_model()
     if not model or not audio or not math.isfinite(duration) or duration <= 0:
@@ -315,7 +322,7 @@ def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
 
     def exists(code):
         path = sidecar(video, code)
-        return path.exists() or path.is_symlink()
+        return code in existing or path.exists() or path.is_symlink()
 
     ordered = sorted(audio, key=lambda track: (
         bool(re.search(r'commentary|audio description|descrizione audio|audiodescripci',
@@ -385,13 +392,16 @@ def generate_missing(ffmpeg, video, audio, work, duration, execute, publish):
                     checked.add(code)
                 else:
                     okay = False
-        except (OSError, KeyError, TypeError, ValueError, ImportError):
+        except (OSError, KeyError, TypeError, ValueError, ImportError) as error:
+            print('Cache subtitles error', video.name, type(error).__name__, str(error)[:120], flush=True)
             okay = False
     return okay
 
 
 def extract(ffmpeg, source, work, tracks, duration, execute, verify=None, *, codes=CODES):
     results = {}
+    verify_languages = getattr(verify, 'languages', None)
+    audio_languages = getattr(verify, 'audio_languages', frozenset())
     def rank(track):
         flags = track.get('disposition') or {}
         return bool(flags.get('forced')),not flags.get('default')
@@ -401,8 +411,20 @@ def extract(ffmpeg, source, work, tracks, duration, execute, verify=None, *, cod
             continue
         out = work/(code+'.vtt')
         try:
-            if (execute(conversion(ffmpeg,source,out,f"0:{track['index']}")) and valid(out,duration)
-                    and (verify is None or verify(out,code))):
+            if not (execute(conversion(ffmpeg,source,out,f"0:{track['index']}")) and valid(out,duration)):
+                continue
+            if verify is None or verify_languages is None or code in verify_languages:
+                accepted = verify is None or verify(out,code)
+            else:
+                cues = CUE.findall(out.read_text(encoding='utf-8-sig'))
+                accepted = (
+                    bool(audio_languages)
+                    and not (track.get('disposition') or {}).get('forced')
+                    and (len(cues) >= 10 or duration < 300)
+                    and seconds(cues[0][0]) < duration * 0.35
+                    and seconds(cues[-1][1]) > duration * 0.55
+                )
+            if accepted:
                 results[code] = out
         except (OSError,ValueError):
             continue
@@ -443,7 +465,7 @@ def fetch(host, path):
 
 
 def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None):
-    code = item.get('preferred_language')
+    code = None if item.get('original_audio') else item.get('preferred_language')
     default_codes = CODES if item.get('kind') == 'series' else PREFERRED_CODES
     missing = set((code,) if code else default_codes) - set(existing)
     if not missing:

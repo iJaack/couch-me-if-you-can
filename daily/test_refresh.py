@@ -1,3 +1,4 @@
+import datetime as dt
 import os,tempfile,unittest,json
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +27,33 @@ class Tests(unittest.TestCase):
   first,ids=r.sort_activity(q,[])
   self.assertEqual(first,q[:1])
   self.assertEqual(r.sort_activity([],ids),([],[]))
+ def test_new_episode_changes_activity_marker_only_after_airtime(self):
+  current=dt.datetime.fromisoformat('2026-12-23T12:00:00+01:00')
+  rows=[
+   dict(first_aired='2026-12-23T11:15:00Z',episode=dict(ids=dict(trakt=91))),
+   dict(first_aired='2026-12-22T11:15:00Z',episode=dict(ids=dict(trakt=14))),
+  ]
+  def get(path):
+   if path=='/sync/last_activities':
+    return {'episodes':{},'movies':{}}
+   self.assertEqual(path,'/calendars/my/shows/2026-12-22/3')
+   return rows
+  with patch.object(r,'now',return_value=current):
+   before=r.activity_marker(get)
+  with patch.object(r,'now',return_value=current+dt.timedelta(minutes=30)):
+   after=r.activity_marker(get)
+   rows.reverse()
+   self.assertEqual(after,r.activity_marker(get))
+  self.assertNotEqual(before['aired'],after['aired'])
+  self.assertEqual(after['aired'],r.hashlib.sha256(json.dumps([14,91]).encode()).hexdigest())
+
+ def test_calendar_outage_leaves_watch_activity_available(self):
+  def get(path):
+   if path=='/sync/last_activities':
+    return {'episodes':{'watched_at':'recent'},'movies':{}}
+   raise OSError('calendar unavailable')
+  self.assertEqual(r.activity_marker(get),dict(episodes='recent',movies=None,paused=None))
+
  def test_signed_out(self):
   r.save('daily.json',{'up':[dict(name='An example',season=2,episode=2)],'picks':[]})
   with patch.object(r,'read_trakt',side_effect=RuntimeError):

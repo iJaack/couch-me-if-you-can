@@ -162,7 +162,8 @@ struct PlaybackSheet: View {
             Text("Future episodes").font(.subheadline.weight(.semibold))
             Spacer()
             if let futureLanguage {
-              Text(futureLanguage == "ita" ? "Italian" : "English").foregroundStyle(.secondary)
+              Text(["ita": "Italian", "eng": "English", "original": "Original"][futureLanguage] ?? futureLanguage)
+                .foregroundStyle(.secondary)
             }
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
           }.padding(.horizontal, 17).frame(minHeight: 54).contentShape(.rect).panelSurface()
@@ -203,6 +204,8 @@ struct PlaybackSheet: View {
       futureChoice("Italian", code: "ita")
       Divider().padding(.leading, 17)
       futureChoice("English", code: "eng")
+      Divider().padding(.leading, 17)
+      futureChoice("Original", code: "original")
     }.panelSurface()
     .disabled(savingLanguage)
     if languageError {

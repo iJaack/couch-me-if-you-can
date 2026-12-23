@@ -72,6 +72,7 @@ struct CacheQueueItem: Decodable, Identifiable, Sendable {
   let canRetry: Bool
   let retryAt: TimeInterval?
   let language: String?
+  let detail: String?
   let prioritized: Bool?
   let canPrioritize: Bool?
   let attempts: [Attempt]
@@ -83,6 +84,7 @@ struct CacheQueueItem: Decodable, Identifiable, Sendable {
 
   var languageName: String? {
     guard let language else { return nil }
+    if language == "original" { return "Original" }
     return Locale.current.localizedString(forLanguageCode: language) ?? language
   }
 }
@@ -317,17 +319,19 @@ struct ServerDashboard: View {
         badge(item.status)
       }
 
+      if let detail = item.detail, !detail.isEmpty {
+        Text(detail).foregroundStyle(.secondary)
+      } else if item.retryAt != nil, let latest = item.attempts.first {
+        Text(latest.message).foregroundStyle(.secondary)
+      }
       if let retryAt = item.retryAt {
-        if let latest = item.attempts.first {
-          Text(latest.message).foregroundStyle(.secondary)
-        }
         LabeledContent("Next attempt") {
           Text(Date(timeIntervalSince1970: retryAt), format: .dateTime.month(.abbreviated).day().hour().minute())
         }
       }
       if let language = item.languageName {
         LabeledContent("Required audio", value: language)
-        LabeledContent("Required captions", value: language)
+        if item.language != "original" { LabeledContent("Required captions", value: language) }
       }
       if item.prioritized == true {
         Label("Prioritized — moving to front", systemImage: "arrow.up.circle.fill")

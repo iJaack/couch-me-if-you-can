@@ -202,6 +202,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(typeof preferences!=='object'||Array.isArray(preferences))preferences={};
   }
 
+  var synced=episodeActions&&episodeActions.trackPreference||{};
   var future=episodeActions&&episodeActions.future;
   var after=future&&future.after;
   var preferred=episodeIdentity&&after&&
@@ -209,6 +210,13 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
      (Number(episodeIdentity[2])===after[0]&&Number(episodeIdentity[3])>after[1]))&&future.current();
 
   function remember(key,value) {
+    var kind=key==='subtitle'?'subtitles':key;
+    var code=key==='audio'?value.code:value;
+    if(episodeActions&&episodeActions.saveTrackPreference &&
+        (key==='audio' ? /^[a-z]{3}$/.test(code) : /^(ita|eng|spa|off)$/.test(code))){
+      synced[kind]=code;
+      episodeActions.saveTrackPreference(kind,code);
+    }
     preferences[key]=value;
     if(tracksKey){try {localStorage.setItem(tracksKey,JSON.stringify(preferences));} catch(ignore){}}
   }
@@ -294,12 +302,22 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     if(video.ended && completionSent && !next.disabled && document.activeElement===document.body)next.focus();
   }
 
+  var languageAliases = {
+    en:'eng',it:'ita',es:'spa',ja:'jpn',ko:'kor',fr:'fre',de:'ger',pt:'por',zh:'chi',ru:'rus',
+    hi:'hin',tr:'tur',sv:'swe',da:'dan',no:'nor',nb:'nor',nn:'nor',nl:'dut',pl:'pol',ar:'ara',
+    th:'tha',id:'ind',cs:'cze',hu:'hun',el:'gre',he:'heb',vi:'vie',uk:'ukr',ro:'rum',fi:'fin',
+    fra:'fre',deu:'ger',zho:'chi',nld:'dut',ces:'cze',ell:'gre',ron:'rum',nob:'nor',nno:'nor',
+    fas:'per',msa:'may',slk:'slo',sqi:'alb',hye:'arm',eus:'baq',kat:'geo',isl:'ice',mkd:'mac',
+    cym:'wel',mya:'bur',italian:'ita',italiano:'ita',english:'eng',inglese:'eng'
+  };
+
   function languageCode(code) {
     var key=String(code||'').toLowerCase().trim().split(/[-_]/)[0];
-    if(/^(ita|it|italian|italiano)$/.test(key))return 'ita';
-    if(/^(eng|en|english|inglese)$/.test(key))return 'eng';
-    return /^[a-z]{2,3}$/.test(key)&&key!=='und'?key:'';
+    if(languageAliases && Object.prototype.hasOwnProperty.call(languageAliases,key))return languageAliases[key];
+    return /^[a-z]{2,3}$/.test(key)&&!/^(und|mul|zxx|mis)$/.test(key)?key:'';
   }
+
+  var nativeLanguage=languageCode(episodeActions&&episodeActions.originalLanguage);
 
   function selectAudio(audio,index) {
     audio[index].enabled=true;
@@ -307,15 +325,17 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   function restoreAudio() {
-    var audio=video.audioTracks, saved=preferred?{code:preferred}:preferences.audio;
+    var audio=video.audioTracks, code=preferred||synced.audio;
+    if(code==='original')code=nativeLanguage;
+    var saved=code?{code:languageCode(code)}:preferred||synced.audio?null:preferences.audio;
     if(closed||restoredAudio||!saved||!audio||!audio.length)return;
     var best=-1;
     for(var i=0;i<audio.length;i++){
-      var track=audio[i], code=languageCode(track.language);
-      if(saved.code && code===saved.code){
+      var track=audio[i], tag=languageCode(track.language);
+      if(saved.code && tag===saved.code){
         if(best<0)best=i;
         if(saved.label && track.label===saved.label){best=i;break;}
-      }else if(!saved.code && !code && (saved.label ? track.label===saved.label :
+      }else if(!saved.code && !tag && (saved.label ? track.label===saved.label :
           saved.item===cacheId && i===saved.index)){best=i;break;}
     }
     if(best>=0){selectAudio(audio,best);restoredAudio=true;}
@@ -356,11 +376,39 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     entry.track.addEventListener('cuechange',updateCaption);
     el.addEventListener('error',function () {
       entry.failed = true;
-      if (choice===entry) setSubtitle(null);
+      if (choice===entry) { setSubtitle(null);restoreSubtitles(); }
     });
   });
-  var savedSubtitle=tracks.filter(function(entry){return entry.code===(preferred||preferences.subtitle);})[0];
-  if(savedSubtitle)setSubtitle(savedSubtitle);
+  var changedSubtitles=false;
+  function restoreSubtitles() {
+    if(closed||live||changedSubtitles)return;
+    var saved=synced.subtitles;
+    if(saved===undefined&&Object.prototype.hasOwnProperty.call(preferences,'subtitle')){
+      saved=preferences.subtitle||'off';
+    }
+    var wanted=preferred&&preferred!=='original'?preferred:saved;
+    if(wanted===undefined){
+      var audio=video.audioTracks, active='';
+      for(var i=0;audio&&i<audio.length;i++)if(audio[i].enabled)active=languageCode(audio[i].language);
+      if(!active&&audio&&audio.length===1)active=nativeLanguage;
+      if(active&&active!=='eng'&&active!=='ita'){
+        wanted=tracks.some(function(entry){return !entry.failed&&entry.code==='eng';})?'eng':'ita';
+      }
+    }
+    var selected=tracks.filter(function(entry){return !entry.failed&&entry.code===wanted;})[0]||null;
+    if(choice!==selected)setSubtitle(selected);
+  }
+
+  function discoverSubtitle(track) {
+    if((track.kind!=='subtitles'&&track.kind!=='captions')||tracks.some(function(entry){
+      return entry.track===track;
+    }))return;
+    if(!live)track.mode='disabled';
+    tracks.push({track:track,label:track.label||track.language||'Subtitles',code:languageCode(track.language)});
+    track.addEventListener('cuechange',updateCaption);
+    restoreSubtitles();
+    if(live)displayLive();
+  }
 
   function section(label) {
     var heading = document.createElement('h3');
@@ -403,6 +451,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
             selectAudio(audio,index);
             restoredAudio=true;
             remember('audio',{code:code,label:track.label||'',item:cacheId,index:index});
+            restoreSubtitles();
           });
           if(!firstAudio)firstAudio=button;
           if(track.enabled)selectedAudio=button;
@@ -410,9 +459,14 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       }
     }
     section('Subtitles');
-    var selected = option('Off',!choice,'subtitles',function () { setSubtitle(null);remember('subtitle',null); });
+    var selected = option('Off',!choice,'subtitles',function () {
+      changedSubtitles=true;setSubtitle(null);remember('subtitle','off');
+    });
     tracks.filter(function (entry) { return !entry.failed; }).forEach(function (entry) {
-      var button = option(entry.label,choice===entry,'subtitles',function () { setSubtitle(entry);remember('subtitle',entry.code); });
+      var button = option(entry.label,choice===entry,'subtitles',function () {
+        changedSubtitles=true;setSubtitle(entry);
+        if(entry.code)remember('subtitle',entry.code);
+      });
       if (choice===entry) selected = button;
     });
     if (!tracks.some(function (entry) { return !entry.failed; })) {
@@ -424,7 +478,8 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       section('Future episodes');
       var status = document.createElement('p');
       status.setAttribute('role','status');
-      [{code:'ita',label:'Italian'},{code:'eng',label:'English'}].forEach(function(entry){
+      var choices=[{code:'ita',label:'Italian'},{code:'eng',label:'English'},{code:'original',label:'Original'}];
+      choices.forEach(function(entry){
         option(entry.label,future.current()===entry.code,'future',function(confirm){
           if (savingFuture) return false;
           savingFuture=true;
@@ -435,9 +490,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
             status.textContent=ok?'':'Couldn’t save. Try again.';
             // The menu might have been reopened while the request was in flight.
             var rows=menu.querySelectorAll('[data-track-group="future"]');
-            if(!status.isConnected && rows.length===2){
-              rows[0].setAttribute('aria-pressed',String(future.current()==='ita'));
-              rows[1].setAttribute('aria-pressed',String(future.current()==='eng'));
+            if(!status.isConnected && rows.length===choices.length){
+              Array.prototype.forEach.call(rows,function(row,index){
+                row.setAttribute('aria-pressed',String(future.current()===choices[index].code));
+              });
               menu.querySelector('[data-future-status]').textContent=status.textContent;
             }
           });
@@ -474,7 +530,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     window.removeEventListener('letto-cache-state',updateNext);
     window.removeEventListener('pagehide',savePosition);
     document.removeEventListener('visibilitychange', onVisibility);
-    if(audioTracks&&audioTracks.removeEventListener)audioTracks.removeEventListener('addtrack',restoreAudio);
+    if(audioTracks&&audioTracks.removeEventListener){
+      audioTracks.removeEventListener('addtrack',restoreAudio);
+      audioTracks.removeEventListener('change',restoreSubtitles);
+    }
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -633,8 +692,18 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   }
 
   var audioTracks=video.audioTracks;
-  if(audioTracks&&audioTracks.addEventListener)audioTracks.addEventListener('addtrack',restoreAudio);
-  video.addEventListener('playing',function () { if(live)clearTimeout(fallbackTimer); started=true;restoreAudio(); display(); showControls(); });
+  if(audioTracks&&audioTracks.addEventListener){
+    audioTracks.addEventListener('addtrack',restoreAudio);
+    audioTracks.addEventListener('change',restoreSubtitles);
+  }
+  if(video.textTracks&&video.textTracks.addEventListener){
+    video.textTracks.addEventListener('addtrack',function(event){discoverSubtitle(event.track);});
+    video.textTracks.addEventListener('removetrack',function(event){
+      tracks=tracks.filter(function(entry){return entry.track!==event.track;});
+      if(choice&&choice.track===event.track){setSubtitle(null);restoreSubtitles();}
+    });
+  }
+  video.addEventListener('playing',function () { if(live)clearTimeout(fallbackTimer); started=true;restoreAudio();restoreSubtitles(); display(); showControls(); });
   video.addEventListener('timeupdate',function () {
     if(live)return;
     if (!closed && started) {
@@ -652,7 +721,10 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     }
     display();
   });
-  video.addEventListener('loadedmetadata',function () { loadPosition();restoreAudio(); display(); });
+  video.addEventListener('loadedmetadata',function () {
+    Array.prototype.forEach.call(video.textTracks||[],discoverSubtitle);
+    loadPosition();restoreAudio();restoreSubtitles();display();
+  });
   video.addEventListener('seeked',function () { if (!closed) savePosition(); });
   video.addEventListener('pause',function () { clearTimeout(fallbackTimer); if (!closed) {savePosition();activity('pause');} display(); showControls(); });
   video.addEventListener('ended',function () {
@@ -670,13 +742,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       if(started&&!fault&&fallbackTimer===null)armFallback();
     });
     video.addEventListener('playing',function(){fallbackTimer=null;});
-    if(video.textTracks&&video.textTracks.addEventListener)video.textTracks.addEventListener('addtrack',function(event){
-      var track=event.track;
-      if(track.kind!=='subtitles'&&track.kind!=='captions')return;
-      tracks.push({track:track,label:track.label||track.language||'Subtitles'});
-      track.addEventListener('cuechange',updateCaption);
-      displayLive();
-    });
+
   }
   scrubber.oninput = function () { seek(Number(scrubber.value)); };
   toggle.onclick = togglePlay;

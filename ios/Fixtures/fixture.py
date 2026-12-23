@@ -142,6 +142,7 @@ class Fixture:
         self.index=None
         self.parity=False
         self.low_disk=False
+        self.tracks={}
         self.youtube=YouTube(media)
         self.rooms=FixtureRooms(None)
         self.now=int(time.time())
@@ -172,7 +173,8 @@ class Fixture:
                     discover=[item for _,items in self.groups for item in items],
                     recommendations=[dict(heading=heading,ids=[i["id"] for i in items]) for heading,items in self.groups])
         if self.parity:
-            result.update(capabilities=["guide","providers","retention","captions","prioritize","health"],
+            result.update(capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences"],
+                          trackPreferences=self.tracks,
                           releases=[self.titles[-1]],following={"e-2-2-1":self.titles[-1]},
                           guide=[dict(id="channel-1",name="Rai 1",number=1,program="Il viaggio",
                                       start=self.now-900,end=self.now+3600)])
@@ -229,6 +231,14 @@ class Fixture:
                 progress={"m-4":dict(position=13,duration=42,source="TV",at=time.time()-3600)})
 
     def call(self,path,payload=None):
+        if path=="event" and isinstance(payload,dict) and payload.get("action")=="track-preference":
+            identity=payload["id"]
+            if not any(row["id"]==identity for row in self.titles):
+                return dict(ok=False)
+            show=identity.split("-")[1] if identity.startswith("e-") else identity
+            saved=self.tracks.setdefault(show,{})
+            saved.update({key:payload[key] for key in ("audio","subtitles") if payload.get(key) is not None})
+            return dict(ok=True)
         if path=="event" and isinstance(payload,dict) and payload.get("action")=="prioritize":
             for row in self.titles:
                 if row["id"]==payload.get("id") and row["status"]!="Ready":

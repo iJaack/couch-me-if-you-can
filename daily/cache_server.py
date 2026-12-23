@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -236,8 +237,7 @@ class Service:
                 if item:
                     immediate[item['id']] = item
                     successors[current['id']]={k:item[k] for k in ('id','name','season','episode')}
-                    if item['id'] in slow or item['trakt'] in continuing:
-                        prefetch_seeds[item['id']] = (item, seasons)
+                    prefetch_seeds[item['id']] = (item, seasons)
             for item in episodes:
                 identity, show = item['id'], item['trakt']
                 if (identity in immediate or not item['aired'] or not item.get('imdb')
@@ -250,14 +250,14 @@ class Service:
                 prefetch_seeds[identity] = (item, seasons)
             # Keep actively watched next episodes in hot (ahead of Up Next);
             # speculative multi-episode expansions go in prefetch (behind Up Next).
-            for _ in range(1, SLOW_PREFETCH_DEPTH + 1):
+            for depth in range(1, SLOW_PREFETCH_DEPTH + 1):
                 for head, (item, seasons) in list(prefetch_seeds.items()):
                     successor = policy.next_episode(item,seasons,now)
                     if not successor:
                         del prefetch_seeds[head]
                         continue
                     identity = successor['id']
-                    if head in slow or identity in retained:
+                    if (depth == 1 and head in immediate) or head in slow or identity in retained:
                         following[identity] = successor
                     prefetch_seeds[head] = (successor, seasons)
             hot = list(immediate.values())
@@ -319,6 +319,9 @@ class Service:
             return False
         if action=='future-language':
             return self.state.set_future_language(identity,data.get('language'))
+        if action=='track-preference':
+            return self.state.set_track_preference(identity, audio=data.get('audio'),
+                                                   subtitles=data.get('subtitles'))
         if action=='prioritize':
             ok = self.state.prioritize(identity)
             if ok:
@@ -552,11 +555,16 @@ class Service:
                             target_mbps=self.target_mbps if self.tv_picture else None)
                     try:
                         primary = attempt(item, commit)
-                    except cache_media.Unavailable:
-                        if not language or signature:
+                    except cache_media.Unavailable as error:
+                        if not language or signature or item.get('original_audio'):
                             raise
-                        primary, fallback_code = self.language_fallback(
-                            item, language, attempt, commit, interrupted)
+                        try:
+                            primary, fallback_code = self.language_fallback(
+                                item, language, attempt, commit, interrupted)
+                        except cache_media.Unavailable:
+                            if isinstance(error, cache_media.UnwantedDub):
+                                raise error
+                            raise
             except cache_media.Interrupted:
                 pass
             except cache_media.WaitingForSpace:
@@ -577,8 +585,15 @@ class Service:
                 if source_unavailable and signature:
                     # The current copy stays playable while the preferred one is missing.
                     retry = -PREFERRED_UPGRADE_RETRY
-                outcome = 'No complete playable source was available'
                 reason = str(error) if source_unavailable else type(error).__name__
+                if isinstance(error, cache_media.UnwantedDub):
+                    outcome = 'Skipped unwanted dub'
+                elif reason.startswith('No eligible matching source'):
+                    outcome = 'No matching source yet'
+                elif reason.startswith('No complete playable file'):
+                    outcome = 'Retrying slow source'
+                else:
+                    outcome = 'No complete playable source was available'
                 print('Cache source deferred',identity,reason,flush=True)
             else:
                 outcome = 'Ready to play'
@@ -587,7 +602,9 @@ class Service:
                     # Keep looking for the preferred language later, without
                     # replacing the playable fallback until that copy is verified.
                     retry = -PREFERRED_UPGRADE_RETRY
-                    outcome = f"Ready with {fallback_code or 'original'} audio; {language} not found yet"
+                    names = {'ita': 'Italian', 'eng': 'English'}
+                    outcome = (f"Ready with {names.get(fallback_code, 'original')} audio; "
+                               f"{names.get(language, language)} not found yet")
                 elif primary and committed_signature:
                     with self.state.wake:
                         if not self.state.is_dropped(identity):
@@ -943,18 +960,22 @@ class Service:
             self.run_workers(http)
 
     def caption_episode(self, identity, signature):
-        if self.state.file_signature(identity) != signature:
-            return False
+        with self.state.lock:
+            if (not self.state.ready(identity) or self.state.file_signature(identity) != signature
+                    or self.state.has_foreground_queue()):
+                return False
+            item = self.state.db['items'][identity].copy()
         video = self.state.file(identity)
-        _, audio, _, duration = cache_media.probe(video)
-        if not math.isfinite(duration) or duration <= 0:
+        picture, audio, subtitles, duration = cache_media.probe(video)
+        if not picture or not audio or not math.isfinite(duration) or duration <= 0:
             return False
         # The mono 16 kHz, 16-bit intermediate is at most 32 kB/s before compression.
         if shutil.disk_usage(self.work).free < policy.FREE + duration * 32_000 + 10_000_000:
             return False
 
         def interrupted():
-            return self.stop.is_set() or self.state.file_signature(identity) != signature
+            return (self.stop.is_set() or self.state.has_foreground_queue()
+                    or self.state.file_signature(identity) != signature)
 
         def publish(code, caption):
             with self.state.lock, cache_subtitles.media_lock(self.media):
@@ -963,12 +984,59 @@ class Service:
                 target = cache_subtitles.sidecar(video, code)
                 if not target.exists() and not target.is_symlink():
                     os.replace(caption, target)
-                    print('Cache subtitles generated', identity, code, flush=True)
+                    print('Cache subtitles backfilled', identity, code, flush=True)
                 return True
 
-        return cache_subtitles.generate_missing(
-            cache_media.FFMPEG, video, audio, self.work, duration,
-            lambda args, timeout: cache_media.run(args, interrupted, timeout), publish)
+        existing = {code for code in cache_subtitles.CODES
+                    if cache_subtitles.sidecar(video, code).is_file()}
+        existing.update(code for track in subtitles
+                        if (code := cache_subtitles.language((track.get('tags') or {}).get('language'))))
+        if existing.issuperset(cache_subtitles.CODES):
+            return True
+        with self.state.lock:
+            self.state.caption_stages[identity] = 'Checking subtitles'
+        try:
+            def execute(args, timeout=30):
+                return cache_media.run(args, interrupted, timeout)
+
+            with tempfile.TemporaryDirectory(prefix='caption-lookup-', dir=self.work) as directory:
+                if interrupted():
+                    return False
+                verify = cache_subtitles.sync_verifier(cache_media.FFMPEG, video, audio, duration, execute)
+                found = cache_subtitles.find_missing(cache_media.FFMPEG, video, Path(directory), item,
+                                                    picture, duration, existing, execute, verify)
+                for code, path in found.items():
+                    if publish(code, path):
+                        existing.add(code)
+            if interrupted():
+                return False
+            with self.state.lock:
+                self.state.caption_stages[identity] = 'Generating subtitles'
+            return cache_subtitles.generate_missing(
+                cache_media.FFMPEG, video, audio, self.work, duration, execute, publish, existing=existing)
+        finally:
+            with self.state.lock:
+                self.state.caption_stages.pop(identity, None)
+
+    def backfill_audio(self, identity, signature):
+        def interrupted():
+            with self.state.lock:
+                return (self.stop.is_set() or self.state.has_foreground_queue()
+                        or identity in self.state.live() or identity in self.state.downloads
+                        or self.state.file_signature(identity) != signature)
+
+        if interrupted() or shutil.disk_usage(self.work).free < policy.FREE + policy.SOURCE_LIMIT:
+            return False
+        with tempfile.TemporaryDirectory(prefix='audio-repair-', dir=self.work) as directory:
+            result = cache_media.repair_cached_audio(self.state.file(identity), Path(directory), interrupted)
+            if interrupted():
+                return False
+            if result:
+                staged, reason = result
+                if not self.state.commit_audio_repair(identity, signature, staged):
+                    return False
+                print('Cache audio repaired', identity, reason, flush=True)
+            return True
 
     def inspect_pictures(self):
         """Probe each published file once so clients can show what they really play."""
@@ -990,24 +1058,34 @@ class Service:
 
     def backfill_captions(self):
         next_check = {}
+        audio_checked = {}
         while not self.stop.is_set():
             with self.state.lock:
-                episodes = {identity: self.state.file_signature(identity)
-                            for identity in self.state.db['items'] if identity.startswith('e-')}
+                ready = {identity: self.state.file_signature(identity)
+                         for identity in self.state.db['items']
+                         if identity.startswith(('e-', 'm-')) and self.state.ready(identity)}
             next_check = {identity: record for identity, record in next_check.items()
-                          if episodes.get(identity) == record[0]}
-            for identity, signature in episodes.items():
-                if self.stop.is_set():
-                    return
-                if not signature or next_check.get(identity, (None, 0))[1] > time.monotonic():
-                    continue
+                          if ready.get(identity) == record[0]}
+            audio_checked = {identity: signature for identity, signature in audio_checked.items()
+                             if ready.get(identity) == signature}
+            for identity in sorted(ready):
+                if self.stop.is_set() or self.state.has_foreground_queue():
+                    break
+                signature = ready[identity]
                 try:
                     if shutil.disk_usage(self.work).free < policy.FREE:
                         break
+                    if audio_checked.get(identity) != signature and self.backfill_audio(identity, signature):
+                        signature = self.state.file_signature(identity)
+                        audio_checked[identity] = signature
+                    if not cache_subtitles.auto_model() or next_check.get(identity, (None, 0))[1] > time.monotonic():
+                        continue
                     okay = self.caption_episode(identity, signature)
                 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                         cache_media.Interrupted):
                     okay = False
+                if self.state.has_foreground_queue():
+                    break
                 if not okay and not self.stop.is_set():
                     print('Cache subtitles deferred', identity, flush=True)
                 next_check[identity] = (signature, time.monotonic() + (600 if okay else 3600))
@@ -1023,8 +1101,7 @@ class Service:
         for index,ports in enumerate(cache_media.ACTIVE_PORT_PAIRS):
             movies_first = index == len(cache_media.ACTIVE_PORT_PAIRS) - 1
             background.append(threading.Thread(target=self.download,args=(ports,movies_first,True),daemon=True))
-        if cache_subtitles.auto_model():
-            background.append(threading.Thread(target=self.backfill_captions, daemon=True))
+        background.append(threading.Thread(target=self.backfill_captions, daemon=True))
         for thread in background:
             thread.start()
         # Optional picture work must never take down the playback service.

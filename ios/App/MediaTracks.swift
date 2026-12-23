@@ -2,6 +2,13 @@ import AVFoundation
 import Observation
 
 extension Title {
+  var showKey: String {
+    if id.hasPrefix("e-") {
+      return id.split(separator: "-").dropFirst().first.map(String.init) ?? id
+    }
+    return id
+  }
+
   var trackKey: String {
     guard category == .show else { return id }
     if let imdb { return "show-\(imdb)" }
@@ -30,7 +37,7 @@ extension Shelves {
       let season = Int(parts[2]), let episode = Int(parts[3]),
       let after = futureLanguageAfter?[String(parts[1])], after.count == 2,
       (season, episode) > (after[0], after[1]),
-      let code = futureLanguages?[String(parts[1])], code == "ita" || code == "eng"
+      let code = futureLanguages?[String(parts[1])], ["ita", "eng", "original"].contains(code)
     else { return nil }
     return code
   }
@@ -50,6 +57,40 @@ extension Screening {
   }
 }
 
+enum TrackLanguage {
+  static func code(_ value: String?) -> String? {
+    guard let tag = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      .split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init),
+      tag.range(of: "^[a-z]{2,3}$", options: .regularExpression) != nil,
+      !["und", "mul", "zxx", "mis"].contains(tag)
+    else { return nil }
+    return aliases[tag] ?? tag
+  }
+
+  private static let aliases = [
+    "en": "eng", "it": "ita", "es": "spa", "ja": "jpn", "ko": "kor",
+    "fr": "fre", "de": "ger", "pt": "por", "zh": "chi", "ru": "rus",
+    "hi": "hin", "tr": "tur", "sv": "swe", "da": "dan", "no": "nor",
+    "nb": "nor", "nn": "nor", "nl": "dut", "pl": "pol", "ar": "ara",
+    "th": "tha", "id": "ind", "cs": "cze", "hu": "hun", "el": "gre",
+    "he": "heb", "vi": "vie", "uk": "ukr", "ro": "rum", "fi": "fin",
+    "fra": "fre", "deu": "ger", "zho": "chi", "nld": "dut", "ces": "cze",
+    "ell": "gre", "ron": "rum", "nob": "nor", "nno": "nor", "fas": "per",
+    "msa": "may", "slk": "slo", "sqi": "alb", "hye": "arm", "eus": "baq",
+    "kat": "geo", "isl": "ice", "mkd": "mac", "cym": "wel", "mya": "bur",
+  ]
+
+  static func subtitlePreference(future: String?, synced: String?, local: String?) -> String? {
+    let saved = synced ?? local
+    return future == "original" ? saved : future ?? saved
+  }
+
+  static func automaticSubtitles(audio: String?, available: [String]) -> String? {
+    guard let audio = code(audio), audio != "eng", audio != "ita" else { return nil }
+    return ["eng", "ita"].first(where: available.contains)
+  }
+}
+
 struct TrackPreferences: Codable {
   var audio: String?
   var subtitles: String?
@@ -63,6 +104,9 @@ final class MediaTracks {
     let name: String
     let option: AVMediaSelectionOption?
     var sidecar: String? = nil
+    var languageCode: String? {
+      TrackLanguage.code(sidecar ?? option?.extendedLanguageTag ?? option?.locale?.identifier)
+    }
     var id: String {
       if let sidecar { return "vtt-" + sidecar }
       guard let option else { return "off" }
@@ -77,6 +121,7 @@ final class MediaTracks {
   private weak var item: AVPlayerItem?
   var warning: String?
   private var changedSubtitles = false
+  private var pendingPreference: Task<Void, Never>?
   private var cues = [String: [Caption]]()
 
   func caption(at seconds: Double) -> String? {
@@ -104,7 +149,10 @@ final class MediaTracks {
   func load(_ item: AVPlayerItem, title: Title, model: Screening) async {
     self.item = item
     let language = model.shelves.playbackLanguage(for: title)
+    let synced = model.shelves.trackPreferences?[title.showKey]
     let preference = model.snapshot.tracks?[title.trackKey]
+    let savedAudio = language ?? synced?.audio
+    let preferredAudio = savedAudio == "original" ? TrackLanguage.code(title.originalLanguage) : savedAudio
     let movie = model.playbackFile
     for kind in [TrackKind.audio, .subtitles] {
       let trait: AVMediaCharacteristic = kind == .audio ? .audible : .legible
@@ -134,29 +182,23 @@ final class MediaTracks {
         choices.append(Choice(name: name, option: option))
       }
       options[kind] = choices
-      let saved = kind == .audio ? preference?.audio : preference?.subtitles
-      if let language {
-        let tags = language == "ita" ? ["it", "ita"] : ["en", "eng"]
-        let matching = choices.first { choice in
-          guard let option = choice.option else { return false }
-          let tag = option.extendedLanguageTag ?? option.locale?.identifier ?? ""
-          return tags.contains(String(tag.lowercased().prefix { $0 != "-" && $0 != "_" }))
+      if kind == .audio {
+        if savedAudio == "original", preferredAudio == nil {
+          if let fileDefault = group.defaultOption { item.select(fileDefault, in: group) }
+        } else if let choice = choices.first(where: { choice in
+          if let preferredAudio { return choice.languageCode == TrackLanguage.code(preferredAudio) }
+          return choice.id == preference?.audio
+        }) {
+          item.select(choice.option, in: group)
+        } else if savedAudio == "original", let fileDefault = group.defaultOption {
+          item.select(fileDefault, in: group)
         }
-        if let matching {
-          item.select(matching.option, in: group)
-        } else if kind == .subtitles && group.allowsEmptySelection {
-          item.select(nil, in: group)
-        }
-      } else if let choice = choices.first(where: { $0.id == saved }) {
-        item.select(choice.option, in: group)
       }
       update(kind)
     }
-    guard groups[.subtitles]?.allowsEmptySelection != false, let client = model.client else {
-      return
-    }
     for (code, name) in Caption.languages where title.captions?.contains(code) == true {
-      guard let file = try? await Caption.load(title, code: code, movie: movie, client: client)
+      guard groups[.subtitles]?.allowsEmptySelection != false, let client = model.client,
+        let file = try? await Caption.load(title, code: code, movie: movie, client: client)
       else { continue }
       let parsed = await Task.detached(priority: .utility) { Caption.parse(file) }.value
       guard !parsed.isEmpty, self.item === item, !Task.isCancelled else { continue }
@@ -168,10 +210,25 @@ final class MediaTracks {
       if options[.subtitles]?.contains(where: { $0.name == choice.name }) == true { continue }
       cues[choice.id] = parsed
       options[.subtitles]?.append(choice)
-      let wanted = language.map { "vtt-" + $0 } ?? preference?.subtitles
-      if !changedSubtitles && wanted == choice.id {
-        select(choice, kind: .subtitles, title: title, model: model, remember: false)
-      }
+    }
+    guard !changedSubtitles, self.item === item, !Task.isCancelled,
+      let choices = options[.subtitles] else { return }
+    let saved = TrackLanguage.subtitlePreference(
+      future: language, synced: synced?.subtitles, local: preference?.subtitles)
+    let selected: Choice?
+    if let saved {
+      selected = choices.first { $0.id == saved }
+        ?? choices.first { $0.languageCode != nil && $0.languageCode == TrackLanguage.code(saved) }
+    } else {
+      let audioChoices = options[.audio] ?? []
+      let active = audioChoices.first { $0.id == current[.audio] }
+      let audio = active?.languageCode ?? (audioChoices.count == 1 ? title.originalLanguage : nil)
+      let automatic = TrackLanguage.automaticSubtitles(
+        audio: audio, available: choices.compactMap(\.languageCode))
+      selected = choices.first { automatic != nil && $0.languageCode == automatic }
+    }
+    if let choice = selected ?? choices.first(where: { $0.id == "off" }) {
+      select(choice, kind: .subtitles, title: title, model: model, remember: false)
     }
   }
 
@@ -207,6 +264,22 @@ final class MediaTracks {
     if kind == .audio { saved.audio = choice.id } else { saved.subtitles = choice.id }
     preferences[title.trackKey] = saved
     model.snapshot.tracks = preferences
+    let code = choice.id == "off" ? "off" : choice.languageCode
+    let audio = kind == .audio && code?.count == 3 ? code : nil
+    let subtitles = kind == .subtitles && ["ita", "eng", "spa", "off"].contains(code ?? "") ? code : nil
+    if let client = model.client, audio != nil || subtitles != nil {
+      var synced = model.snapshot.shelves.trackPreferences ?? [:]
+      var tracks = synced[title.showKey] ?? SyncedTrackPreference()
+      if let audio { tracks.audio = audio }
+      if let subtitles { tracks.subtitles = subtitles }
+      synced[title.showKey] = tracks
+      model.snapshot.shelves.trackPreferences = synced
+      let previous = pendingPreference
+      pendingPreference = Task {
+        await previous?.value
+        try? await client.setTrackPreference(audio: audio, subtitles: subtitles, for: title)
+      }
+    }
     model.persist()
   }
 }
