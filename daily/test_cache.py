@@ -1881,7 +1881,12 @@ class MediaCache(unittest.TestCase):
         broken_6ch = dict(index=1, codec_name='aac', channels=6, channel_layout='unknown')
         ok_stereo = dict(index=2, codec_name='aac', channels=2, channel_layout='stereo')
         ok_51 = dict(index=3, codec_name='aac', channels=6, channel_layout='5.1')
-        args = media.mux_audio([(broken_6ch, 'eng'), (ok_stereo, 'ita'), (ok_51, 'spa')])
+        eac3_side = dict(index=4, codec_name='eac3', channels=6, channel_layout='5.1(side)')
+        aac_side = dict(index=5, codec_name='aac', channels=6, channel_layout='5.1(side)')
+        args = media.mux_audio([
+            (broken_6ch, 'eng'), (ok_stereo, 'ita'), (ok_51, 'spa'),
+            (eac3_side, 'eng'), (aac_side, 'ita'),
+        ])
         self.assertEqual(args[args.index('-c:a:0')+1], 'aac')
         self.assertEqual(args[args.index('-b:a:0')+1], '384k')
         self.assertEqual(args[args.index('-filter:a:0')+1], 'aformat=channel_layouts=5.1')
@@ -1889,6 +1894,37 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(args[args.index('-c:a:2')+1], 'copy')
         self.assertNotIn('-filter:a:1', args)
         self.assertNotIn('-filter:a:2', args)
+        self.assertEqual(args[args.index('-c:a:3')+1], 'aac')
+        self.assertEqual(args[args.index('-b:a:3')+1], '384k')
+        self.assertEqual(args[args.index('-filter:a:3')+1], 'aformat=channel_layouts=5.1')
+        self.assertEqual(args[args.index('-c:a:4')+1], 'aac')
+        self.assertEqual(args[args.index('-b:a:4')+1], '384k')
+        self.assertEqual(args[args.index('-filter:a:4')+1], 'aformat=channel_layouts=5.1')
+
+    @unittest.skipUnless(Path(media.FFMPEG).is_file() and Path(media.FFPROBE).is_file(),
+                         'Requires the cache worker media tools')
+    def test_mux_audio_canonicalizes_51_side_eac3_to_51_aac(self):
+        src = self.root/'side51.mkv'
+        out = self.root/'canonical51.mp4'
+        subprocess.run([
+            media.FFMPEG, '-nostdin', '-v', 'error', '-y',
+            '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=24',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+            '-af', 'aformat=channel_layouts=5.1(side)', '-t', '2',
+            '-c:v', 'libx264', '-c:a', 'eac3', str(src),
+        ], check=True, timeout=30)
+        _, audio, _, _ = media.probe(src)
+        subprocess.run([
+            media.FFMPEG, '-nostdin', '-v', 'error', '-y', '-i', str(src),
+            '-map', '0:v:0', '-c:v', 'copy',
+            *media.mux_audio([(audio[0], 'eng')]),
+            '-movflags', '+faststart', str(out),
+        ], check=True, timeout=30)
+        _, out_audio, _, _ = media.probe(out)
+        self.assertEqual(out_audio[0]['codec_name'], 'aac')
+        self.assertEqual(out_audio[0]['channels'], 6)
+        self.assertEqual(out_audio[0]['channel_layout'], '5.1')
+        self.assertFalse(media.needs_channel_layout_fix(out_audio[0]))
 
     def test_extract_accepts_embedded_non_forced_subs_for_foreign_audio_but_keeps_same_lang_strict(self):
         cues = '\n\n'.join(

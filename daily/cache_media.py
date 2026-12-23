@@ -372,12 +372,26 @@ def audio_bitrate(track):
     return '512k'
 
 
+def canonical_aac_layout(track):
+    channels = track.get('channels') or 0
+    if channels <= 2:
+        return None
+    if channels == 6:
+        return '5.1'
+    if channels == 8:
+        return '7.1'
+    return 'stereo'
+
+
 def needs_channel_layout_fix(track):
     channels = track.get('channels') or 0
+    if channels <= 2:
+        return False
     layout = str(track.get('channel_layout') or '').strip().lower()
-    return channels > 2 and (
-        layout == 'unknown' or (track.get('codec_name') == 'aac' and 'channel_layout' in track and not layout)
-    )
+    canonical = canonical_aac_layout(track)
+    if track.get('codec_name') == 'aac':
+        return layout == 'unknown' or (bool(layout) and layout != canonical) or ('channel_layout' in track and not layout)
+    return True
 
 
 def mux_audio(tracks):
@@ -391,8 +405,7 @@ def mux_audio(tracks):
         if not copy:
             args += [f'-b:{cod}', audio_bitrate(track)]
         if fix_layout:
-            target_layout = '5.1' if (track.get('channels') or 0) == 6 else 'stereo'
-            args += [f'-filter:{cod}', f'aformat=channel_layouts={target_layout}']
+            args += [f'-filter:{cod}', f'aformat=channel_layouts={canonical_aac_layout(track)}']
     return args
 
 
@@ -1056,7 +1069,7 @@ def prepare(raw, trial, item, codes, interrupted, stage):
             or v.get('pix_fmt') != 'yuv420p' or cache_picture.frame_rate(v) > 60.01
             or v.get('color_transfer') in ('smpte2084', 'arib-std-b67')
             or not abs(float(v.get('duration', end))-duration) <= 2
-            or any(x['codec_name'] != 'aac' for x in a)
+            or any(x['codec_name'] != 'aac' or needs_channel_layout_fix(x) for x in a)
             or [audio_language(x) for x in a] != [lang for _, lang in tracks]
             or (film and not movie_video_matches(runtime, v, a, end))
             or not 0 < staged.stat().st_size <= SOURCE_LIMIT
@@ -1389,6 +1402,8 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
         if offset < 0:
             filters.append(f'adelay={round(-offset / rate * 1000)}:all=1')
         filters.extend(['apad', f'atrim=duration={duration:.6f}'])
+        if target_layout := canonical_aac_layout(donor):
+            filters.append(f'aformat=channel_layouts={target_layout}')
         cmd = [FFMPEG, '-nostdin', '-v', 'error', '-i', str(base), '-i', str(raw),
                '-map', '0:v:0', '-map', '0:a', '-map', f"1:{donor['index']}", '-c', 'copy',
                f'-c:a:{index}', 'aac', f'-b:a:{index}', audio_bitrate(donor),
