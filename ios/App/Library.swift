@@ -433,7 +433,7 @@ final class Screening {
           $0.catalogueID == old.catalogueID && $0.ready
         } ?? old
       }
-      selection = selection.mapValues { old in cards.first { $0.id == old.id } ?? old }
+      reconcileSelection(with: cards)
       route = .privateNetwork
       persist()
     } catch {
@@ -445,6 +445,21 @@ final class Screening {
       return
     }
     await syncActivity()
+  }
+
+  func reconcileSelection(with cards: [Title]) {
+    selection = selection.reduce(into: [:]) { result, entry in
+      let (destination, old) = entry
+      if let updated = cards.first(where: { $0.id == old.id }) {
+        result[destination] = updated
+      } else if destination != .home
+        || downloads.available.contains(where: { $0.id == old.id })
+        || playing == old
+        || showDetail
+      {
+        result[destination] = old
+      }
+    }
   }
 
   func maintainConnection() async {

@@ -108,6 +108,92 @@ async function verifyViewer(browser, app, nextEntry) {
   }
 }
 
+async function verifyDefaultUpNext(browser, app, dockFirst) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
+  let releaseFeed
+  const initialFeed = new Promise(resolve => { releaseFeed = resolve })
+  let refreshed = false
+  try {
+    page.setDefaultTimeout(5000)
+    await page.addInitScript(() => {
+      window.webOSSystem = { launchParams: '{"lettoShortcut":true}' }
+      localStorage.setItem('letto.viewer', 'cinema')
+    })
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url())
+      const send = json => route.fulfill({ json, headers: { 'Access-Control-Allow-Origin': '*' } })
+      if (url.href === cache + '/api/state') return send({
+        up: { 'georgie-mandy-s-first-marriage|2|9|Example': episode },
+        items: { [episode]: { status: 'Ready' } },
+      })
+      if (url.href === cache + '/api/home') return send({ ok: true })
+      if (url.origin !== origin) return route.abort()
+      if (url.pathname === '/catalog.js') return route.fulfill({
+        contentType: 'application/javascript',
+        body: 'window.lettoCatalog = ' + JSON.stringify({
+          ranked: [{
+            name: 'Abbott Elementary', app: 'com.disney.disneyplus-prod', source: 'Disney+',
+            description: 'An optimistic teacher takes on the daily chaos of a Philadelphia school.',
+            color: '#514069',
+          }],
+          films: [], live: [],
+        }),
+      })
+      if (url.pathname === '/daily.json') {
+        await initialFeed
+        return send({
+          date: '2026-12-14', upSource: 'trakt', cacheBase: cache,
+          up: [{
+            name: 'Example', slug: 'georgie-mandy-s-first-marriage', season: 2, episode: 9,
+            ...(refreshed ? { episodeTitle: 'Refreshed episode title' } : {}),
+          }],
+          picks: [{ name: 'Abbott Elementary', fixed: 0 }],
+        })
+      }
+      return route.fulfill({ path: path.join(app, url.pathname) })
+    })
+
+    await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' })
+    const hero = page.locator('.hero h1')
+    const dock = page.locator('.dock button').first()
+    const primary = page.locator('.resumeAction')
+    await hero.filter({ hasText: 'Abbott Elementary' }).waitFor()
+    if (dockFirst) {
+      await page.keyboard.press('ArrowUp')
+      assert.ok(await dock.evaluate(button => button === document.activeElement))
+    }
+
+    // Let the fallback render and accept input before releasing the delayed response.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    releaseFeed()
+    const heading = page.locator('#rail0 .heading.current').filter({ hasText: 'Up next' })
+    await heading.waitFor()
+    assert.equal(await hero.textContent(), 'Example')
+    assert.match(await primary.getAttribute('aria-label'), /Example/)
+    if (dockFirst) {
+      assert.ok(await dock.evaluate(button => button === document.activeElement))
+      await page.keyboard.press('ArrowDown')
+    }
+    await page.locator('.resumeAction:focus').waitFor()
+    if (dockFirst) return
+
+    await page.keyboard.press('ArrowDown')
+    await page.locator('#rail0 .showCard.active:focus').filter({ hasText: 'Example' }).waitFor()
+    await page.keyboard.press('ArrowDown')
+    const abbott = page.locator('#rail1 .showCard.active:focus').filter({ hasText: 'Abbott Elementary' })
+    await abbott.waitFor()
+    const oldCard = await abbott.elementHandle()
+    refreshed = true
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await page.waitForFunction(card => !card.isConnected, oldCard)
+    assert.equal(await hero.textContent(), 'Abbott Elementary')
+    assert.equal(await abbott.count(), 1)
+  } finally {
+    releaseFeed()
+    await page.context().close()
+  }
+}
+
 async function main() {
   assert.ok(process.argv[2], 'Pass the staged webOS Home app directory')
   const browser = await chromium.launch({ channel: process.env.TV_TEST_CHROMIUM_CHANNEL })
@@ -117,7 +203,10 @@ async function main() {
     await verifyViewer(browser, app, null)
     await verifyViewer(browser, app, { ...next, status: 'Queued' })
     await verifyViewer(browser, app, { ...next, status: 'Ready' })
+    await verifyDefaultUpNext(browser, app, false)
+    await verifyDefaultUpNext(browser, app, true)
     console.log('TV viewer regression checks passed at 1920×1080 with absent, queued, and ready next episodes.')
+    console.log('Delayed Up next landing, explicit shelf selection, and dock focus checks passed.')
   } finally {
     await browser.close()
   }
