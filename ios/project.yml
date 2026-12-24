@@ -13,7 +13,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "1.2"
-    CURRENT_PROJECT_VERSION: "4"
+    CURRENT_PROJECT_VERSION: "5"
     TARGETED_DEVICE_FAMILY: "1,2"
     GENERATE_INFOPLIST_FILE: YES
 targets:
@@ -38,6 +38,11 @@ targets:
         product: NukeUI
       - package: Nuke
         product: Nuke
+    preBuildScripts:
+      - name: Require the direct Mini route in archives
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        script: /bin/sh "$SRCROOT/Config/check-direct-route.sh"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.jaack.tvhub
