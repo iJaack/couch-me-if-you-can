@@ -13,6 +13,28 @@ import cache_uhd as uhd
 
 
 class NativeCandidateTests(unittest.TestCase):
+    def test_uhd_brightness_difference_preserves_timing_evidence(self):
+        import random
+        def compare(offset=0, shift=24, wrong=False):
+            def frames(path, start, rate, count, output, interrupted):
+                first = round(start * rate)
+                donor = path == 'donor'
+                def frame(n):
+                    seed = n + (offset if donor else 0)
+                    if donor and wrong and start > 600:
+                        seed += 300
+                    rng = random.Random(seed)
+                    return bytes(rng.randrange(32, 180) + (shift if donor else 0)
+                                 for _ in range(media.FRAME_BYTES))
+                return tuple(frame(first + i) for i in range(count))
+            with patch.object(media, 'match_frames', side_effect=frames):
+                return media.alignment('hd', 'donor', {}, {}, 1200, 1200, Path('.'),
+                                       lambda: False, allow_luma_shift=True)
+        self.assertEqual(compare(), (1, 0))
+        self.assertNotEqual(compare(offset=3), (1, 0))
+        self.assertIsNone(compare(wrong=True))
+        self.assertIsNone(compare(shift=60))
+
     def test_native_mkv_keeps_cached_audio_and_rejects_misaligned_cut(self):
         with tempfile.TemporaryDirectory() as directory:
             trial = Path(directory)

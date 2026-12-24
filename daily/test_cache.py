@@ -230,6 +230,36 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(self.cache.claim(identity,'older-launcher','start'))
         self.assertTrue(self.cache.checkpoint(identity,current,1,dict(position=170,duration=1400)))
 
+    def test_timeout_resumes_once_only_after_progress(self):
+        choice = ((0, 2160), 'a'*40, 0, 60_000_000)
+        rates = media.DownloadRates(self.root/'rate')
+        raw = self.root/'source'
+        def attempt(size, finish):
+            raw.unlink(missing_ok=True)
+            calls = []
+            def transfer(args, check, timeout):
+                calls.append(args[:])
+                if len(calls) == 1:
+                    with raw.open('wb') as out:
+                        out.truncate(size)
+                else:
+                    self.assertEqual(args.count('--continue-at'), 1)
+                    self.assertEqual(raw.stat().st_size, size)
+                    self.assertEqual(args[-1], calls[0][-1])
+                    if finish:
+                        with raw.open('ab') as out:
+                            out.truncate(choice[3])
+                        return True
+                raise subprocess.TimeoutExpired(args, timeout)
+            with (patch.object(media.socket, 'socket'), patch.object(media.subprocess, 'Popen'),
+                  patch.object(media, 'engine_ready'), patch.object(media, 'run', side_effect=transfer)):
+                result = media.download_source(choice, self.root, lambda: False, lambda n: True,
+                                               media.PORT_PAIRS[0], rates)
+            return result, len(calls)
+        self.assertEqual(attempt(25_000_000, True), (raw, 2))
+        self.assertEqual(attempt(25_000_000, False), (None, 2))
+        self.assertEqual(attempt(0, False), (None, 1))
+
     def test_preempted_uhd_resumes_only_the_same_source(self):
         choice = ((0, 2160), 'a'*40, 0, 50_000_000)
         rates = media.DownloadRates(self.root/'rate')

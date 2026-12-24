@@ -516,6 +516,8 @@ def run(args, interrupted, timeout):
             time.sleep(.4)
         if command.returncode and args[0] == '/usr/bin/curl':
             print('Cache transfer curl exit', command.returncode, flush=True)
+            if command.returncode == 28 and args[-1].startswith('http://127.0.0.1:'):
+                raise subprocess.TimeoutExpired(args, timeout)
         return command.returncode == 0
 
 
@@ -718,19 +720,39 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
             url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
             timeout = transfer_timeout(length)
             minimum_speed = TRIAL_MIN_SPEED
-            speed_window = TRIAL_SPEED_WINDOW
+            # Large sources may need longer to find their first pieces.
+            speed_window = TRIAL_SPEED_WINDOW * (2 if length > SOURCE_LIMIT else 1)
             cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
                    '--max-time', str(timeout), '--speed-limit', str(minimum_speed),
                    '--speed-time', str(speed_window),
                    '--max-filesize', str(maxsize), '--limit-rate',
                    str(CACHE_RATE),
                    '-o', str(raw), url]
-            if raw.exists():
-                cmd[2:2] = ['--continue-at', '-']
             def check():
                 return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
             try:
-                good = run(cmd, check, timeout + 10)
+                deadline = time.monotonic() + timeout
+                good = False
+                for attempt in range(2):
+                    start = raw.stat().st_size if raw.exists() else 0
+                    request = cmd.copy()
+                    if start:
+                        request[2:2] = ['--continue-at', '-']
+                    try:
+                        good = run(request, check, timeout + 10)
+                        break
+                    except subprocess.TimeoutExpired:
+                        received = raw.stat().st_size if raw.exists() else 0
+                        timeout = int(deadline - time.monotonic())
+                        print('Cache transfer timeout bytes, remaining seconds', received, timeout, flush=True)
+                        if (attempt or received - start < 1024**2 or received >= maxsize
+                                or timeout < speed_window or check()):
+                            break
+                        # Keep the engine and its pieces alive. Curl requires a
+                        # range response before appending to the same file.
+                        cmd[cmd.index('--max-time') + 1] = str(timeout)
+                        cmd[cmd.index('--speed-time') + 1] = str(min(2 * speed_window, timeout))
+                        print('Cache transfer resuming after timeout', received, flush=True)
             except Interrupted:
                 if interrupted():
                     raise
@@ -1454,7 +1476,7 @@ def _track_has_audio(path, stream_index, duration, interrupted):
 
 
 def _frame_sweep(base, donor, positions, references, ratio, center_offset, radius_steps,
-                 fps, window, output, interrupted):
+                 fps, window, output, interrupted, *, corrected=None):
     scores = []
     for pos, ref in zip(positions, references):
         start = (pos + center_offset - radius_steps / fps) * ratio
@@ -1463,17 +1485,28 @@ def _frame_sweep(base, donor, positions, references, ratio, center_offset, radiu
         frames = match_frames(donor, start, fps / ratio, window + 2 * radius_steps, output, interrupted)
         if not frames:
             return None
-        scores.append([
-            sum(frame_distance(left, right) for left, right in zip(ref, frames[i:i + window])) / window
-            for i in range(2 * radius_steps + 1)
-        ])
+        def distances(reference):
+            return [sum(frame_distance(left, right) for left, right in zip(reference, frames[i:i + window]))
+                    / window for i in range(2 * radius_steps + 1)]
+
+        scores.append(distances(ref))
+        if corrected is not None:
+            # One exposure adjustment for the entire scene and every offset.
+            # Never fit individual frames or move the timing peak.
+            center = frames[radius_steps:radius_steps + window]
+            delta = round((sum(map(sum, center)) - sum(map(sum, ref))) / (window * FRAME_BYTES))
+            if abs(delta) > 32:
+                corrected.append(None)
+            else:
+                table = bytes(max(0, min(255, i + delta)) for i in range(256))
+                corrected.append(distances([frame.translate(table) for frame in ref]))
     if len(scores) != len(positions):
         return None
     return scores
 
 
 def alignment(base, donor, video, donor_video, duration, donor_duration, trial, interrupted,
-              *, audio=None, donor_audio=None):
+              *, audio=None, donor_audio=None, allow_luma_shift=False):
     ratios = [1.0]
     try:
         ratio = float(Fraction(video['avg_frame_rate']) / Fraction(donor_video['avg_frame_rate']))
@@ -1498,11 +1531,12 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
     moving = sum(frame_distance(ref[0], ref[-1]) >= 12 for ref in references)
     if moving < 3:
         return None
+    corrected = [] if allow_luma_shift else None
     for ratio in ratios:
         if abs(donor_duration - duration * ratio) > MAX_DURATION_DIFF:
             continue
         scores = _frame_sweep(base, donor, positions, references, ratio, 0.0, OFFSET_STEPS,
-                              MATCH_FPS, window, output, interrupted)
+                              MATCH_FPS, window, output, interrupted, corrected=corrected if ratio == 1 else None)
         if scores is not None:
             errors = [sum(column) / len(scores) for column in zip(*scores)]
             best = min(range(len(errors)), key=errors.__getitem__)
@@ -1552,6 +1586,15 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
         if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
                 and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in refined)):
             return ratio, center + (best - OFFSET_STEPS) * ratio / MATCH_FPS
+    # Only rescue an otherwise inconclusive result at zero offset. A
+    # positive match for a different cut or frame rate takes precedence.
+    if corrected and len(corrected) == len(positions) and all(corrected):
+        errors = [sum(column) / len(corrected) for column in zip(*corrected)]
+        peak = errors[OFFSET_STEPS]
+        if (peak <= 8 and min(errors[:OFFSET_STEPS] + errors[OFFSET_STEPS + 1:]) - peak >= 2.5
+                and all(scene[OFFSET_STEPS] <= min(12, min(scene) + 2) for scene in corrected)):
+            print('Cache native UHD matched after brightness correction', flush=True)
+            return 1, 0
     return None
 
 

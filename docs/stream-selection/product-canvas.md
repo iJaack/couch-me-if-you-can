@@ -41,3 +41,14 @@ successful swap. If the same replacement is interrupted while still eligible,
 defer it so background upgrades can proceed. Test both outcomes and restart
 in isolation. Use the existing retry and language records without migration.
 Retain the signed predecessor and verify idle playback before restarting.
+
+### 24 December 2026 · Recover stalled transfers and check grading differences
+
+On the Mini, retry a timed-out loopback transfer once from its existing byte
+offset only after meaningful progress, within the original time and space budget.
+Use the same source and keep cancellation and alternate sources available.
+When native UHD timing is inconclusive, test a bounded per-scene brightness
+correction with the same motion and timing evidence. Reject ambiguous, shifted
+or different cuts. Check with isolated transfers and paired video fixtures.
+No change to missing sources, playback, leases, HD retirement or stored formats.
+Keep the previous signed worker for rollback and switch only when idle.
