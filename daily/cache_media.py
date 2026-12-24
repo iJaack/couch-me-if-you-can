@@ -499,7 +499,7 @@ def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0, ski
     return distinct
 
 
-def run(args, interrupted, timeout):
+def run(args, interrupted, timeout, *, raise_timeout=False):
     with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as command:
         deadline = time.monotonic() + timeout
         while command.poll() is None:
@@ -512,6 +512,8 @@ def run(args, interrupted, timeout):
                     command.wait()
                 if interrupted():
                     raise Interrupted()
+                if raise_timeout:
+                    raise subprocess.TimeoutExpired(args, timeout)
                 return False
             time.sleep(.4)
         if command.returncode and args[0] == '/usr/bin/curl':
@@ -578,10 +580,11 @@ def movie_video_matches(runtime, video, audio, duration):
                 and matches_movie_runtime(runtime,float(video.get('duration','nan'))))
 
 
-def decode_sample(path, position, interrupted):
+def decode_sample(path, position, interrupted, *, native_uhd=False):
     return run([FFMPEG,'-nostdin','-v','error','-xerror','-abort_on','empty_output_stream',
                 '-ss',str(position),'-i',str(path),'-map','0:v:0','-map','0:a',
-                '-t','3','-f','null','-'],interrupted,25)
+                '-t','3','-f','null','-'],interrupted,120 if native_uhd else 25,
+               raise_timeout=native_uhd)
 
 
 def verify_cached_movie(path, runtime, interrupted):
@@ -1297,10 +1300,11 @@ OFFSET_STEPS = 16
 
 def match_frames(video, start, rate, count, output, interrupted):
     # Normalize resolution and cadence without comparing catalog labels.
-    if not run([FFMPEG, '-nostdin', '-y', '-v', 'error', '-ss', str(start), '-i', str(video),
+    if not run([FFMPEG, '-nostdin', '-y', '-v', 'error', '-filter_threads', '1',
+                '-threads', '2', '-ss', str(start), '-i', str(video),
                 '-map', '0:v:0', '-vf', f'fps={rate:.6f},scale=24:16:flags=area,format=gray',
                 '-frames:v', str(count), '-threads', '1', '-f', 'rawvideo', str(output)],
-               interrupted, 30):
+               interrupted, 120, raise_timeout=True):
         return ()
     raw = output.read_bytes()
     if len(raw) != count * FRAME_BYTES:

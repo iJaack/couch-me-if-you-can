@@ -158,7 +158,7 @@ def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=No
             or signature[1] * 8 / duration > bandwidth or abs(finished - duration) > 1
             or not _same_timing(donor, output) or not _same_audio(audio, tracks)
             or picture.describe(output) != picture.describe(donor)
-            or not all(media.decode_sample(staged, pos, interrupted)
+            or not all(media.decode_sample(staged, pos, interrupted, native_uhd=True)
                        for pos in (5, duration / 2, min(duration, finished) - 6))):
         print('Cache native UHD rejected', 'output verification', flush=True)
         return None

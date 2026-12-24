@@ -13,6 +13,15 @@ import cache_uhd as uhd
 
 
 class NativeCandidateTests(unittest.TestCase):
+    def test_frame_timeout_is_not_a_rejected_cut(self):
+        with patch.object(media.subprocess, 'Popen') as start, \
+                patch.object(media.time, 'monotonic', side_effect=[0, 121]):
+            child = start.return_value.__enter__.return_value
+            child.poll.return_value = None
+            with self.assertRaises(subprocess.TimeoutExpired):
+                media.match_frames('source', 5, 8, 16, Path('frames.raw'), lambda: False)
+            child.terminate.assert_called_once()
+
     def test_native_frame_check_needs_a_consistent_peak_within_50ms(self):
         video = dict(avg_frame_rate='24000/1001')
         def check(offset, wrong=False):
