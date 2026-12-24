@@ -282,7 +282,7 @@ class MediaCache(unittest.TestCase):
                                  minimum_height=2160, prepare_source=lambda raw, trial: (raw, {}, 1200))
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(media, 'candidates', return_value=[choice]))
+            listing = stack.enter_context(patch.object(media, 'candidates', return_value=[choice]))
             stack.enter_context(patch.object(media.socket, 'socket'))
             stack.enter_context(patch.object(media.subprocess, 'Popen'))
             stack.enter_context(patch.object(media, 'engine_ready'))
@@ -294,6 +294,7 @@ class MediaCache(unittest.TestCase):
                 with media.paused_uhd(self.root, identity, other, self.root):
                     self.assertFalse((self.root/'source').exists())
             stopped = lambda: False
+            listing.return_value = [(*choice[:2], n, choice[3]) for n in range(1, 8)] + [choice]
             run.side_effect = resume
             self.assertEqual(attempt(), choice)
             self.assertFalse(list(self.root.glob('paused-uhd-*')))

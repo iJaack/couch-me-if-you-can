@@ -904,7 +904,7 @@ class Service:
                 target_mbps=self.target_mbps if native else None)
             print(label, 'ready', identity, flush=True)
         except cache_media.Interrupted:
-            preempted = preempted or bool(inbox_signature)
+            preempted = preempted or native
         except cache_media.IncompleteTransfer:
             retry_after = cache_media.INCOMPLETE_TRANSFER_COOLDOWN
             print(label, 'deferred', identity, 'Incomplete download', flush=True)

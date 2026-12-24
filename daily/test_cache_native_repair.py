@@ -88,13 +88,49 @@ class NativeRepair(unittest.TestCase):
         self.now += media.INCOMPLETE_TRANSFER_COOLDOWN
         self.assertIsNotNone(self.state.take_quality_repair(native_uhd=True))
 
-    def test_inbox_timeouts_do_not_consume_or_reopen_network_attempts(self):
+    def test_uhd_recovers_after_three_attempts_and_old_six_hour_timer(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        self.state.db['quality_retries'] = {self.id: [list(self.signature), 3, self.now + 21600]}
+        self.state.persist()
+        def restart():
+            return policy.State(self.state.path, self.state.media, lambda: self.now)
+        state = restart()
+        self.assertIsNone(state.take_quality_repair(native_uhd=True))
+        self.now += 3600
+        self.assertIsNotNone(state.take_quality_repair(native_uhd=True))
+        state = restart()
+        self.assertIsNone(state.take_quality_repair(native_uhd=True))
+        self.now += 3600
+        self.assertIsNotNone(state.take_quality_repair(native_uhd=True))
+
+    def test_paused_episode_precedes_fresh_movie_but_respects_cooldown(self):
+        movie = FILM_ITEM['id']
+        self.state.update([], {}, [FILM_ITEM], [], set())
+        self.state.file(movie).write_bytes(b'film')
+        self.state.movie_checks[movie] = self.state.file_signature(movie), FILM_ITEM['runtime']
+        for key in (movie, self.id):
+            self.state.record_quality(key, 'quality', self.state.file_signature(key), dict(height=1080))
+        partial = self.service.work/('paused-uhd-' + self.id + '-' + 'a'*64)
+        partial.write_bytes(b'prefix')
+        self.state.db['quality_retries'] = {self.id: [list(self.signature), 3, self.now + 21600]}
+        self.state.persist()
+        self.state = self.service.state = policy.State(self.state.path, self.state.media, lambda: self.now)
+        self.state.movie_checks[movie] = self.state.file_signature(movie), FILM_ITEM['runtime']
+        self.state.budget = self.budget
+        job = self.state.take_quality_repair(native_uhd=True)
+        self.assertEqual(job[0]['id'], self.id)
+        with patch.object(media, 'probe'), patch.object(media, 'acquire', side_effect=media.Interrupted):
+            self.service.upgrade_quality(*job, media.PORT_PAIRS[0])
+        self.assertEqual(self.state.db['quality_retries'][self.id][1:], [3, self.now + 60])
+        self.assertEqual(self.state.take_quality_repair(native_uhd=True)[0]['id'], movie)
+
+    def test_inbox_timeouts_do_not_consume_network_attempts(self):
         self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
         inbox = self.service.directory/'native-uhd'
         inbox.mkdir()
         raw = inbox/(self.id + '.mp4')
         raw.write_bytes(b'local')
-        spent = [list(self.signature), policy.QUALITY_ATTEMPTS, self.now + 600]
+        spent = [list(self.signature), policy.QUALITY_ATTEMPTS, self.now + 3600]
         self.state.db['quality_retries'] = {self.id: spent.copy()}
         def take():
             return self.state.take_quality_repair(native_uhd=True)
@@ -105,7 +141,7 @@ class NativeRepair(unittest.TestCase):
             self.assertIsNone(take())
             self.now += 901
             self.service.upgrade_quality(*take(), media.PORT_PAIRS[0])
-            self.now += 86400
+            self.now += 900
             self.assertIsNone(take())
             raw.write_bytes(b'new local file')
             self.service.upgrade_quality(*take(), media.PORT_PAIRS[0])

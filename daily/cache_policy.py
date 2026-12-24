@@ -23,6 +23,7 @@ from cache_media import (
     matches_movie_runtime,
     movie_runtime,
     normalize_language,
+    paused_title,
 )
 
 
@@ -34,6 +35,7 @@ RETENTION = 7 * 86400
 SLOW_EPISODE_SECONDS = 5 * 60
 QUALITY_RETRY = 6 * 60 * 60
 QUALITY_ATTEMPTS = 3
+UHD_RETRY = 60 * 60
 INTRO_MISS_RETRY = 24 * 60 * 60
 INTRO_ERROR_RETRY = 60 * 60
 BLEND_RETRY = 24 * 60 * 60
@@ -250,7 +252,18 @@ class State:
         self.db.setdefault('blend_checked', {})
         self.db.setdefault('space_waiters', [])
         self._was_low_disk = bool(self.db.get('disk_low'))
-        if self.detect_external_wipe():
+        # Bring existing six-hour UHD timers forward once. Keep the same
+        # three-field row so the previous worker can still read it.
+        now = self.now()
+        paused = paused_title(self.media.parent/'work')
+        changed = False
+        for identity, retry in self.db.get('quality_retries', {}).items():
+            if retry[2] > now + UHD_RETRY:
+                quality = self.db.get('quality', {}).get(identity, {})
+                if 720 <= (quality.get('sourceHeight') or quality.get('height') or 0) < 2160:
+                    retry[2] = now if identity == paused else now + UHD_RETRY
+                    changed = True
+        if self.detect_external_wipe() or changed:
             self.persist()
 
     @property
@@ -511,6 +524,10 @@ class State:
                 return None
             queued = dict.fromkeys(self.ordered())
             candidates = queued | dict.fromkeys(self.db['items']) if native_uhd else queued
+            if native_uhd:
+                paused = paused_title(self.media.parent/'work')
+                if paused in candidates:
+                    candidates = {paused: None} | candidates
             for identity in candidates:
                 if identity in self.downloads or not self.ready(identity):
                     continue
@@ -545,9 +562,10 @@ class State:
                 source, attempts, retry_at = retries.get(identity, (None, 0, 0))
                 if source != list(signature):
                     attempts, retry_at = 0, 0
-                if attempts >= QUALITY_ATTEMPTS or retry_at > self.now():
+                if (not uhd_repair and attempts >= QUALITY_ATTEMPTS) or retry_at > self.now():
                     continue
-                retries[identity] = [list(signature), attempts + 1, self.now() + QUALITY_RETRY]
+                delay = UHD_RETRY if uhd_repair else QUALITY_RETRY
+                retries[identity] = [list(signature), attempts + 1, self.now() + delay]
                 self.persist()
                 self.downloads[identity] = 0
                 self.quality_repairs.add(identity)

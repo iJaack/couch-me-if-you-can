@@ -662,12 +662,28 @@ def source_budget(length):
 _pause_lock = threading.Lock()
 
 
+_PAUSED_NAME = re.compile(r'paused-uhd-(?:(e-\d+-\d+-\d+|m-\d+)-)?[0-9a-f]{64}')
+
+
+def paused_title(work):
+    for path in work.glob('paused-uhd-*'):
+        match = _PAUSED_NAME.fullmatch(path.name)
+        if match and match[1] and not path.is_symlink() and path.is_file():
+            return match[1]
+
+
+def paused_path(work, identity, choice):
+    key = hashlib.sha256(json.dumps([identity, *choice[1:]]).encode()).hexdigest()
+    legacy = work / ('paused-uhd-' + key)
+    if legacy.is_file() and not legacy.is_symlink():
+        return legacy
+    name = f'paused-uhd-{identity}-{key}'
+    return work / name if _PAUSED_NAME.fullmatch(name) else legacy
+
+
 @contextmanager
 def paused_uhd(work, identity, choice, trial):
-    # Both profiles share scratch space. Only retain a preempted transfer,
-    # never a stalled or rejected one. A resumed file still needs full validation.
-    key = hashlib.sha256(json.dumps([identity, *choice[1:]]).encode()).hexdigest()
-    paused = work / ('paused-uhd-' + key)
+    paused = paused_path(work, identity, choice)
     raw = trial / 'source'
     with _pause_lock:
         if not paused.is_symlink() and paused.is_file():
@@ -679,7 +695,7 @@ def paused_uhd(work, identity, choice, trial):
         if raw.is_file() and not raw.is_symlink() and 0 < raw.stat().st_size < source_budget(choice[3]):
             with _pause_lock:
                 for old in work.glob('paused-uhd-*'):
-                    if re.fullmatch(r'paused-uhd-[0-9a-f]{64}', old.name) and not old.is_dir():
+                    if _PAUSED_NAME.fullmatch(old.name) and not old.is_dir():
                         old.unlink(missing_ok=True)
                 raw.replace(paused)
                 print('Cache native UHD paused', identity, paused.stat().st_size, flush=True)
@@ -1022,6 +1038,12 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
         sd_choices = [c for c in choices if len(c[0]) >= 2 and c[0][1] < 720]
     else:
         hd_choices = choices
+        if minimum_height == 2160:
+            # Only reorder eligible choices, before applying the trial limit.
+            def fresh(choice):
+                path = paused_path(work, item['id'], choice)
+                return path.is_symlink() or not path.is_file()
+            hd_choices = sorted(choices, key=fresh)
         sd_choices = []
 
     if (chosen := try_torrent_choices(hd_choices)) is not None:

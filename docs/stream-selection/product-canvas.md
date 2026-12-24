@@ -57,3 +57,13 @@ A local UHD inbox file can be checked even after network attempts are exhausted.
 Keep its retry budget separate and bounded, with no network fallback from this
 check. A local probe timeout must not spend a network attempt. Cover cooldown,
 changed file signatures and the original playback protections in isolated tests.
+
+### 24 December 2026 · Keep retained UHD upgrades moving
+
+Retry retained HD titles hourly even after three attempts. Keep shorter transient
+delays and give interrupted transfers a minute. Prioritize a saved partial and
+its exact eligible source before fresh UHD transfers, behind foreground jobs.
+Do not reset exclusions, change SD repairs, relax validation or retire HD early.
+Check restart from old timers, source reorder, isolation and playback precedence
+with fixtures, then verify the saved offset on the idle Mini. Retain the signed
+predecessor and existing retry row format for rollback.
