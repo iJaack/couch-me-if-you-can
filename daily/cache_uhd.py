@@ -134,17 +134,21 @@ def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=No
             or max(donor['width'] / 3840, donor['height'] / 2160) < .98
             or abs(duration - end) > 1
             or not picture.usable_source(donor, donor_audio, end, raw.stat().st_size)):
+        print('Cache native UHD rejected', 'incompatible media or duration', flush=True)
         return None
     if picture._frame_metadata(raw, donor['index'], end, media.FFPROBE) is None:
+        print('Cache native UHD rejected', 'frame metadata', flush=True)
         return None
     alignment = media.alignment(source, raw, video, donor, duration, end, trial, interrupted)
     if not alignment or alignment[0] != 1 or abs(alignment[1]) > .05:
+        print('Cache native UHD rejected', 'picture alignment', flush=True)
         return None
     staged = trial/'native-uhd.mp4'
     if not media.run([media.FFMPEG, '-nostdin', '-y', '-v', 'error', '-xerror',
                       '-i', str(raw), '-i', str(source), '-map', '0:v:0', '-map', '1:a',
                       '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart+write_colr',
                       str(staged)], interrupted, 1800):
+        print('Cache native UHD rejected', 'remux', flush=True)
         return None
     signature = policy.State.signature(staged)
     output, tracks, _, finished = media.probe(staged)
@@ -155,6 +159,7 @@ def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=No
             or picture.describe(output) != picture.describe(donor)
             or not all(media.decode_sample(staged, pos, interrupted)
                        for pos in (5, duration / 2, min(duration, finished) - 6))):
+        print('Cache native UHD rejected', 'output verification', flush=True)
         return None
     return staged, picture.describe(output), finished
 

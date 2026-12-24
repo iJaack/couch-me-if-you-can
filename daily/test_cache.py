@@ -230,6 +230,44 @@ class MediaCache(unittest.TestCase):
         self.assertTrue(self.cache.claim(identity,'older-launcher','start'))
         self.assertTrue(self.cache.checkpoint(identity,current,1,dict(position=170,duration=1400)))
 
+    def test_preempted_uhd_resumes_only_the_same_source(self):
+        choice = ((0, 2160), 'a'*40, 0, 50_000_000)
+        rates = media.DownloadRates(self.root/'rate')
+        def stop(args, check, timeout):
+            self.assertNotIn('--continue-at', args)
+            Path(args[-2]).write_bytes(b'prefix')
+            raise media.Interrupted()
+
+        def resume(args, check, timeout):
+            self.assertEqual(args[args.index('--continue-at')+1], '-')
+            raw = Path(args[-2])
+            self.assertEqual(raw.read_bytes(), b'prefix')
+            with raw.open('ab') as out:
+                out.truncate(50_000_000)
+            return True
+
+        def attempt():
+            return media.acquire(CURRENT, 'fixture', self.root, lambda *args: True,
+                                 stopped, lambda size: True, media.PORT_PAIRS[0], rates,
+                                 minimum_height=2160, prepare_source=lambda raw, trial: (raw, {}, 1200))
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(media, 'candidates', return_value=[choice]))
+            stack.enter_context(patch.object(media.socket, 'socket'))
+            stack.enter_context(patch.object(media.subprocess, 'Popen'))
+            stack.enter_context(patch.object(media, 'engine_ready'))
+            run = stack.enter_context(patch.object(media, 'run', side_effect=stop))
+            stopped = Mock(side_effect=[False, True])
+            with self.assertRaises(media.Interrupted):
+                attempt()
+            for identity, other in [(NEXT['id'], choice), (CURRENT['id'], (*choice[:2], 1, choice[3]))]:
+                with media.paused_uhd(self.root, identity, other, self.root):
+                    self.assertFalse((self.root/'source').exists())
+            stopped = lambda: False
+            run.side_effect = resume
+            self.assertEqual(attempt(), choice)
+            self.assertFalse(list(self.root.glob('paused-uhd-*')))
+
     def test_source_router_switches_without_retrying_a_partial(self):
         slow, faster = 'a'*40, 'b'*40
         attempted = []

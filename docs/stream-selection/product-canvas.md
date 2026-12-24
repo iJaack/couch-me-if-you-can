@@ -20,3 +20,14 @@ watch state or expiry. Recheck existing UHD alternates like inbox files. Never
 let legacy upscaling replace these fallbacks. Test retained episode and movie
 selection, retirement, readiness and failure in isolation. Keep the prior signed
 Mini bundle and state for rollback. Existing playback and lease checks still apply.
+
+### Recovery for background UHD downloads
+
+Prefer well-seeded video when keeping the cached audio. Allow large transfers
+more time under the shared rate limit, while retaining stall, storage and
+preemption checks. Retry incomplete transfers after the source cooldown within
+the existing attempt cap. Distinguish missing sources and validation failures
+in worker logs. Preserve HD until the existing TV playback and seek gate passes.
+Keep at most one paused UHD transfer in private scratch space when interrupted.
+Resume only the same title, torrent, file index and size. Never reuse failed
+trials. Validate the complete result before offering it to the player.

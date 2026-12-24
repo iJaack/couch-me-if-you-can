@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
 from http.client import HTTPException
+import hashlib
 import json
 import math
 import os
@@ -141,6 +142,10 @@ _FOREIGN_TOKEN_TO_LANG = {token: lang for lang, tokens in FOREIGN_DUB_TOKENS.ite
 
 
 class Unavailable(Exception):
+    pass
+
+
+class IncompleteTransfer(Unavailable):
     pass
 
 
@@ -477,6 +482,9 @@ def select(item, streams, *, donor=False, tv_picture=True, minimum_height=0, ski
             healthy_peers = 2 if peer_count >= 10 else 1 if peer_count >= 3 else 0
             fits_copy = length <= SOURCE_LIMIT
             digital = bool(re.search(r'(?i)\b(?:web[. _-]?(?:dl|rip)|blu[. _-]?ray|bdrip|brrip)\b',name))
+            # Native UHD keeps the cached audio. Rank by availability instead.
+            if minimum_height == 2160:
+                language_rank = 0
             rank = (language_rank if preferred else 0, int(quality[1]), language_rank,
                     healthy_peers, digital, fits_copy and avc, fits_copy, peer_count, length)
         choices.append((rank,info_hash.lower(),index,int(length)))
@@ -506,6 +514,8 @@ def run(args, interrupted, timeout):
                     raise Interrupted()
                 return False
             time.sleep(.4)
+        if command.returncode and args[0] == '/usr/bin/curl':
+            print('Cache transfer curl exit', command.returncode, flush=True)
         return command.returncode == 0
 
 
@@ -644,6 +654,38 @@ def source_budget(length):
     return min(TV_SOURCE_LIMIT if length > SOURCE_LIMIT else SOURCE_LIMIT, length + 70_000_000)
 
 
+_pause_lock = threading.Lock()
+
+
+@contextmanager
+def paused_uhd(work, identity, choice, trial):
+    # Both profiles share scratch space. Only retain a preempted transfer,
+    # never a stalled or rejected one. A resumed file still needs full validation.
+    key = hashlib.sha256(json.dumps([identity, *choice[1:]]).encode()).hexdigest()
+    paused = work / ('paused-uhd-' + key)
+    raw = trial / 'source'
+    with _pause_lock:
+        if not paused.is_symlink() and paused.is_file():
+            paused.replace(raw)
+            print('Cache native UHD resuming', identity, raw.stat().st_size, flush=True)
+    try:
+        yield
+    except Interrupted:
+        if raw.is_file() and not raw.is_symlink() and 0 < raw.stat().st_size < source_budget(choice[3]):
+            with _pause_lock:
+                for old in work.glob('paused-uhd-*'):
+                    if re.fullmatch(r'paused-uhd-[0-9a-f]{64}', old.name) and not old.is_dir():
+                        old.unlink(missing_ok=True)
+                raw.replace(paused)
+                print('Cache native UHD paused', identity, paused.stat().st_size, flush=True)
+        raise
+
+
+def transfer_timeout(length):
+    # Allow 1 MiB/s plus startup time under the shared bandwidth cap.
+    return max(1800, min(10800, 60 + length // (1024 ** 2)))
+
+
 def download_source(choice, trial, interrupted, budget, ports, rates):
     _, info_hash, index, length = choice
     maxsize = source_budget(length)
@@ -674,7 +716,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
         try:
             engine_ready(process, ports[0], interrupted)
             url = f'http://127.0.0.1:{ports[0]}/{info_hash}/{index}'
-            timeout = 1800
+            timeout = transfer_timeout(length)
             minimum_speed = TRIAL_MIN_SPEED
             speed_window = TRIAL_SPEED_WINDOW
             cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
@@ -683,6 +725,8 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
                    '--max-filesize', str(maxsize), '--limit-rate',
                    str(CACHE_RATE),
                    '-o', str(raw), url]
+            if raw.exists():
+                cmd[2:2] = ['--continue-at', '-']
             def check():
                 return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
             try:
@@ -703,7 +747,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
         raise Interrupted()
     if not budget(0):
         raise WaitingForSpace()
-    return raw if good and raw.is_file() and raw.stat().st_size >= 20_000_000 else None
+    return raw if good and raw.is_file() and 20_000_000 <= raw.stat().st_size <= maxsize else None
 
 
 def source_id(item):
@@ -893,10 +937,10 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             return prepare(raw, trial, item, codes, interrupted, stage, defer_captions=not film)
     choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None or minimum_height > 0,
                          unreachable=unreachable, minimum_height=minimum_height, skipped_dubs=skipped_dubs)
-    attempted = False
+    attempted = incomplete = False
 
     def try_torrent_choices(subset, limit=SOURCE_TRIALS):
-        nonlocal attempted
+        nonlocal attempted, incomplete
         for choice in subset[:limit]:
             if interrupted():
                 raise Interrupted()
@@ -907,8 +951,11 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             stage('Downloading')
             with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
                 trial = Path(directory)
-                raw = download_source(choice, trial, interrupted, budget, ports, rates)
+                pause = paused_uhd(work, item['id'], choice, trial) if minimum_height == 2160 else nullcontext()
+                with pause:
+                    raw = download_source(choice, trial, interrupted, budget, ports, rates)
                 if raw is None:
+                    incomplete = True
                     if not interrupted() and failures is not None:
                         failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
                         print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
@@ -1016,6 +1063,8 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
         raise Unavailable('No eligible matching source')
     if not attempted:
         raise WaitingForSpace()
+    if incomplete and minimum_height:
+        raise IncompleteTransfer('Incomplete download')
     raise Unavailable('No complete playable file within the cache limit')
 
 

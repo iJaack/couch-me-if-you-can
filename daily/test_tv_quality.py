@@ -35,6 +35,15 @@ dv.m3u8
 
 
 class Sources(unittest.TestCase):
+    def test_video_only_upgrade_prefers_available_source_over_audio_hint(self):
+        def source(n, peers, language):
+            return dict(name='Torrentio 2160p', title=f'👤 {peers} 💾 5 GB',
+                        infoHash=str(n)*40, fileIdx=0,
+                        behaviorHints=dict(filename=f'Example.S02E11.2160p.{language}.HEVC.mkv'))
+        entries = [source(1, 1, 'ITA.ENG'), source(2, 45, 'ENG')]
+        self.assertEqual(media.select(CURRENT, entries)[0][1], '1'*40)
+        self.assertEqual(media.select(CURRENT, entries, minimum_height=2160)[0][1], '2'*40)
+
     def test_quality_respects_language_limits_and_donor_mode(self):
         def source(n, resolution, name, size):
             return dict(name=f'Torrentio {resolution}p', title=f'👤 20 💾 {size} GB',

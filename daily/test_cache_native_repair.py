@@ -72,6 +72,26 @@ class NativeRepair(unittest.TestCase):
         self.state.db['released'] = [self.id]
         self.assertIsNone(self.state.take_quality_repair(native_uhd=True))
 
+    def test_incomplete_uhd_retries_after_cooldown_without_replacing_hd(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        choice = ((0, 2160), 'a'*40, 0, 3_000_000_000)
+        with patch.object(media, 'probe'), patch.object(media, 'candidates', return_value=[choice]), \
+                patch.object(media, 'download_source', return_value=None), \
+                patch.object(media, 'toastflix_sources', return_value=[]):
+            self.service.upgrade_quality(*self.state.take_quality_repair(native_uhd=True),
+                                         media.PORT_PAIRS[0])
+        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(self.state.db['quality_retries'][self.id][1:],
+                         [1, self.now + media.INCOMPLETE_TRANSFER_COOLDOWN])
+        self.assertIsNone(self.state.take_quality_repair(native_uhd=True))
+        self.now += media.INCOMPLETE_TRANSFER_COOLDOWN
+        self.assertIsNotNone(self.state.take_quality_repair(native_uhd=True))
+
+    def test_transfer_time_tracks_size_with_bounds(self):
+        self.assertEqual(media.transfer_timeout(50_000_000), 1800)
+        self.assertGreater(media.transfer_timeout(9_000_000_000), 3600)
+        self.assertEqual(media.transfer_timeout(20_000_000_000), 10800)
+
     def test_existing_uhd_is_checked_before_network_and_not_promoted(self):
         self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
         alternate = self.state.picture_file(self.id)

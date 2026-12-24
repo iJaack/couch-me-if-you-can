@@ -828,6 +828,7 @@ class Service:
         identity = item['id']
         source = self.state.file(identity)
         native = item.get('native_uhd') is True
+        label = 'Cache native UHD' if native else 'Cache native HD'
         preempted = False
         refund = False
         retry_after = None
@@ -883,27 +884,32 @@ class Service:
                 ports, self.download_rates, minimum_height=2160 if native else 720,
                 prepare_source=prepare, failures=self.failed_sources if native else None,
                 target_mbps=self.target_mbps if native else None)
-            print('Cache native UHD ready' if native else 'Cache native HD ready', identity, flush=True)
+            print(label, 'ready', identity, flush=True)
         except cache_media.Interrupted:
             pass
+        except cache_media.IncompleteTransfer:
+            retry_after = cache_media.INCOMPLETE_TRANSFER_COOLDOWN
+            print(label, 'deferred', identity, 'Incomplete download', flush=True)
+        except cache_media.Unavailable as error:
+            print(label, 'deferred', identity, str(error), flush=True)
         except cache_media.WaitingForSpace:
             refund = True
             retry_after = 15 * 60
             self.state.note_space_wait(identity, self.work)
-            print('Cache native HD deferred', identity, 'WaitingForSpace', flush=True)
+            print(label, 'deferred', identity, 'WaitingForSpace', flush=True)
         except (cache_media.EngineBusy, cache_media.CatalogUnavailable) as error:
             refund = True
             retry_after = CATALOG_RETRY
-            print('Cache native HD deferred', identity, type(error).__name__, flush=True)
+            print(label, 'deferred', identity, type(error).__name__, flush=True)
         except (OSError, KeyError, TypeError, ValueError, OverflowError,
-                subprocess.SubprocessError, cache_media.Unavailable) as error:
-            print('Cache native HD deferred', identity, type(error).__name__, flush=True)
+                subprocess.SubprocessError) as error:
+            print(label, 'deferred', identity, type(error).__name__, flush=True)
         finally:
             try:
                 self.state.finish_quality_repair(identity, signature, preempted=preempted,
                                                  refund=refund, retry_after=retry_after)
             except OSError as error:
-                print('Cache native HD retry save deferred', identity, type(error).__name__, flush=True)
+                print(label, 'retry save deferred', identity, type(error).__name__, flush=True)
 
     def publish_native_picture(self, identity, signature, staged, quality):
         size = staged.stat().st_size
