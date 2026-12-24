@@ -1,5 +1,6 @@
 // Run with Playwright and its Chromium installed: node webos/test-viewer.cjs /path/to/staged/home
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 const path = require('node:path')
 const { chromium } = require('playwright')
 
@@ -49,6 +50,10 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
         account: 'fixture', watchlist: [{ id: film, name: 'Watchlist Film' }], ratings: [], history: [],
       })
       if (url.href === cache + '/api/home' || url.href === cache + '/api/event') return send({ ok: true })
+      if (url.href.startsWith(cache + '/media/') && url.pathname.endsWith('.vtt')) {
+        return route.fulfill({ contentType: 'text/vtt', body: 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFixture\n',
+          headers: { 'Access-Control-Allow-Origin': '*' } })
+      }
       if (url.href.startsWith(cache + '/media/')) return route.fulfill({ contentType: 'video/mp4', body: '' })
       if (url.origin === origin && url.pathname === '/daily.json') return send({
         date: '2026-12-14', upSource: 'trakt', cacheBase: cache,
@@ -95,7 +100,8 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
     const spanish = page.locator('.playerMenu').getByRole('button', { name: 'Spanish' })
     await spanish.click()
     assert.equal(await spanish.getAttribute('aria-pressed'), 'true')
-    assert.equal(await track.evaluate(el => el.track.mode), 'hidden')
+    const caption = await track.elementHandle()
+    await page.waitForFunction(el => el.track.mode === 'hidden', caption)
     await page.keyboard.press('Escape')
     const next = page.locator('.playerNext')
     assert.equal(await next.isVisible(), Boolean(nextEntry))
@@ -400,6 +406,83 @@ async function verifyProfiles(browser, app) {
   }
 }
 
+async function verifyUhdSwitch(browser, app, fixture) {
+  const page = await browser.newPage()
+  try {
+    page.setDefaultTimeout(10000)
+    await page.route(origin + '/', route => route.fulfill({ contentType: 'text/html', body: '<title>TV Hub</title>' }))
+    const bytes = fs.readFileSync(fixture)
+    await page.route(origin + '/*.mp4', route => {
+      const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || '')
+      if (!range) return route.fulfill({ body: bytes, contentType: 'video/mp4' })
+      const start = Number(range[1])
+      const end = range[2] ? Math.min(Number(range[2]), bytes.length - 1) : bytes.length - 1
+      return route.fulfill({ status: 206, body: bytes.subarray(start, end + 1), contentType: 'video/mp4',
+        headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } })
+    })
+    await page.goto(origin)
+    await page.addScriptTag({ path: path.join(app, 'icons.js') })
+    await page.addScriptTag({ path: path.join(app, 'local_playback.js') })
+    await page.evaluate(({origin, episode}) => {
+      window.uhdReports = []
+      window.openLettoLocalPlayer('Fixture episode', origin + '/hd.mp4', (_, failed) => {
+        window.uhdClosedWithFailure = failed
+      }, null, [], episode, {
+        canSwitchUhd: () => window.uhdAvailable === true,
+        switchUhd: done => done(origin + '/uhd.mp4', origin + '/hd.mp4'),
+        reportUhd: (played, done) => {
+          window.uhdReports.push(played)
+          if (done) done({ok: true})
+        },
+        checkpoint: () => {},
+        complete: () => {},
+        next: () => null,
+      })
+    }, {origin, episode})
+    const video = page.locator('video')
+    const switchUhd = page.getByRole('button', {name: 'Switch to 4K'})
+    assert.equal(await switchUhd.count(), 0)
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0)
+    await video.evaluate(video => {
+      video.pause()
+      video.currentTime = 6
+    })
+    await page.waitForFunction(() => {
+      const video = document.querySelector('video')
+      return !video.seeking && Math.abs(video.currentTime - 6) < .1
+    })
+    await page.evaluate(() => {
+      window.uhdAvailable = true
+      window.dispatchEvent(new Event('letto-cache-state'))
+    })
+    await switchUhd.focus()
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => {
+      const video = document.querySelector('video')
+      return video.currentSrc.endsWith('/uhd.mp4') && !video.seeking && Math.abs(video.currentTime - 6) < .1
+    })
+    assert.equal(await video.evaluate(video => video.paused), true)
+    assert.deepEqual(await page.evaluate(() => window.uhdReports), [])
+    await video.evaluate(video => video.play())
+    await page.waitForFunction(() => window.uhdReports[0] === true)
+    const beforeFailure = await video.evaluate(video => {
+      const position = video.currentTime
+      video.dispatchEvent(new Event('error'))
+      return position
+    })
+    await page.waitForFunction(at => {
+      const video = document.querySelector('video')
+      return video.currentSrc.endsWith('/hd.mp4') && !video.seeking && video.currentTime >= at
+    }, beforeFailure)
+    assert.deepEqual(await page.evaluate(() => window.uhdReports), [true, false])
+    await page.keyboard.press('Escape')
+    assert.equal(await page.evaluate(() => window.uhdClosedWithFailure), true)
+    console.log('The player preserves position and pause on a 4K switch, confirms playback and restores HD on failure.')
+  } finally {
+    await page.context().close()
+  }
+}
+
 async function main() {
   assert.ok(process.argv[2], 'Pass the staged webOS Home app directory')
   const browser = await chromium.launch({ channel: process.env.TV_TEST_CHROMIUM_CHANNEL, executablePath: process.env.TVHUB_CHROMIUM })
@@ -413,6 +496,7 @@ async function main() {
     await verifyViewer(browser, app, { ...next, status: 'Ready' }, true)
     await verifyDefaultUpNext(browser, app, false)
     await verifyDefaultUpNext(browser, app, true)
+    if (process.env.TV_TEST_VIDEO) await verifyUhdSwitch(browser, app, process.env.TV_TEST_VIDEO)
     console.log('TV viewer regression checks passed at 1920×1080 with absent, queued, and ready next episodes.')
     console.log('Skip Intro and natural-end Next Episode remote, cancel, and countdown checks passed.')
     console.log('Delayed Up next landing, explicit shelf selection, and dock focus checks passed.')

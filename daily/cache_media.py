@@ -764,12 +764,14 @@ def toastflix_sources(item, unreachable=None):
 
 
 def download_toastflix(url, headers, trial, interrupted, budget, *, preferred_language=None,
-                       byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None):
+                       byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None,
+                       prefer_hd=False, native_uhd=False):
     try:
         parsed = public_target(url)
         if parsed.path.lower().endswith('.m3u8'):
             return download_hls(url, headers, trial, interrupted, budget, preferred_language,
-                                byte_limit=byte_limit, duration=duration, target_mbps=target_mbps)
+                                byte_limit=byte_limit, duration=duration, target_mbps=target_mbps,
+                                prefer_hd=prefer_hd, native_uhd=native_uhd)
         host = parsed.hostname
         address = public_address(host)
     except (OSError, ValueError):
@@ -804,11 +806,12 @@ def download_toastflix(url, headers, trial, interrupted, budget, *, preferred_la
 
 
 def download_hls(url, headers, trial, interrupted, budget, preferred_language=None, *,
-                 byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None):
+                 byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None, prefer_hd=False, native_uhd=False):
     raw = trial/'source.mkv'
     def new_relay():
         return PlaylistRelay(headers, byte_limit, LANGUAGE_CODES, preferred_language,
-                             duration=duration, target_mbps=target_mbps)
+                             duration=duration, target_mbps=target_mbps,
+                             prefer_hd=prefer_hd, native_uhd=native_uhd)
 
     relay = new_relay()
     deadline = time.monotonic() + HLS_TIMEOUT
@@ -855,7 +858,8 @@ def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachab
     Listings under the canonical ID do not hide the alternate ID: when the
     canonical transfers fail, the next attempt still reaches the alternate copy.
     """
-    purpose = ('donor:' if donor else 'primary:') + (item.get('preferred_language') or '')
+    purpose = ('donor:' if donor else 'native-uhd:' if minimum_height == 2160 else 'primary:')
+    purpose += item.get('preferred_language') or ''
     groups = []
     for source in source_ids(item):
         streams = fetch_listing(addon, source_id(source), item['kind'])
@@ -877,6 +881,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
+    purpose = ('native-uhd:' if minimum_height == 2160 else 'primary:') + (preferred or '')
     default_codes = cache_subtitles.PREFERRED_CODES if film else cache_subtitles.CODES
     codes = (preferred,) if preferred and not item.get('original_audio') else default_codes
     if film and not movie_runtime(runtime):
@@ -885,7 +890,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
     skipped_dubs = set()
     if prepare_source is None:
         def prepare_source(raw, trial):
-            return prepare(raw, trial, item, codes, interrupted, stage)
+            return prepare(raw, trial, item, codes, interrupted, stage, defer_captions=not film)
     choices = candidates(item, addon, failures, tv_picture=tv_upgrade is not None or minimum_height > 0,
                          unreachable=unreachable, minimum_height=minimum_height, skipped_dubs=skipped_dubs)
     attempted = False
@@ -912,7 +917,7 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                     result = prepare_source(raw, trial)
                 except CaptionsUnavailable:
                     if not interrupted() and failures is not None:
-                        failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, 'primary:' + preferred)
+                        failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, purpose)
                         print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
                     continue
                 except (ValueError, KeyError, subprocess.CalledProcessError):
@@ -920,11 +925,14 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                 if result is False:
                     # The file could still supply tracks in another language.
                     if failures is not None and not interrupted():
-                        failures.reject(item['id'], choice, 'primary:' + preferred)
+                        failures.reject(item['id'], choice, purpose)
                     continue
                 if result is None:
                     if failures is not None and not interrupted():
-                        failures.reject(item['id'], choice)
+                        if minimum_height == 2160:
+                            failures.reject(item['id'], choice, purpose)
+                        else:
+                            failures.reject(item['id'], choice)
                     continue
                 if commit(*result):
                     if tv_upgrade:
@@ -935,6 +943,10 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
 
     if minimum_height == 0:
         hd_choices = [c for c in choices if len(c[0]) < 2 or c[0][1] >= 720]
+        if not film:
+            # Keep the existing language order within each picture tier.
+            hd_choices.sort(key=lambda c: {1080: 0, 720: 1, 2160: 2}.get(c[0][1], 0)
+                            if len(c[0]) >= 2 else 0)
         sd_choices = [c for c in choices if len(c[0]) >= 2 and c[0][1] < 720]
     else:
         hd_choices = choices
@@ -951,9 +963,15 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
         if minimum_height and UPSCALE.search(title):
             continue
         options = {}
+        is_hls = urlsplit(url).path.lower().endswith('.m3u8')
+        if is_hls:
+            if not film and minimum_height == 0:
+                options['prefer_hd'] = True
+            if minimum_height == 2160:
+                options['native_uhd'] = True
         if target_mbps:
             options['target_mbps'] = target_mbps
-        if (tv_upgrade and urlsplit(url).path.lower().endswith('.m3u8')
+        if ((tv_upgrade or minimum_height == 2160) and is_hls
                 and budget(2 * TV_SOURCE_LIMIT + SOURCE_LIMIT + 100_000_000)):
             options['byte_limit'] = TV_SOURCE_LIMIT
         elif not budget(3 * SOURCE_LIMIT + 100_000_000):
@@ -1089,7 +1107,7 @@ def repair_cached_audio(video, work, interrupted):
         return None
 
 
-def prepare(raw, trial, item, codes, interrupted, stage):
+def prepare(raw, trial, item, codes, interrupted, stage, *, defer_captions=False):
     def reject(reason):
         print('Cache prepare rejected', item['id'], reason, flush=True)
         return None
@@ -1186,9 +1204,10 @@ def prepare(raw, trial, item, codes, interrupted, stage):
     execute = lambda args: run(args, interrupted, 30)
     verify = cache_subtitles.sync_verifier(FFMPEG, staged, a, end, execute)
     captions = cache_subtitles.extract(FFMPEG, raw, trial, subtitles, end, execute, verify, codes=codes)
-    captions.update(cache_subtitles.find_missing(FFMPEG, raw, trial, item, v, end,
-                                               captions, execute, verify))
-    if preferred and not item.get('original_audio') and preferred not in captions:
+    if not defer_captions:
+        captions.update(cache_subtitles.find_missing(FFMPEG, raw, trial, item, v, end,
+                                                   captions, execute, verify))
+    if not defer_captions and preferred and not item.get('original_audio') and preferred not in captions:
         caption = None
         if item['kind'] == 'series':
             caption = cache_subtitles.transcribe_episode(

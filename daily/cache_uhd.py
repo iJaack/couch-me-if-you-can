@@ -29,7 +29,9 @@ def _scale(video):
 
 
 def _same_timing(before, after):
-    return (abs(float(before['duration']) - float(after['duration'])) <= .1
+    before_duration, after_duration = media.stream_duration(before), media.stream_duration(after)
+    return (before_duration is not None and after_duration is not None
+            and abs(before_duration - after_duration) <= .1
             and abs(float(before.get('start_time', 0)) - float(after.get('start_time', 0))) <= .03)
 
 
@@ -120,6 +122,41 @@ def prepare_native_repair(source, original, raw, trial, interrupted):
                                            duration, interrupted)):
         return None
     return staged, (signature, picture.describe(out)), finished
+
+
+def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=None):
+    """Keep the playable copy's audio and timeline and verify a native UHD picture."""
+    video, audio, subtitles, duration = original
+    donor, donor_audio, _, end = media.probe(raw)
+    if (not video or not audio or subtitles or duration <= 16 or not donor
+            or any(track['codec_name'] != 'aac' for track in audio)
+            or not picture._compatible_hevc(donor, False) or not picture._picture(donor)
+            or max(donor['width'] / 3840, donor['height'] / 2160) < .98
+            or abs(duration - end) > 1
+            or not picture.usable_source(donor, donor_audio, end, raw.stat().st_size)):
+        return None
+    if picture._frame_metadata(raw, donor['index'], end, media.FFPROBE) is None:
+        return None
+    alignment = media.alignment(source, raw, video, donor, duration, end, trial, interrupted)
+    if not alignment or alignment[0] != 1 or abs(alignment[1]) > .05:
+        return None
+    staged = trial/'native-uhd.mp4'
+    if not media.run([media.FFMPEG, '-nostdin', '-y', '-v', 'error', '-xerror',
+                      '-i', str(raw), '-i', str(source), '-map', '0:v:0', '-map', '1:a',
+                      '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart+write_colr',
+                      str(staged)], interrupted, 1800):
+        return None
+    signature = policy.State.signature(staged)
+    output, tracks, _, finished = media.probe(staged)
+    bandwidth = (target_mbps * 1_000_000) if target_mbps else picture.TV_MAX_RATE
+    if (not signature or signature[1] > media.TV_SOURCE_LIMIT or not output
+            or signature[1] * 8 / duration > bandwidth or abs(finished - duration) > 1
+            or not _same_timing(donor, output) or not _same_audio(audio, tracks)
+            or picture.describe(output) != picture.describe(donor)
+            or not all(media.decode_sample(staged, pos, interrupted)
+                       for pos in (5, duration / 2, min(duration, finished) - 6))):
+        return None
+    return staged, picture.describe(output), finished
 
 
 def check_quality(source, destination, interrupted):
@@ -278,7 +315,7 @@ def _convert(state, work, identity, job, cancelled):
             state.wake.notify_all()
 
 
-def automatic(state, work, stop, picture_worker):
+def automatic(state, work, stop, picture_worker, *, native_uhd=False):
     """Process only primaries enrolled at download time, including after a restart."""
     print('Automatic UHD worker started', flush=True)
     while not stop.is_set():
@@ -291,7 +328,9 @@ def automatic(state, work, stop, picture_worker):
             def cancelled():
                 # _convert checks this under state.lock before reserving the file and
                 # during encoding. Let foreground queue, audio and language changes go first.
-                return (stop.is_set() or state.db.get('auto_uhd', {}).get(identity) is not job
+                wait_for_native = (native_uhd and identity.startswith('e-')
+                                   and (state.priority_tier(identity) <= 2 or identity in state.db['pins']))
+                return (stop.is_set() or wait_for_native or state.db.get('auto_uhd', {}).get(identity) is not job
                         or identity in state.pending_blends or identity in state.blends
                         or state.has_foreground_queue(exclude=identity)
                         or state.replacement(identity, job['source'], state.future_language(identity)))
