@@ -663,7 +663,8 @@ class Service:
             with self.state.lock:
                 if self.state.commit(identity,path,prioritize_next,captions,duration,
                                      language=code if fallback else language,signature=signature,
-                                     fallback_for=language if fallback else None):
+                                     fallback_for=language if fallback else None,
+                                     defer_captions=item['kind'] == 'series' and not reuse):
                     committed_signature = self.state.file_signature(identity)
                     if reuse:
                         self.state.follow_uhd_remux(identity, signature)
@@ -714,7 +715,12 @@ class Service:
                             raise error
                         raise
         except cache_media.Interrupted:
-            pass
+            # A declined commit can leave exactly the same replacement eligible.
+            # Genuine preemption, lease or preference changes follow normal scheduling.
+            if signature and not committed_signature and not interrupted():
+                retry = -cache_media.INCOMPLETE_TRANSFER_COOLDOWN
+                outcome = 'Language replacement deferred'
+                print('Cache language replacement deferred', identity, flush=True)
         except cache_media.WaitingForSpace:
             retry = -900
             waiting_for_space = self.state.note_space_wait(identity, self.work)

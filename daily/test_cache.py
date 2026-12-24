@@ -635,6 +635,49 @@ class MediaCache(unittest.TestCase):
             Service.language_fallback(item, 'eng', Mock(side_effect=media.Unavailable('x')),
                                       Mock(), lambda: False)
 
+    def test_preferred_replacement_yields_to_uhd_and_publishes_pending_captions(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc = Service(self.root, dict(lan='10.77.0.21', clients=['10.77.0.22'], token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        state = svc.state
+        state.now = lambda: self.now
+        svc.trakt_ok.set()
+        state.update([CURRENT], {}, [], [], set())
+        state.set_future_language(CURRENT['id'], 'ita')
+        key = NEXT['id']
+        state.update([NEXT], {'card':key}, [], [], set())
+        video = state.file(key)
+        video.write_bytes(b'english')
+        old = subtitles.sidecar(video, 'eng')
+        old.write_text('old cut')
+        signature = state.file_signature(key)
+        state.record_language(key, signature, 'eng')
+        state.record_quality(key, 'quality', signature, dict(height=1080))
+        with patch.object(media, 'acquire', side_effect=media.Interrupted):
+            svc.download_item(state.take(), media.PORT_PAIRS[0], True)
+        self.assertEqual(video.read_bytes(), b'english')
+        self.assertTrue(old.exists())
+        self.assertIsNone(state.task())
+        self.assertFalse(state.has_foreground_queue())
+        self.assertEqual(state.db['retry'][key], -(NOW + 1800))
+        self.now += 1800
+
+        def acquire(item, addon, work, commit, *args, **kwargs):
+            self.assertEqual(item['preferred_language'], 'ita')
+            staged = self.root/'verified.mp4'
+            staged.write_bytes(b'italian')
+            self.assertTrue(commit(staged, {}, 1200))
+            return ((), 'b'*40, 2, 1)
+
+        with patch.object(media, 'acquire', side_effect=acquire):
+            svc.download_item(state.take(), media.PORT_PAIRS[0], True)
+        restarted = policy.State(state.path, state.media, lambda: self.now)
+        self.assertEqual(video.read_bytes(), b'italian')
+        self.assertFalse(old.exists())
+        self.assertEqual(restarted.pending_caption(key), 'ita')
+        self.assertTrue(restarted.ready(key))
+        self.assertIsNone(restarted.task())
+
     def test_worker_publishes_fallback_audio_when_preferred_language_has_no_source(self):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             base = Path(directory)

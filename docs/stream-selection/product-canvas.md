@@ -31,3 +31,13 @@ in worker logs. Preserve HD until the existing TV playback and seek gate passes.
 Keep at most one paused UHD transfer in private scratch space when interrupted.
 Resume only the same title, torrent, file index and size. Never reuse failed
 trials. Validate the complete result before offering it to the player.
+
+### Language replacement retries
+
+The Mini can publish a verified episode with the requested audio while matching
+captions are pending, including when replacing another language. Preserve lease,
+signature, movie and language checks. Remove captions from the old cut on a
+successful swap. If the same replacement is interrupted while still eligible,
+defer it so background upgrades can proceed. Test both outcomes and restart
+in isolation. Use the existing retry and language records without migration.
+Retain the signed predecessor and verify idle playback before restarting.

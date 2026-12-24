@@ -1184,7 +1184,7 @@ class State:
             return todo_tier < my_tier and todo_tier <= 1
 
     def commit(self, identity, staged, prioritize_next=True, captions=None, duration=None, *,
-               language=None, signature=None, fallback_for=None):
+               language=None, signature=None, fallback_for=None, defer_captions=False):
         with self.lock, cache_subtitles.media_lock(self.media):
             film = identity.startswith('m-')
             runtime = self.db['items'].get(identity,{}).get('runtime')
@@ -1195,7 +1195,10 @@ class State:
                                 fallback_for=fallback_for):
                 return False
             original_audio = self.future_language_choice(identity) == 'original'
-            if language and not original_audio and (not captions or language not in captions):
+            # Episode preparation has verified the requested audio. The caption
+            # worker follows the new file signature when extraction yields no match.
+            pending = defer_captions and not film and captions is not None
+            if language and not original_audio and not pending and (not captions or language not in captions):
                 return False
             if film and (duration is None or not matches_movie_runtime(runtime,duration)):
                 return False
