@@ -565,7 +565,7 @@ class Service:
             video, audio, _, _ = cache_media.probe(raw)
             if not video or (not self.upscale and video['codec_name'] != 'hevc'):
                 return
-            if (item['kind'] == 'series' and video.get('width') and video.get('height')
+            if (video.get('width') and video.get('height')
                     and cache_picture.nominal_height(video) == 2160):
                 source = self.state.file(identity)
 
@@ -839,7 +839,7 @@ class Service:
                              or self.state.has_foreground_queue(exclude=identity)
                              or (native and self.state.peer and self.state.peer.has_foreground_queue()))
                 return (self.stop.is_set() or not self.trakt_ok.is_set()
-                        or preempted or identity not in self.state.ordered()
+                        or preempted or not self.state.repair_eligible(identity, native)
                         or self.state.file_signature(identity) != signature
                         or not self.state.download_budget(identity, 0, self.work))
 
@@ -860,8 +860,13 @@ class Service:
                     return cache_uhd.prepare_native_uhd(source, original, raw, trial, interrupted, self.target_mbps)
 
                 inbox = self.directory/'native-uhd'
-                local = inbox/f'{identity}.mp4'
-                if not inbox.is_symlink() and (local_signature := self.state.signature(local)):
+                sources = [] if inbox.is_symlink() else [inbox/f'{identity}.mp4']
+                if self.state.picture(identity) in ('hdr', 'uhd'):
+                    sources.append(self.state.picture_file(identity))
+                for local in sources:
+                    local_signature = self.state.signature(local)
+                    if not local_signature:
+                        continue
                     if self.state.download_budget(identity, local_signature[1], self.work):
                         with tempfile.TemporaryDirectory(prefix='native-uhd-', dir=self.work) as directory:
                             result = prepare(local, Path(directory))
@@ -1358,7 +1363,7 @@ class Service:
             thread.start()
         # Optional picture work must never take down the playback service.
         upgrades = []
-        if (self.directory/'uhd-plan.json').is_file():
+        if not self.tv_picture and (self.directory/'uhd-plan.json').is_file():
             upgrades.append(cache_uhd.migrate)
         if self.auto_4k:
             upgrades.append(partial(cache_uhd.automatic, native_uhd=self.tv_picture))

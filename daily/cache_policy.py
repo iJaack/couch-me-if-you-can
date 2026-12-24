@@ -322,7 +322,7 @@ class State:
         with self.lock, cache_subtitles.media_lock(self.media):
             output = self.signature(staged)
             if (not signature or self.file_signature(identity) != signature or not self.ready(identity)
-                    or identity not in self.ordered() or not output
+                    or not self.repair_eligible(identity, native_quality is not None) or not output
                     or (identity in self.live() and (native_quality is None
                                                      or self.picture_file(identity).exists()))
                     or output[1] > self.picture_reservations.get(identity, 0)
@@ -393,6 +393,8 @@ class State:
                     continue
                 original, output = self.file_signature(identity), tuple(row['file'])
                 os.replace(self.picture_file(identity), self.file(identity))
+                if identity.startswith('m-'):
+                    self.movie_checks[identity] = output, self.db['items'][identity]['runtime']
                 for owner in (self, self.peer):
                     if owner is None or identity not in owner.db['items']:
                         continue
@@ -493,20 +495,32 @@ class State:
                     pending.append((identity, 'tv_quality', path, self.signature(path)))
             return pending
 
+    def repair_eligible(self, identity, native):
+        if not native:
+            return identity in self.ordered()
+        item = self.db['items'].get(identity)
+        return bool(item and self.owns(identity) and item.get('aired') and item.get('imdb')
+                    and (identity not in self.db['watched'] or identity in self.db['pins'])
+                    and (identity.startswith('e-') or
+                         (identity.startswith('m-') and movie_runtime(item.get('runtime')))))
+
     def take_quality_repair(self, *, native_uhd=False):
         with self.lock:
             if self.quality_repairs or self.has_foreground_queue():
                 return None
-            for identity in self.ordered():
-                if (not identity.startswith('e-') or identity in self.downloads or not self.ready(identity)):
+            queued = dict.fromkeys(self.ordered())
+            candidates = queued | dict.fromkeys(self.db['items']) if native_uhd else queued
+            for identity in candidates:
+                if identity in self.downloads or not self.ready(identity):
                     continue
                 found = self.quality(identity)
                 if not found:
                     continue
                 height = found.get('sourceHeight', found['height']) if found.get('upscaled') else found['height']
-                hd_repair = 0 < height < 720 and identity not in self.live()
+                hd_repair = (identity in queued and identity.startswith('e-')
+                             and 0 < height < 720 and identity not in self.live())
                 uhd_repair = (native_uhd and 720 <= height < 2160
-                              and (self.priority_tier(identity) <= 2 or identity in self.db['pins'])
+                              and self.repair_eligible(identity, True)
                               and not self.native_picture(identity, include_failed=True)
                               and (not self.picture_file(identity).exists() or identity not in self.live()))
                 if not hd_repair and not uhd_repair:
