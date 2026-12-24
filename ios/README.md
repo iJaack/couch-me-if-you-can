@@ -179,6 +179,14 @@ Leave the fixture running in that terminal while testing. Only a simulator Debug
 
 ## Internal beta
 
+Git ignores `Config/Local.xcconfig`, so every new checkout or worktree needs its own copy. On the Mini, restore the household file before generating the project.
+
+```sh
+cp "$HOME/Library/Application Support/Couch Me If You Can/ios-Local.xcconfig" Config/Local.xcconfig
+```
+
+Archiving fails if the direct route is missing. After export, check that `TVHubDirectHost` and `TVHubDirectAddress` in the app’s Info.plist are filled in.
+
 Archive the TVHub Release scheme for iOS. Use a matching App Store distribution profile for `me.jaack.tvhub` and export with `testFlightInternalTestingOnly=true`. Verify the signature, version, build, distribution entitlements and exported internal-only flag. Use the authorized asc profile to confirm the exact App Store Connect record and upload. Verify processing and internal group membership before calling the build available.
 
 On a physical Duo, test Wi-Fi only, cellular only, both enabled and both disabled. With both enabled start a Wi-Fi download and turn Wi-Fi off. Verify no video bytes on cellular until permission is granted. Recheck the size, pause, wait, cancel, and try a fresh transfer. With both off, relaunch, play and seek a completed copy, remove it and verify recovery. Then turn on cellular alone and use Tailscale. Check search, cached playback, seeking, an interruption and retry, and resume after relaunch. Check both panels, rotation, Split View, VoiceOver and larger text. Simulator captures and Mac access to the private endpoint cover separate parts of this path.
