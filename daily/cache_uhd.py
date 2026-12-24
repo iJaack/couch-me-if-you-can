@@ -140,7 +140,7 @@ def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=No
         print('Cache native UHD rejected', 'frame metadata', flush=True)
         return None
     alignment = media.alignment(source, raw, video, donor, duration, end, trial, interrupted,
-                                allow_luma_shift=True)
+                                native_uhd=True)
     if not alignment or alignment[0] != 1 or abs(alignment[1]) > .05:
         print('Cache native UHD rejected picture alignment', alignment or 'inconclusive', flush=True)
         return None

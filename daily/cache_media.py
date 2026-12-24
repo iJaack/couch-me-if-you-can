@@ -1476,7 +1476,7 @@ def _track_has_audio(path, stream_index, duration, interrupted):
 
 
 def _frame_sweep(base, donor, positions, references, ratio, center_offset, radius_steps,
-                 fps, window, output, interrupted, *, corrected=None):
+                 fps, window, output, interrupted):
     scores = []
     for pos, ref in zip(positions, references):
         start = (pos + center_offset - radius_steps / fps) * ratio
@@ -1485,28 +1485,44 @@ def _frame_sweep(base, donor, positions, references, ratio, center_offset, radiu
         frames = match_frames(donor, start, fps / ratio, window + 2 * radius_steps, output, interrupted)
         if not frames:
             return None
-        def distances(reference):
-            return [sum(frame_distance(left, right) for left, right in zip(reference, frames[i:i + window]))
-                    / window for i in range(2 * radius_steps + 1)]
-
-        scores.append(distances(ref))
-        if corrected is not None:
-            # One exposure adjustment for the entire scene and every offset.
-            # Never fit individual frames or move the timing peak.
-            center = frames[radius_steps:radius_steps + window]
-            delta = round((sum(map(sum, center)) - sum(map(sum, ref))) / (window * FRAME_BYTES))
-            if abs(delta) > 32:
-                corrected.append(None)
-            else:
-                table = bytes(max(0, min(255, i + delta)) for i in range(256))
-                corrected.append(distances([frame.translate(table) for frame in ref]))
+        scores.append([
+            sum(frame_distance(left, right) for left, right in zip(ref, frames[i:i + window])) / window
+            for i in range(2 * radius_steps + 1)
+        ])
     if len(scores) != len(positions):
         return None
     return scores
 
 
+def native_frame_offset(base, donor, video, donor_video, positions, output, interrupted):
+    """Resolve a near-zero UHD match at actual frame cadence, without retiming."""
+    try:
+        rate = Fraction(video['avg_frame_rate'])
+        if rate != Fraction(donor_video['avg_frame_rate']) or not 20 <= rate <= 60:
+            return None
+    except (ValueError, KeyError, ZeroDivisionError, TypeError):
+        return None
+    fps = float(rate)
+    window = round(2 * fps)
+    refs = [match_frames(base, pos, fps, window, output, interrupted) for pos in positions]
+    if not all(refs):
+        return None
+    radius = 4
+    scores = _frame_sweep(base, donor, positions, refs, 1, 0, radius, fps, window, output, interrupted)
+    if not scores:
+        return None
+    errors = [sum(column) / len(scores) for column in zip(*scores)]
+    best = min(range(len(errors)), key=errors.__getitem__)
+    offset = (best - radius) / fps
+    if (abs(offset) <= .05 and errors[best] <= 5
+            and min(errors[:best] + errors[best + 1:]) - errors[best] >= 2.5
+            and all(scene[best] <= min(8, min(scene) + 1) for scene in scores)):
+        return offset
+    return None
+
+
 def alignment(base, donor, video, donor_video, duration, donor_duration, trial, interrupted,
-              *, audio=None, donor_audio=None, allow_luma_shift=False):
+              *, audio=None, donor_audio=None, native_uhd=False):
     ratios = [1.0]
     try:
         ratio = float(Fraction(video['avg_frame_rate']) / Fraction(donor_video['avg_frame_rate']))
@@ -1531,12 +1547,11 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
     moving = sum(frame_distance(ref[0], ref[-1]) >= 12 for ref in references)
     if moving < 3:
         return None
-    corrected = [] if allow_luma_shift else None
     for ratio in ratios:
         if abs(donor_duration - duration * ratio) > MAX_DURATION_DIFF:
             continue
         scores = _frame_sweep(base, donor, positions, references, ratio, 0.0, OFFSET_STEPS,
-                              MATCH_FPS, window, output, interrupted, corrected=corrected if ratio == 1 else None)
+                              MATCH_FPS, window, output, interrupted)
         if scores is not None:
             errors = [sum(column) / len(scores) for column in zip(*scores)]
             best = min(range(len(errors)), key=errors.__getitem__)
@@ -1544,6 +1559,13 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
             if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
                     and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in scores)):
                 return ratio, (best - OFFSET_STEPS) * ratio / MATCH_FPS
+            # A single frame can exceed the error limit during fast motion
+            # even though its offset is smaller than the 125 ms sampling step.
+            if native_uhd and ratio == 1 and best == OFFSET_STEPS and errors[best] <= 11:
+                offset = native_frame_offset(base, donor, video, donor_video, positions, output, interrupted)
+                if offset is not None:
+                    print('Cache native UHD frame offset seconds', round(offset, 5), flush=True)
+                    return 1, offset
         # Stage 2: coarse 1 fps sweep across +-15s, then 8 fps fine refinement.
         coarse_fps = 1
         coarse_window = 6
@@ -1586,15 +1608,6 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
         if (errors[best] <= 11 and min(distant) - errors[best] >= 2.5
                 and all(scene[best] <= 15 and scene[best] <= min(scene) + 3 for scene in refined)):
             return ratio, center + (best - OFFSET_STEPS) * ratio / MATCH_FPS
-    # Only rescue an otherwise inconclusive result at zero offset. A
-    # positive match for a different cut or frame rate takes precedence.
-    if corrected and len(corrected) == len(positions) and all(corrected):
-        errors = [sum(column) / len(corrected) for column in zip(*corrected)]
-        peak = errors[OFFSET_STEPS]
-        if (peak <= 8 and min(errors[:OFFSET_STEPS] + errors[OFFSET_STEPS + 1:]) - peak >= 2.5
-                and all(scene[OFFSET_STEPS] <= min(12, min(scene) + 2) for scene in corrected)):
-            print('Cache native UHD matched after brightness correction', flush=True)
-            return 1, 0
     return None
 
 

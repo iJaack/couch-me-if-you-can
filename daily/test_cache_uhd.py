@@ -13,27 +13,22 @@ import cache_uhd as uhd
 
 
 class NativeCandidateTests(unittest.TestCase):
-    def test_uhd_brightness_difference_preserves_timing_evidence(self):
-        import random
-        def compare(offset=0, shift=24, wrong=False):
+    def test_native_frame_check_needs_a_consistent_peak_within_50ms(self):
+        video = dict(avg_frame_rate='24000/1001')
+        def check(offset, wrong=False):
             def frames(path, start, rate, count, output, interrupted):
                 first = round(start * rate)
-                donor = path == 'donor'
-                def frame(n):
-                    seed = n + (offset if donor else 0)
-                    if donor and wrong and start > 600:
-                        seed += 300
-                    rng = random.Random(seed)
-                    return bytes(rng.randrange(32, 180) + (shift if donor else 0)
-                                 for _ in range(media.FRAME_BYTES))
-                return tuple(frame(first + i) for i in range(count))
+                if path == 'donor':
+                    first += offset + (6 if wrong and start > 600 else 0)
+                return tuple(bytes([(i * 73) % 251]) * media.FRAME_BYTES
+                             for i in range(first, first + count))
             with patch.object(media, 'match_frames', side_effect=frames):
-                return media.alignment('hd', 'donor', {}, {}, 1200, 1200, Path('.'),
-                                       lambda: False, allow_luma_shift=True)
-        self.assertEqual(compare(), (1, 0))
-        self.assertNotEqual(compare(offset=3), (1, 0))
-        self.assertIsNone(compare(wrong=True))
-        self.assertIsNone(compare(shift=60))
+                return media.native_frame_offset('hd', 'donor', video, video,
+                                                 [100, 300, 500, 700, 900], Path('.'), lambda: False)
+        self.assertAlmostEqual(check(1), -1001/24000)
+        self.assertAlmostEqual(check(-1), 1001/24000)
+        self.assertIsNone(check(2))
+        self.assertIsNone(check(1, wrong=True))
 
     def test_native_mkv_keeps_cached_audio_and_rejects_misaligned_cut(self):
         with tempfile.TemporaryDirectory() as directory:
