@@ -37,6 +37,62 @@ class NativeRepair(unittest.TestCase):
         self.budget = budget.start()
         self.addCleanup(budget.stop)
 
+    def test_retained_episode_and_movie_upgrade_without_requeueing(self):
+        movie = FILM_ITEM['id']
+        self.state.update([], {}, [FILM_ITEM], [], set())
+        self.state.file(movie).write_bytes(b'film')
+        self.state.movie_checks[movie] = self.state.file_signature(movie), FILM_ITEM['runtime']
+        for key in (self.id, movie):
+            self.state.record_quality(key, 'quality', self.state.file_signature(key), dict(height=1080))
+        for key in (movie, self.id):
+            job = self.state.take_quality_repair(native_uhd=True)
+            self.assertEqual(job[0]['id'], key)
+            self.assertTrue(job[0]['native_uhd'])
+            def acquire(item, addon, work, commit, *args, **opts):
+                self.assertEqual(opts['minimum_height'], 2160)
+                staged = work/'staged.mp4'
+                staged.write_bytes(b'checked UHD')
+                self.assertTrue(commit(staged, dict(height=2160, hdr=False), 1200))
+            with patch.object(media, 'acquire', side_effect=acquire), patch.object(media, 'probe'):
+                self.service.upgrade_quality(*job, media.PORT_PAIRS[0])
+            self.state.retire_native_fallbacks()
+            self.assertEqual(self.state.quality(key)['height'], 1080)
+            self.assertTrue(self.state.native_picture(key))
+        self.assertEqual(self.state.ordered(), [movie])
+        self.assertTrue(self.state.claim(movie, 'movie-session', 'start'))
+        self.assertEqual(self.state.select_native(movie, 'movie-session'), 'uhd')
+        self.assertTrue(self.state.report_native(movie, 'movie-session', True))
+        self.assertTrue(self.state.claim(movie, 'movie-session', 'stop'))
+        self.state.retire_native_fallbacks()
+        self.assertTrue(self.state.ready(movie))
+        self.assertEqual(self.state.quality(movie)['height'], 2160)
+
+    def test_released_item_is_excluded_even_if_still_on_disk(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        self.state.db['released'] = [self.id]
+        self.assertIsNone(self.state.take_quality_repair(native_uhd=True))
+
+    def test_existing_uhd_is_checked_before_network_and_not_promoted(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        alternate = self.state.picture_file(self.id)
+        alternate.write_bytes(b'old UHD')
+        self.state.db['pictures'] = {self.id: dict(base=self.signature, kind='uhd',
+                                                    file=self.state.signature(alternate))}
+        def prepare(source, original, raw, trial, *args):
+            self.assertEqual(raw, alternate)
+            staged = trial/'checked.mp4'
+            staged.write_bytes(b'remux')
+            return staged, dict(height=2160, hdr=False), 1200
+        with patch.object(uhd, 'prepare_native_uhd', side_effect=prepare), \
+                patch.object(media, 'acquire') as acquire, patch.object(media, 'probe'):
+            self.service.upgrade_quality(*self.state.take_quality_repair(native_uhd=True),
+                                         media.PORT_PAIRS[0])
+            acquire.assert_not_called()
+        self.state.retire_native_fallbacks()
+        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(alternate.read_bytes(), b'remux')
+        self.assertTrue(self.state.native_picture(self.id))
+
     def test_selects_sd_and_known_sd_upscales_only(self):
         for quality, eligible in (
                 (dict(height=720), False),

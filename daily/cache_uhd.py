@@ -328,8 +328,7 @@ def automatic(state, work, stop, picture_worker, *, native_uhd=False):
             def cancelled():
                 # _convert checks this under state.lock before reserving the file and
                 # during encoding. Let foreground queue, audio and language changes go first.
-                wait_for_native = (native_uhd and identity.startswith('e-')
-                                   and (state.priority_tier(identity) <= 2 or identity in state.db['pins']))
+                wait_for_native = native_uhd and identity.startswith(('e-', 'm-'))
                 return (stop.is_set() or wait_for_native or state.db.get('auto_uhd', {}).get(identity) is not job
                         or identity in state.pending_blends or identity in state.blends
                         or state.has_foreground_queue(exclude=identity)

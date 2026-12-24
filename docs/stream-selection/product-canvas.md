@@ -13,3 +13,10 @@ The Mini can reuse an existing local export placed in the owner-managed
 cut, audio and decode checks before publication and leaves the input alone.
 
 Test the shared Mini worker and webOS player with isolated media, existing state and two viewers. Cover catalogue and local source intake, missing captions, actual seeking and resume, failure recovery, eviction and restart. Keep the cache cap and disk floor. The cache uses its existing alternate MP4 and lease formats with optional metadata. Appliance deployment and physical Letto and Divano checks require a separate release. For rollback, retain the compatible copy until verification passes and use a cache snapshot for any older worker that needs it.
+
+On 24 December Jaack requested the same policy for existing episodes and movies.
+Scan retained, owned HD files after the foreground queue without changing pins,
+watch state or expiry. Recheck existing UHD alternates like inbox files. Never
+let legacy upscaling replace these fallbacks. Test retained episode and movie
+selection, retirement, readiness and failure in isolation. Keep the prior signed
+Mini bundle and state for rollback. Existing playback and lease checks still apply.
