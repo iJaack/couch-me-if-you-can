@@ -834,6 +834,7 @@ class Service:
         identity = item['id']
         source = self.state.file(identity)
         native = item.get('native_uhd') is True
+        inbox_signature = item.get('inbox_signature')
         label = 'Cache native UHD' if native else 'Cache native HD'
         preempted = False
         refund = False
@@ -866,19 +867,30 @@ class Service:
                 def prepare(raw, trial):
                     return cache_uhd.prepare_native_uhd(source, original, raw, trial, interrupted, self.target_mbps)
 
-                inbox = self.directory/'native-uhd'
-                sources = [] if inbox.is_symlink() else [inbox/f'{identity}.mp4']
-                if self.state.picture(identity) in ('hdr', 'uhd'):
+                sources = []
+                if inbox_signature:
+                    inbox = self.directory/'native-uhd'
+                    path = inbox/f'{identity}.mp4'
+                    if inbox.is_symlink() or self.state.signature(path) != inbox_signature:
+                        return
+                    sources.append(path)
+                elif self.state.picture(identity) in ('hdr', 'uhd'):
                     sources.append(self.state.picture_file(identity))
                 for local in sources:
                     local_signature = self.state.signature(local)
                     if not local_signature:
                         continue
-                    if self.state.download_budget(identity, local_signature[1], self.work):
+                    if not self.state.download_budget(identity, local_signature[1], self.work):
+                        if inbox_signature:
+                            raise cache_media.WaitingForSpace()
+                    else:
                         with tempfile.TemporaryDirectory(prefix='native-uhd-', dir=self.work) as directory:
                             result = prepare(local, Path(directory))
                             if result and self.state.signature(local) == local_signature and commit(*result):
+                                print(label, 'ready', identity, flush=True)
                                 return
+                if inbox_signature:
+                    return
                 # The existing cached audio is reused, so the UHD source can be in any language.
                 item.pop('preferred_language', None)
             else:
@@ -892,7 +904,7 @@ class Service:
                 target_mbps=self.target_mbps if native else None)
             print(label, 'ready', identity, flush=True)
         except cache_media.Interrupted:
-            pass
+            preempted = preempted or bool(inbox_signature)
         except cache_media.IncompleteTransfer:
             retry_after = cache_media.INCOMPLETE_TRANSFER_COOLDOWN
             print(label, 'deferred', identity, 'Incomplete download', flush=True)
@@ -903,6 +915,10 @@ class Service:
             retry_after = 15 * 60
             self.state.note_space_wait(identity, self.work)
             print(label, 'deferred', identity, 'WaitingForSpace', flush=True)
+        except subprocess.TimeoutExpired:
+            refund = bool(inbox_signature)
+            retry_after = 15 * 60
+            print(label, 'deferred', identity, 'local media check timed out', flush=True)
         except (cache_media.EngineBusy, cache_media.CatalogUnavailable) as error:
             refund = True
             retry_after = CATALOG_RETRY
@@ -913,7 +929,7 @@ class Service:
         finally:
             try:
                 self.state.finish_quality_repair(identity, signature, preempted=preempted,
-                                                 refund=refund, retry_after=retry_after)
+                                                 refund=refund, retry_after=retry_after, inbox=bool(inbox_signature))
             except OSError as error:
                 print(label, 'retry save deferred', identity, type(error).__name__, flush=True)
 

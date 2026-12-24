@@ -231,6 +231,7 @@ class State:
         self.downloads = {}
         self.picture_reservations = {}
         self.quality_repairs = set()
+        self.inbox_checks = {}
         self.blends = set()
         self.episode_started = {}
         self.movie_checks = {}
@@ -526,6 +527,20 @@ class State:
                 if not hd_repair and not uhd_repair:
                     continue
                 signature = self.file_signature(identity)
+                # An operator-supplied local file needs no network attempt.
+                # Check once per file pair per worker, with one transient retry.
+                if uhd_repair:
+                    inbox = self.media.parent/'native-uhd'
+                    local = None if inbox.is_symlink() else self.signature(inbox/f'{identity}.mp4')
+                    if local:
+                        pair, count, due = self.inbox_checks.get(identity, (None, 0, 0))
+                        if pair != (signature, local):
+                            count, due = 0, 0
+                        if count < 2 and due <= self.now():
+                            self.inbox_checks[identity] = ((signature, local), count + 1, math.inf)
+                            self.downloads[identity] = 0
+                            self.quality_repairs.add(identity)
+                            return dict(self.db['items'][identity], native_uhd=True, inbox_signature=local), signature
                 retries = self.db.setdefault('quality_retries', {})
                 source, attempts, retry_at = retries.get(identity, (None, 0, 0))
                 if source != list(signature):
@@ -538,11 +553,17 @@ class State:
                 self.quality_repairs.add(identity)
                 return dict(self.db['items'][identity], native_uhd=uhd_repair), signature
 
-    def finish_quality_repair(self, identity, signature, *, preempted=False, refund=False, retry_after=None):
+    def finish_quality_repair(self, identity, signature, *, preempted=False, refund=False, retry_after=None,
+                              inbox=False):
         with self.wake:
             self.quality_repairs.discard(identity)
             self.downloads.pop(identity, None)
             self.wake.notify_all()
+            if inbox:
+                if preempted or refund:
+                    pair, count, _ = self.inbox_checks[identity]
+                    self.inbox_checks[identity] = (pair, count, self.now() + (retry_after or 60))
+                return
             retries = self.db.get('quality_retries', {})
             retry = retries.get(identity)
             if retry and retry[0] == list(signature) and (preempted or refund or retry_after is not None):

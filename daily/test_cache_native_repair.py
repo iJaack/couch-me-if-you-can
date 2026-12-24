@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -86,6 +87,51 @@ class NativeRepair(unittest.TestCase):
         self.assertIsNone(self.state.take_quality_repair(native_uhd=True))
         self.now += media.INCOMPLETE_TRANSFER_COOLDOWN
         self.assertIsNotNone(self.state.take_quality_repair(native_uhd=True))
+
+    def test_inbox_timeouts_do_not_consume_or_reopen_network_attempts(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        inbox = self.service.directory/'native-uhd'
+        inbox.mkdir()
+        raw = inbox/(self.id + '.mp4')
+        raw.write_bytes(b'local')
+        spent = [list(self.signature), policy.QUALITY_ATTEMPTS, self.now + 600]
+        self.state.db['quality_retries'] = {self.id: spent.copy()}
+        def take():
+            return self.state.take_quality_repair(native_uhd=True)
+        with (patch.object(media, 'acquire') as network, patch.object(media, 'probe'),
+              patch.object(uhd, 'prepare_native_uhd', side_effect=[
+                  subprocess.TimeoutExpired('ffprobe', 15), None, None]) as prepare):
+            self.service.upgrade_quality(*take(), media.PORT_PAIRS[0])
+            self.assertIsNone(take())
+            self.now += 901
+            self.service.upgrade_quality(*take(), media.PORT_PAIRS[0])
+            self.now += 86400
+            self.assertIsNone(take())
+            raw.write_bytes(b'new local file')
+            self.service.upgrade_quality(*take(), media.PORT_PAIRS[0])
+            self.assertEqual(prepare.call_count, 3)
+            network.assert_not_called()
+        self.assertEqual(self.state.db['quality_retries'][self.id], spent)
+        self.assertEqual(self.source.read_bytes(), b'original')
+
+    def test_local_uhd_after_network_exhaustion_preserves_hd(self):
+        self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))
+        inbox = self.service.directory/'native-uhd'
+        inbox.mkdir()
+        (inbox/(self.id + '.mp4')).write_bytes(b'local')
+        self.state.db['quality_retries'] = {self.id: [list(self.signature), policy.QUALITY_ATTEMPTS, 0]}
+        def prepare(source, original, raw, trial, *args):
+            staged = trial/'checked.mp4'
+            staged.write_bytes(b'checked')
+            return staged, dict(height=2160, hdr=False), 1200
+        with (patch.object(uhd, 'prepare_native_uhd', side_effect=prepare),
+              patch.object(media, 'acquire') as network, patch.object(media, 'probe')):
+            self.service.upgrade_quality(*self.state.take_quality_repair(native_uhd=True),
+                                         media.PORT_PAIRS[0])
+            network.assert_not_called()
+        self.assertNotIn(self.id, self.state.downloads)
+        self.assertTrue(self.state.native_picture(self.id))
+        self.assertEqual(self.source.read_bytes(), b'original')
 
     def test_transfer_time_tracks_size_with_bounds(self):
         self.assertEqual(media.transfer_timeout(50_000_000), 1800)

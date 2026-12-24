@@ -52,3 +52,8 @@ frame rate. Retain the 50 ms limit and require a distinct consistent peak. Rejec
 or different cuts. Check with isolated transfers and paired video fixtures.
 No change to missing sources, playback, leases, HD retirement or stored formats.
 Keep the previous signed worker for rollback and switch only when idle.
+
+A local UHD inbox file can be checked even after network attempts are exhausted.
+Keep its retry budget separate and bounded, with no network fallback from this
+check. A local probe timeout must not spend a network attempt. Cover cooldown,
+changed file signatures and the original playback protections in isolated tests.
