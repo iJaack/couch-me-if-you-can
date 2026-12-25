@@ -28,6 +28,8 @@ struct OfflineFile: Codable, Sendable {
   let size: Int64
   let hash: Data
   let saved: Date
+  /// When the download was asked for. Missing in records from earlier builds.
+  var requested: Date?
 
   static func hasSize(_ url: URL, _ size: Int64) -> Bool {
     guard size > 0,

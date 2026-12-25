@@ -154,6 +154,52 @@ final class TraktTests: XCTestCase {
     XCTAssertEqual(model.localChanges.map(\.op), ["finish"])
   }
 
+  func testWatchedTitlesLeaveThePhoneUnlessDownloadedForARewatch() async throws {
+    let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+    let origin = try XCTUnwrap(URL(string: "https://mini.example.ts.net:10443"))
+    let store = OfflineStore(base: base, origin: origin)
+    let asked = Date(timeIntervalSince1970: 1_000_030)
+    func save(_ title: Title, requested: Date?) throws {
+      let stage = try store.stage()
+      try Data("video".utf8).write(to: stage.appending(path: "video.mp4"))
+      try store.publish(
+        OfflineFile(
+          title: title, size: 5, hash: Data(count: 32),
+          saved: requested == nil ? asked : asked.addingTimeInterval(9000), requested: requested),
+        from: stage)
+    }
+    let kept = Title(id: "e-42-2-2", name: "Series", status: "Ready", synopsis: "")
+    try save(episode, requested: asked)
+    try save(movie, requested: nil)
+    try save(kept, requested: asked)
+    let downloads = Downloads(base: base, watch: false)
+    downloads.attach(Companion(pairing: Pairing(origin: origin, token: "test")))
+    let model = Screening(downloads: downloads)
+    func receive(_ time: Double) {
+      model.receive(
+        TraktActivity(
+          account: "one", available: true,
+          history: [episode, movie].map {
+            var play = $0
+            play.watchedAt = time
+            return play
+          }))
+    }
+    receive(999_900)
+    XCTAssertEqual(downloads.available.count, 3)
+    model.playing = movie
+    // The play shares a minute with the request, and precedes the end of the transfer.
+    receive(999_960 + 60)
+    XCTAssertFalse(downloads.ready(episode))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory(episode).path))
+    XCTAssertTrue(downloads.ready(movie))
+    model.playing = nil
+    receive(999_960 + 60)
+    XCTAssertEqual(downloads.available, [kept])
+    XCTAssertEqual(Array(try store.restore().keys), [kept.id])
+  }
+
   func testPlaybackThresholds() async {
     XCTAssertFalse(
       Playback.reachedWatchedCutoff(movie, seconds: 1019.99, duration: 1200, advanced: true))

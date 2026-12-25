@@ -14,7 +14,7 @@ Open the ellipsis for audio, subtitles, AirPlay and the next playable episode. T
 
 ## Additional Mini features
 
-The app works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
+The app works with an earlier companion. Updating the mobile companion enables the live guide, release shelf, Italy provider lookup, separate subtitle files, and the Keep on Mini switch when the underlying data is available. The switch changes retention in the Mini cache. A new play releases the switch and removes the Mini copy. Turning it on for a movie you have already watched keeps it for a rewatch until its next play. Downloading and removing a local copy remain separate. Provider actions distinguish a title link from a service homepage. Cached availability can be stale.
 
 With `extras.enabled` present, the guide reads the same `extras.json` schedule that the TV feed uses. The companion displays current programmes and leaves refreshes to the existing TV job. The guide works without a configured TV.
 
@@ -46,7 +46,7 @@ The Mini stores the Google grant and recent video titles, channel names and IDs 
 
 ## Watch with Trakt
 
-Use the bookmark for the shared Watchlist. In Library, open History to remove a single dated play or Ratings to review a score. A series and an episode can have separate ratings. Downloaded files remain on this phone until you remove them or disconnect.
+Use the bookmark for the shared Watchlist. In Library, open History to remove a single dated play or Ratings to review a score. A series and an episode can have separate ratings. Once Trakt confirms a play from any device, the next sync removes the iPhone copy of that movie or episode. The app must be open and connected. A title that is playing stays until you close it. Download it again after watching to keep it for a rewatch until its next play.
 
 Review existing iPhone saves before importing them. Only selected titles move to the Watchlist after confirmation. Playing offline keeps changes on the phone for the same account. If another device has a newer position, choose which one to resume when you reconnect. Keep the Mini's cache worker and the mobile companion up to date together.
 

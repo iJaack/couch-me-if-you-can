@@ -33,6 +33,7 @@ struct Transfer {
   var allowCellular = false
   var restarted = false
   var attempt = UUID()
+  var requested = Date()
   var percent: Int { total > 0 ? min(99, Int(Double(received) / Double(total) * 100)) : 0 }
   var status: String {
     switch phase {
@@ -261,6 +262,24 @@ final class Downloads {
     } catch { storageError = .storage }
   }
 
+  /// Clears a copy or transfer that was asked for before the title was watched.
+  /// A later download is a deliberate rewatch and stays.
+  func removeWatched(_ title: Title, at watched: Double) {
+    guard let asked = files[title.id].map({ $0.requested ?? $0.saved }) ?? jobs[title.id]?.requested,
+      // Trakt drops the seconds from a play's time.
+      watched >= (asked.timeIntervalSince1970 / 60).rounded(.down) * 60
+    else { return }
+    // A failure leaves the copy in place for the next sync.
+    do { try store?.remove(title) } catch { return }
+    cancel(title)
+    damaged.remove(title.id)
+    files[title.id] = nil
+    switch panel {
+    case .manage(title), .remove(title), .streamIssue(title, _): panel = nil
+    default: break
+    }
+  }
+
   func start(_ title: Title, cellular: Bool = false) {
     let id = title.id
     guard let client, let store, !ready(title), title.ready, title.hasMediaID else { return }
@@ -273,7 +292,8 @@ final class Downloads {
     let job = Transfer(
       title: title, phase: path == .offline ? .offline : .checking,
       total: sizes[id] ?? 0, allowCellular: cellular,
-      restarted: old?.restarted == true || (old?.received ?? 0) > 0)
+      restarted: old?.restarted == true || (old?.received ?? 0) > 0,
+      requested: old?.requested ?? Date())
     jobs[id] = job
     savePending()
     if path == .offline {
@@ -316,7 +336,9 @@ final class Downloads {
           try Task.checkCancellation()
           guard jobs[id]?.attempt == attempt else { return }
         }
-        let record = OfflineFile(title: title, size: current.total, hash: hash, saved: Date())
+        let record = OfflineFile(
+          title: title, size: current.total, hash: hash, saved: Date(),
+          requested: current.requested)
         try store.publish(record, from: stage)
         damaged.remove(id)
         files[id] = record
