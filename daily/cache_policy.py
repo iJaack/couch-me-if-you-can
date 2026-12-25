@@ -684,9 +684,10 @@ class State:
         save(self.path, snapshot)
 
     def update(self, episodes, links, movies, hot, watched, audits=(), successors=None, *,
-               watchlist_shows=(), complete_feed=True, dropped_shows=(), prefetch=()):
+               watchlist_shows=(), complete_feed=True, dropped_shows=(), prefetch=(), movie_plays=None):
         """Only call after a complete, successful Trakt snapshot."""
         with self.lock:
+            seen=set(self.db['watched'])
             self.db['dropped_shows']=sorted(dropped_shows)
             episodes=[item.copy() for item in episodes if not self.is_dropped(item['id'])]
             hot=[item.copy() for item in hot if not self.is_dropped(item['id'])]
@@ -723,6 +724,7 @@ class State:
             idle_watched = watched - busy
             self.db['pins'] = [i for i in self.db['pins'] if not self.is_dropped(i)
                                and not (i.startswith('e-') and i in idle_watched)]
+            self.release_movie_pins(seen, idle_watched, movie_plays or {})
             pins = set(self.db['pins'])
             keep=(set(self.db['up']+self.db['films']+self.db['watchlist_shows']
                       +self.db['hot']+self.db['prefetch'])|pins|busy)
@@ -769,6 +771,16 @@ class State:
                     if identity in self.db.get('space_waiters',[]):
                         self.db['space_waiters'].remove(identity)
             self.persist()
+
+    def release_movie_pins(self, seen, idle_watched, plays):
+        """A new play ends a movie pin. Pinning an already watched movie keeps it for a rewatch."""
+        previous=self.db.get('pin_plays',{})
+        baselines={i:previous.get(i,plays.get(i,'') if i in seen else '')
+                   for i in self.db['pins'] if i.startswith('m-')}
+        finished={i for i,baseline in baselines.items()
+                  if i in idle_watched and plays.get(i,'')>baseline}
+        self.db['pins']=[i for i in self.db['pins'] if i not in finished]
+        self.db['pin_plays']={i:baseline for i,baseline in baselines.items() if i not in finished}
 
     def evict_dropped(self, busy):
         if not self.db['dropped_shows']:

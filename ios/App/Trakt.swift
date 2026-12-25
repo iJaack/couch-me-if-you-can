@@ -252,6 +252,20 @@ extension Screening {
         use(mark, for: key)
       }
     }
+    removeWatchedDownloads()
+  }
+
+  /// Uses confirmed plays only, so an offline finish keeps its file until Trakt has the play.
+  private func removeWatchedDownloads() {
+    let latest = Dictionary(
+      plays.compactMap { play in
+        activityKey(play).flatMap { key in play.watchedAt.map { (key, $0) } }
+      }, uniquingKeysWith: max)
+    for title in downloads.titles where playing?.id != title.id {
+      if let key = activityKey(title), let watched = latest[key] {
+        downloads.removeWatched(title, at: watched)
+      }
+    }
   }
 
   func syncActivity() async {

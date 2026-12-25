@@ -314,7 +314,9 @@ class Service:
             hot = list(immediate.values())
             prefetch_items = [item for identity, item in following.items() if identity not in immediate]
             # Complete history reads are mandatory before any deletion.
-            watched = {policy.movie(r['movie'])['id'] for r in policy.paged(get,'/sync/watched/movies')}
+            movie_plays = {policy.movie(r['movie'])['id']:r.get('last_watched_at') or ''
+                           for r in policy.paged(get,'/sync/watched/movies')}
+            watched = set(movie_plays)
             all_items = {**before,**{x['id']:x for x in episodes+hot+prefetch_items},**saved_shows}
             by_show = {}
             for item in all_items.values():
@@ -349,7 +351,8 @@ class Service:
             with self.state.wake:
                 self.state.update(episodes,links,films,hot,watched,audits,successors,
                                   watchlist_shows=premieres,complete_feed=isinstance(feed.get('up'),list),
-                                  dropped_shows=dropped,prefetch=prefetch_items)
+                                  dropped_shows=dropped,prefetch=prefetch_items,
+                                  movie_plays=movie_plays)
                 self.state.backfill_pending_blends()
                 self.state.check_disk_recovery(self.work)
                 self.trakt_ok.set()
