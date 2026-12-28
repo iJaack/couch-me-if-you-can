@@ -21,6 +21,20 @@ def topics(history):
     groups={'ensemble sitcoms':'georgie-mandy|ted-lasso|nobody-wants-this|the-big-bang|abbott-elementary|young-sheldon|the-paper|derry-girls','sci-fi and speculative comedy':'futurama|for-all-mankind|stuart-fails|upload|fallout|severance','comedy mysteries':'only-murders|gentlemen|lidia-poet|bodkin|murderville|the-residence','animation and anime':'simpsons|ranma|futurama|family-guy|strip-law|dandadan','strategy and competition':'devil-s-plan|physical-100|the-mole|taskmaster','Italian comedy':'lol-chi|camera-cafe|lidia-poet','sports documentaries':'mourinho|ronaldinho|rafa-','workplace drama':'the-bear|the-pitt|minimum-wage'}
     scores={k:sum(min(8,v) for slug,v in history.items() if any(token in slug for token in terms.split('|'))) for k,terms in groups.items()}
     return [k for k in sorted(scores,key=scores.get,reverse=True) if scores[k]] or ['warm comedies','mystery','science fiction']
+def refresh_charts():
+    charts=discovery()
+    if charts:
+        images(charts)
+        # Keep the original ranking and small thumbnails separate from full-size picks.
+        official=[]
+        for row in charts:
+            thumb=row.pop('chart_jpeg',None)
+            card={k:v for k,v in row.items() if k not in ('img','jpeg')}
+            if thumb:card['jpeg']=thumb
+            official.append(card)
+        save('netflix-italy.json',official)
+    return charts
+
 def make(activity_only=False):
     previous_feed=read('daily.json',{})
     api=(ROOT/'trakt-api.enabled').is_file()
@@ -71,10 +85,7 @@ def make(activity_only=False):
         save('daily.json',data)
         save('progress.json',progress)
         return data
-    charts=discovery()
-    if charts:
-        # Keep the original country chart independent of personal exclusions and reranking.
-        save('netflix-italy.json',[{k:v for k,v in row.items() if k!='img'} for row in charts])
+    charts=refresh_charts()
     fresh=[r for r in charts if eligible(r['name']) and key(r['name']) not in {key(t[0]) for t in shows}]
     if not fresh:
         fresh=[r.copy() for r in previous_feed.get('picks',[]) if 'netflix' in r and eligible(r['name'])]

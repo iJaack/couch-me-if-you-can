@@ -12,6 +12,25 @@ class Tests(unittest.TestCase):
   patcher=patch.object(r,'ROOT',self.root)
   patcher.start()
   self.addCleanup(patcher.stop)
+ def test_official_chart_thumbnails(self):
+  import base64,io
+  from PIL import Image
+  raw=io.BytesIO()
+  Image.new('RGB',(800,450),'blue').save(raw,'JPEG')
+  rows=[dict(type=kind,rank=1,netflix='12345678',img='https://dnm.nflximg.net/api/test.jpg') for kind in ('movie','show')]
+  rows.append(dict(type='movie',rank=2,netflix='12345679',img='https://example.org/bad.jpg'))
+  with patch.object(r,'discovery',return_value=rows),patch('source.get',return_value=raw.getvalue()) as get:
+   picks=r.refresh_charts()
+  self.assertEqual(get.call_count,2)
+  charts=r.read('netflix-italy.json',[])
+  self.assertEqual([x['type'] for x in charts],['movie','show','movie'])
+  for card,pick in zip(charts[:2],picks):
+   self.assertLessEqual(len(card['jpeg']),18000)
+   self.assertEqual(Image.open(io.BytesIO(base64.b64decode(card['jpeg']))).size,(320,180))
+   self.assertEqual(Image.open(io.BytesIO(base64.b64decode(pick['jpeg']))).size,(768,432))
+   self.assertNotIn('chart_jpeg',pick)
+  self.assertNotIn('jpeg',charts[2])
+  self.assertFalse(any('img' in x for x in charts))
  def test_priority(self):
   old=[dict(name='One',season=1,episode=1),dict(name='Two',season=1,episode=1)]
   first,ids=r.sort_activity(old,[])

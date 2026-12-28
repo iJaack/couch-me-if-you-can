@@ -283,7 +283,7 @@ window.upNext = function (base, live) {
       var t=searchCard(r);
       if(!t&&r.netflix)t=title(r,providers['provider-netflix']);
       if(!t)return;
-      t.collection=collection;t.art=t.poster;
+      t.collection=collection;t.art=t.poster||t.art;
       t.options=[];
       r.offers.forEach(function(o){
         var bits=o.split(':'),p=providers['provider-'+bits[0]];
