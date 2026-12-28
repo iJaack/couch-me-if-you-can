@@ -272,8 +272,11 @@ class Service:
                 continuing = {before[i]['trakt'] for i in retained if i in before}
                 previous_prefetch = set(self.state.db.get('prefetch', []))
                 prefetch_shows = {before[i]['trakt'] for i in previous_prefetch if i in before}
+                recent = {session['id'] for session in self.state.db.get('episode_sessions', {}).values()
+                          if session['until'] > self.state.now()} - active
                 cached_up = {item['id'] for item in episodes
-                             if item['trakt'] in prefetch_shows and self.state.ready(item['id'])}
+                             if (item['id'] in recent or item['trakt'] in prefetch_shows)
+                             and self.state.ready(item['id'])}
             viewing = [v for i,v in before.items() if i in active and v['kind']=='series']
             for record in get('/sync/playback/episodes?limit=20'):
                 episode = record.get('episode')
@@ -306,7 +309,8 @@ class Service:
                 # Keep the lookahead anchored to the next episode after playback stops.
                 if identity in cached_up:
                     next_item = policy.next_episode(item, seasons, now)
-                    if next_item and next_item['id'] in previous_prefetch:
+                    # The next episode was hot during playback and may never have been in prefetch.
+                    if next_item and (identity in recent or next_item['id'] in previous_prefetch):
                         next_id = next_item['id']
                         following[next_id] = next_item
                         prefetch_seeds[next_id] = (next_item, seasons)
@@ -323,7 +327,8 @@ class Service:
                         del prefetch_seeds[head]
                         continue
                     identity = successor['id']
-                    if head in immediate or head in previous_prefetch or head in slow or identity in retained:
+                    if (head in immediate or head in following or head in previous_prefetch
+                            or head in slow or identity in retained):
                         following[identity] = successor
                     prefetch_seeds[head] = (successor, seasons)
             hot = list(immediate.values())

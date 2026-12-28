@@ -1136,6 +1136,58 @@ class MediaCache(unittest.TestCase):
             svc.sync()
             self.assertEqual(self.cache.db['prefetch'], expected)
 
+    def test_up_next_refills_prefetch_after_playback_stops_with_ready_successor(self):
+        (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
+        svc = Service(self.root, dict(lan='10.77.0.21', clients=['10.77.0.22'], token='a'*48))
+        self.addCleanup(svc.search_pool.shutdown)
+        svc.state = self.cache
+        items = {n: dict(policy.episode(SHOW, 1, n), aired=True) for n in range(2, 9)}
+        episodes = {n: dict(season=1, number=n, first_aired='2026-12-01') for n in items}
+        head = items[2]['id']
+        successor = items[3]['id']
+        policy.save(self.root/'daily.json', {'up': [dict(name=SHOW['title'], slug='example',
+                                                        season=1, episode=2)]})
+
+        def get(path):
+            route = path.split('?')[0]
+            if route == '/shows/example':
+                return SHOW
+            if route == '/shows/12/seasons/1/episodes/2':
+                return episodes[2]
+            if route == '/shows/12/seasons':
+                return [dict(number=1, episodes=list(episodes.values()))]
+            if route == '/shows/12/progress/watched':
+                return {}
+            if route.startswith(('/users/hidden/', '/sync/')):
+                return []
+            self.fail(path)
+
+        self.cache.update([items[2]], {}, [], [], set(), prefetch=[items[3]])
+        self.complete(items[2])
+        self.complete(items[3])
+        self.cache.update([items[2]], {}, [], [], set())
+        expected = [items[n]['id'] for n in range(4, 8)]
+        with patch.object(svc, 'reader', return_value=get), patch('cache_server.time.time', return_value=NOW):
+            svc.sync()
+            self.assertEqual(self.cache.db['up'], [head])
+            self.assertEqual(self.cache.db['prefetch'], [])
+
+            self.assertTrue(self.cache.claim(head, 'tv', 'start'))
+            self.assertTrue(self.cache.claim(head, 'tv', 'stop'))
+            self.assertFalse(self.cache.playing())
+            for stale_queue in ([items[4]], []):
+                with self.subTest(stale_queue=[item['id'] for item in stale_queue]):
+                    self.cache.update([items[2]], {}, [], [], set(), prefetch=stale_queue)
+                    self.assertTrue(self.cache.ready(head))
+                    self.assertTrue(self.cache.ready(successor))
+                    for _ in range(2):
+                        svc.sync()
+                        self.assertEqual(self.cache.db['up'], [head])
+                        self.assertEqual(self.cache.db['hot'], [])
+                        self.assertEqual(self.cache.db['prefetch'], [successor, *expected])
+                        pending = [i for i in self.cache.ordered() if not self.cache.ready(i)]
+                        self.assertEqual(pending, expected)
+
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
