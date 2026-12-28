@@ -1,7 +1,5 @@
 import Foundation
-#if os(iOS)
 import Network
-#endif
 import Security
 
 enum HubError: Error, LocalizedError, Equatable {
@@ -199,41 +197,49 @@ struct Companion: Sendable {
   private static let http = session()
   private static let libraryHTTP = session(resourceTimeout: 25)
 
-  private enum Traffic: Hashable {
+  enum Traffic: Hashable {
     case regular, library, unmeteredDownload
   }
 
-  #if os(iOS)
   private actor DirectSessions {
     private struct Route {
       let listener: NWListener
       let session: URLSession
     }
 
-    private var routes: [Traffic: Task<Route, Error>] = [:]
+    private struct Key: Hashable {
+      let host: String
+      let traffic: Traffic
+      let home: Bool
+    }
+    private var routes: [Key: Task<Route, Error>] = [:]
+    private var retryAfter: [String: ContinuousClock.Instant] = [:]
 
-    func session(for traffic: Traffic) async throws -> URLSession {
-      if let route = routes[traffic] { return try await route.value.session }
+    func failed(_ host: String) { retryAfter[host] = .now + .seconds(10) }
+    func canTry(_ host: String) -> Bool { retryAfter[host].map { $0 <= .now } ?? true }
+
+    func session(for traffic: Traffic, host: String, home: Bool) async throws -> URLSession {
+      let key = Key(host: host, traffic: traffic, home: home)
+      if let route = routes[key] { return try await route.value.session }
       let route = Task {
-        let (listener, proxy) = try await DirectMiniRoute.start(
+        let (listener, proxy) = try await DirectMiniRoute(pairedHost: host, home: home).start(
           restrictData: traffic == .unmeteredDownload)
         let config = Companion.configuration(resourceTimeout: traffic == .library ? 25 : nil)
         config.proxyConfigurations = [proxy]
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         return Route(listener: listener, session: session)
       }
-      routes[traffic] = route
+      routes[key] = route
       do {
         return try await route.value.session
       } catch {
-        routes[traffic] = nil
+        routes[key] = nil
         throw error
       }
     }
   }
 
   private static let directSessions = DirectSessions()
-  #endif
 
   private static func configuration(resourceTimeout: TimeInterval?) -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
@@ -252,11 +258,49 @@ struct Companion: Sendable {
 
   private func session(for traffic: Traffic = .regular) async throws -> URLSession {
     #if os(iOS)
-    if DirectMiniRoute.applies(to: pairing.origin) {
-      return try await Self.directSessions.session(for: traffic)
+    if let host = pairing.origin.host, DirectMiniRoute.applies(to: pairing.origin) {
+      return try await Self.directSessions.session(for: traffic, host: host, home: false)
     }
     #endif
     return traffic == .library ? Self.libraryHTTP : Self.http
+  }
+
+  // The CONNECT tunnel changes only the socket destination. URLSession still
+  // authenticates the original paired DNS name before sending any HTTP bytes.
+  func routed<T: Sendable>(
+    _ request: URLRequest, traffic: Traffic,
+    operation: (URLSession) async throws -> T
+  ) async throws -> T {
+    if !pairing.token.isEmpty, pairing.origin.scheme == "https",
+      let host = pairing.origin.host, await Self.directSessions.canTry(host) {
+      var submittedWrite = false
+      do {
+        let local = try await Self.directSessions.session(for: traffic, host: host, home: true)
+        if request.httpMethod == "POST" {
+          // A lost response must never duplicate a state-changing operation.
+          var probe = URLRequest(url: pairing.origin.appending(path: "v1/home"))
+          probe.httpMethod = "HEAD"
+          probe.timeoutInterval = 3
+          probe.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
+          let (_, response) = try await local.data(for: probe)
+          guard let http = response as? HTTPURLResponse else { throw HubError.invalid }
+          switch http.statusCode {
+          case 200: submittedWrite = true
+          case 401: throw HubError.expired
+          case 403: throw HubError.identity
+          default: throw HubError.service
+          }
+        }
+        return try await operation(local)
+      } catch {
+        try Task.checkCancellation()
+        guard error is NWError || (error is URLError && (error as? URLError)?.code != .cancelled)
+        else { throw error }
+        await Self.directSessions.failed(host)
+        if submittedWrite { throw error }
+      }
+    }
+    return try await operation(session(for: traffic))
   }
 
   static func pair(address: String, code: String) async throws -> Pairing {
@@ -276,8 +320,7 @@ struct Companion: Sendable {
     if !pairing.token.isEmpty {
       req.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
     }
-    let session = try await session(for: traffic)
-    let (data, response) = try await session.data(for: req)
+    let (data, response) = try await routed(req, traffic: traffic) { try await $0.data(for: req) }
     guard let http = response as? HTTPURLResponse else { throw HubError.network }
     switch http.statusCode {
     case 200, 206: return (data, http)
@@ -551,8 +594,7 @@ extension Companion {
     // Only the metadata probe may use a metered connection before confirmation.
     var probe = try mediaRequest(title, session: session, cellular: true)
     probe.httpMethod = "HEAD"
-    let metadataSession = try await self.session()
-    let (_, info) = try await metadataSession.data(for: probe)
+    let (_, info) = try await routed(probe, traffic: .regular) { try await $0.data(for: probe) }
     let size = try Self.length(info)
     try await prepare(size)
     try Task.checkCancellation()
@@ -564,9 +606,10 @@ extension Companion {
         }
       }
       group.addTask {
-        let downloadSession = try await self.session(for: cellular ? .regular : .unmeteredDownload)
-        try await Self.transfer(request, session: downloadSession, size: size,
-          destination: destination, progress: progress)
+        try await routed(request, traffic: cellular ? .regular : .unmeteredDownload) { downloadSession in
+          try await Self.transfer(request, session: downloadSession, size: size,
+            destination: destination, progress: progress)
+        }
       }
       defer { group.cancelAll() }
       try await group.next()

@@ -89,13 +89,13 @@ public struct GlassPlayButton: View {
 
 public struct GlassConnectionButton: View {
     public enum Status: String {
-        case home = "Home", connected = "Away", disconnected = "Offline", privateNetwork = "Tailscale", hosting = "Hosting"
+        case home = "Home", connected = "Away", disconnected = "Offline", privateNetwork = "Connected", hosting = "Hosting"
 
         fileprivate var spokenValue: String {
             switch self {
             case .home, .connected: rawValue + " via Tailscale"
             case .disconnected: "Offline"
-            case .privateNetwork: "Connected through Tailscale"
+            case .privateNetwork: "Connected to the Mini"
             case .hosting: "Server on this Mac"
             }
         }

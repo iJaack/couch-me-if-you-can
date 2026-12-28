@@ -73,7 +73,7 @@ The credential stays in this device’s Keychain and expires after 180 days. The
 
 ## Companion on the Mini
 
-The companion reads the existing Letto configuration and forwards selected operations to the local TV service. Tailscale Serve proxies the private mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding and use Serve only. Keep Funnel off and preserve the household listener.
+The companion reads the existing Letto configuration and forwards selected operations to the local TV service. Tailscale Serve proxies the private mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding for remote access and pairing. For paired devices at home, see [Home playback](HomePlayback.md). Keep Funnel off and preserve the household listener.
 
 ### Adopt an existing Mini into the Mac app
 

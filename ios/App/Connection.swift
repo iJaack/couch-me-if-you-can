@@ -424,7 +424,7 @@ struct RouteSheet: View {
     #endif
     Section {
       Label(
-        model.route == .disconnected ? "Mini unavailable" : "Connected through Tailscale",
+        model.route == .disconnected ? "Mini unavailable" : "Connected to the Mini",
         systemImage: model.route == .disconnected ? "wifi.slash" : "lock.shield.fill"
       )
       .foregroundStyle(model.route == .disconnected ? .orange : .mint)
@@ -434,7 +434,7 @@ struct RouteSheet: View {
       #else
       Text(
         model.notice
-          ?? "Keep Tailscale on at home and away. Streaming over cellular uses your mobile data."
+          ?? "At home, allow Local Network access. Away, use Tailscale where permitted. Cellular streaming uses mobile data."
       )
       #endif
       if let updated = model.snapshot.updated {

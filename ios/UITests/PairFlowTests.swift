@@ -48,7 +48,7 @@ final class PairFlowTests: XCTestCase {
       XCTAssertTrue(status.waitForExistence(timeout: 10))
       let ready = app.buttons.matching(
         NSPredicate(
-          format: "label == %@ AND value == %@", "Connection", "Connected through Tailscale")
+          format: "label == %@ AND value == %@", "Connection", "Connected to the Mini")
       ).firstMatch
       XCTAssertTrue(ready.waitForExistence(timeout: 8))
     }
