@@ -2,15 +2,22 @@
 
 Couch Me If You Can is an independent home screen project for LG webOS. It brings Trakt Up Next, profile-specific Watchlists, streaming search, and Italian live TV into a remote-friendly interface. Its companion service manages local playback, cache retention, and subtitle preferences.
 
-Start with the [first public preview](https://github.com/iJaack/couch-me-if-you-can/releases/tag/v1.2.20) or read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
+Download the latest webOS packages from [GitHub Releases](https://github.com/iJaack/couch-me-if-you-can/releases/latest). Read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
+
+## What’s new in 2.4.1
+
+- The Mini rebuilds its four-episode prefetch queue after local episode playback stops. Update the [Mac app on an adopted Mini](ios/README.md#update-an-adopted-mini) or update the standalone cache worker.
+- Netflix Italy Top 10 shelves retain artwork when it’s available. Update the companion, refresh its feed and install the updated webOS Home package to see the artwork on the TV.
 
 ## Watch on iPhone
 
-The [iPhone app and Mac mini companion](ios/README.md) support private streaming over Tailscale and offline downloads. **Stream** reads the Mini copy. **Play** opens a verified iPhone download. See the [build instructions](ios/README.md#build-and-test) to run the SwiftUI app from source. TestFlight access is limited to internal testers.
+The [iPhone app and Mac mini companion](ios/README.md) support private streaming and offline downloads. Paired Apple devices can use [home playback](ios/HomePlayback.md) when configured on the Mini or use Tailscale. **Stream** reads the Mini copy. **Play** opens a verified iPhone download. See the [build instructions](ios/README.md#build-and-test) to run the SwiftUI app from source. TestFlight access is limited to internal testers.
 
 ## Build and install on LG webOS
 
-Install Python 3 and the LG webOS TV CLI, then run this from the checkout. The builder uses the bundled starter catalogue, app shortcuts, and artwork. It works before you configure a companion server. [LG webOS TV CLI installation](https://webostv.developer.lge.com/develop/tools/webos-tv-cli-installation)
+Download both IPKs and `SHA256SUMS.txt` from the same GitHub release. On macOS, run `shasum -a 256 -c SHA256SUMS.txt` with both IPKs in the same directory.
+
+To build from source, install Python 3 and the LG webOS TV CLI, then run this from the checkout. The builder uses the bundled starter catalogue, app shortcuts, and artwork. It works before you configure a companion server. [LG webOS TV CLI installation](https://webostv.developer.lge.com/develop/tools/webos-tv-cli-installation)
 
 ```sh
 python3 webos/build.py
@@ -22,11 +29,11 @@ By default the builder puts both IPKs in `dist/`. Use `--output` to choose anoth
 
 Use the TV’s existing root SSH connection. The `/dev/install` endpoint is the webOS package installer for sideloaded IPKs, including this SSH route. [webOS Homebrew manual installation](https://github.com/webosbrew/webos-homebrew-channel/blob/main/README.md#manual)
 
-Replace `root@tv.example` with your SSH login or host alias and use the exact Home IPK filename printed by the build. Upload it to a temporary directory on the TV.
+Replace `root@tv.example` with your SSH login or host alias and use the Home IPK filename from your download or build. Upload it to a temporary directory on the TV.
 
 ```sh
 tv=root@tv.example
-ipk=dist/io.github.ijaack.tvhub_1.2.20_all.ipk
+ipk=dist/io.github.ijaack.tvhub_2.4.1_all.ipk
 remote_dir=$(ssh "$tv" 'mktemp -d /tmp/tvhub.XXXXXXXX') &&
   ssh "$tv" "cat > '$remote_dir/tvhub.ipk'" < "$ipk"
 ```
@@ -45,10 +52,10 @@ ssh "$tv" "rm '$remote_dir/tvhub.ipk' && rmdir '$remote_dir'"
 
 ### Stock TVs with LG Developer Mode
 
-Enable the Developer Mode app on the TV and register the TV with `ares-setup-device`. Substitute your device name for `my-tv` and use the exact Home IPK filename printed by the build. [LG Developer Mode setup](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app)
+Enable the Developer Mode app on the TV and register the TV with `ares-setup-device`. Substitute your device name for `my-tv` and use the Home IPK filename from your download or build. [LG Developer Mode setup](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app)
 
 ```sh
-ares-install -d my-tv dist/io.github.ijaack.tvhub_1.2.20_all.ipk
+ares-install -d my-tv dist/io.github.ijaack.tvhub_2.4.1_all.ipk
 ares-launch -d my-tv io.github.ijaack.tvhub
 ```
 
@@ -66,7 +73,9 @@ The TV asks who's watching on a fresh wake. Jaack starts in Home and Alexa in Ap
 
 Start a cached movie or episode on one device and resume on another. An interrupted video keeps its position. An episode counts as watched in the last ten seconds of playback and a movie at its natural end. A manual mark adds one play. Removing a play targets just that date, even after a rewatch. A new play from any device also removes the cached copy from the Mini and the download from the iPhone at their next sync. In Details, choose a rating from 1 to 10 for the movie, series or individual episode.
 
-Update the cache worker, including `trakt_sync.py`, and the mobile companion together. Keep the existing private settings, pairing records and media cache. The worker stores pending changes and the last confirmed activity in `media-cache/activity-v1.json`. Back up this file alongside `state.json` before an upgrade. For room names in Resume, map known TV client addresses to short display names under `tv_rooms` in the private `settings.local.json`. Unmapped clients appear as TV. If a service goes offline, changes wait for the same account. Review any competing offline positions on the phone before replacing the one on the Mini. Keep pending work during rollback and never replay it against a different account.
+During series playback the Mini prioritizes the next aired episode and can queue up to four more after it. After playback stops, a refresh can rebuild that queue from a recent local playback session. Prefetch stays behind Up Next and respects cache limits.
+
+On an adopted Mini, [update the Mac app bundle](ios/README.md#update-an-adopted-mini) to update its bundled services together. For a standalone installation, update the cache worker, including `trakt_sync.py`, and the mobile companion together. Keep the existing private settings, pairing records and media cache. The worker stores pending changes and the last confirmed activity in `media-cache/activity-v1.json`. Back up this file alongside `state.json` before an upgrade. For room names in Resume, map known TV client addresses to short display names under `tv_rooms` in the private `settings.local.json`. Unmapped clients appear as TV. If a service goes offline, changes wait for the same account. Review any competing offline positions on the phone before replacing the one on the Mini. Keep pending work during rollback and never replay it against a different account.
 
 ### Household upgrade and rollback
 
@@ -82,7 +91,7 @@ Check for `complete.json` before starting legacy services. The snapshot keeps cu
 
 ### Streaming shelves
 
-Set `streaming_services` as in the example settings to choose enabled services. Suggestions use the viewer's Trakt recommendations. Netflix charts preserve the latest available Italy week and category ranks for up to 14 days. Popular uses Trakt popularity filtered by Italian offers. New Releases needs an optional local `provider-additions-it.json` array of sourced Italian additions. Each entry needs `name`, `type` (movie or show), numeric `trakt` and `tmdb` IDs, a `provider` service code, `added` (YYYY-MM-DD) and a `source` reference. Only recent additions within 30 days with a matching Italian offer qualify. There is no automatic supplier for this file. Missing data leaves the shelf empty.
+Set `streaming_services` as in the example settings to choose enabled services. Suggestions use the viewer's Trakt recommendations. Netflix Top 10 Movies and TV Shows preserve the original Italy rankings for each category’s latest available week, up to 14 days old. Cards retain small artwork when available. If a category has no chart for the selected service, Popular shows Trakt popularity filtered by Italian offers. New Releases needs an optional local `provider-additions-it.json` array of sourced Italian additions. Each entry needs `name`, `type` (movie or show), numeric `trakt` and `tmdb` IDs, a `provider` service code, `added` (YYYY-MM-DD) and a `source` reference. Only recent additions within 30 days with a matching Italian offer qualify. There is no automatic supplier for this file. Missing data leaves the shelf empty.
 
 ## Run the backend tests
 
@@ -91,20 +100,19 @@ Use Python 3 and Pillow. The tests use fixtures and temporary files.
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install Pillow
-python -m unittest discover -s daily
+python -m pip install Pillow==11.3.0
+python -B -m unittest discover -s daily
+python -B -m unittest discover -s ios/Companion -p test_mobile.py
 ```
 
 ## Configure a local installation
 
-Use [the settings example](daily/settings.example.json) to create `daily/settings.local.json` in the same directory as the companion scripts. A running installation needs the file in its own script directory. Keep it private.
+Copy [the settings example](daily/settings.example.json) to `settings.local.json` in the worker’s data directory. This defaults to `daily/` in a source checkout. When `TVHUB_DATA` is set, use that directory instead. On an adopted Mini, keep the existing private file outside the signed app bundle.
 
 - Set `trakt_username` to the account that should pass OAuth verification. The optional Trakt browser fallback also needs `trakt_display_name`.
 - For an existing SSH feed installation, set `tv_ssh_target` to the user and hostname approved for feed delivery. Set `tv_ssh_host_key_alias` if the pinned key uses a different name.
 
-## Preview status
-
-The first preview includes the standalone Home app, the optional Corner IPK, and the companion source. The packages build from a clean checkout and the packaged interface passed Chromium checks with a simulated webOS bridge. Installation of these exact packages on a physical TV is still to be verified.
+## Companion setup
 
 A general-purpose companion setup guide for Trakt authorization, the cache directory, and optional source adapters is still in development.
 
@@ -133,7 +141,7 @@ installer's verification-only command.
 
 ## Publishing a release
 
-GitHub Actions runs the backend checks and builds the public IPKs on pull requests and pushes to `main`. To publish a ready build, set the version in `daily/app/appinfo.json`, push the tested commit, and push a matching tag such as `v1.2.21`. The tag workflow verifies the version, rebuilds both public IPKs and publishes them with `SHA256SUMS.txt` as the latest GitHub release.
+GitHub Actions runs the backend and mobile companion tests, checks JavaScript syntax, and builds the two public IPKs on pull requests and pushes to `main`. To publish an approved build, set the version in `daily/app/appinfo.json` and tag the tested commit with the matching version, such as `v2.4.1`. The tag workflow verifies the version, rebuilds the public Home and Corner IPKs, and publishes them with `SHA256SUMS.txt` as the latest GitHub release. Household TV rollout, the Mac app, and the internal TestFlight build follow separate procedures.
 
 ## License
 

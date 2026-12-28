@@ -1,17 +1,17 @@
 # Paired home playback
 
-Jaack approved automatic home playback on 28 December 2026. A paired iPhone,
-iPad or MacBook finds TV Hub on Wi-Fi or Ethernet and uses the paired HTTPS
-identity to stream the existing cache. No new pairing or TV interaction.
-Discovery is only a hint. Denied permission, missing service or failed TLS
-returns to the existing private route where permitted. Never replay an
-ambiguous write or retry an authorization denial. Recheck after network changes.
+A paired iPhone, iPad or Mac finds the configured Mini on Wi-Fi or Ethernet
+and uses the existing paired HTTPS identity to stream the cache. Pair once
+over Tailscale, then allow Local Network access when the app prompts. If
+discovery, permission or TLS fails, the app uses the existing private route
+where permitted. Discovery is only a hint. Never replay an ambiguous write
+or retry an authorization denial. Recheck after network changes.
 
 Verify with isolated certificates, tokens and media, client builds, denial and
-cross-route lease tests and the webOS suite. Before release, independently play
+cross-route lease tests and the webOS suite. Before enabling home playback, independently play
 on all three devices with Tailscale off, switch networks during playback, deny
-local permission and check both TVs. The Apple 1.3 rollout requires these checks. Preserve the old
-loopback route, device store and TV settings throughout migration and rollback.
+local permission and check both TVs. Preserve the loopback route, device store
+and TV settings throughout migration and rollback.
 
 ## Operator prerequisites for a separately approved rollout
 
