@@ -1,11 +1,14 @@
 import json
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
+import shutil
+import ssl
+import subprocess
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-from mobile import Access, Companion, Mobile, digest, issue, span, store
+from mobile import HomeListener, home_listener, Access, Companion, Mobile, digest, issue, span, store
 from youtube import YouTube
 
 
@@ -101,6 +104,73 @@ class TestMobile(unittest.TestCase):
 
     def stream(self,r="bytes=3-5",method="GET"):
         return self.send("media/m-1",headers={"Range":r,"X-Playback-Session":self.session},method=method)
+
+    def test_paired_home_tls_shares_leases_but_never_issues_tokens(self):
+        cert,key=self.root/"home.crt",self.root/"home.key"
+        config=self.root/"openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
+                          "[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\n")
+        subprocess.run(["openssl","req","-newkey","rsa:2048","-nodes","-x509","-days","1",
+                        "-subj","/CN=localhost","-config",config,"-keyout",key,"-out",cert],
+                       check=True,capture_output=True)
+        for invalid in ("0.0.0.0","100.64.0.1","127.0.0.1"):
+            (self.root/"home-ip").write_text(invalid)
+            with self.assertRaises(ValueError):
+                home_listener(self.root,self.server,0)
+        context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert,key)
+        home=HomeListener(("127.0.0.1",0),self.server,context)
+        self.addCleanup(home.server_close)
+        self.addCleanup(home.shutdown)
+        threading.Thread(target=home.serve_forever,args=(0.03,),daemon=True).start()
+        self.assertFalse(home.verify_request(None,("192.168.9.9",1)))
+        trust=ssl.create_default_context(cafile=str(cert))
+
+        def local(path,data=None,headers=None,method=None):
+            h={"Tailscale-User-Login":"person",**(headers or {})}
+            if self.token:
+                h["Authorization"]="Bearer "+self.token
+            c=HTTPSConnection("127.0.0.1",home.server_port,context=trust,timeout=3)
+            try:
+                c.request(method or ("POST" if data else "GET"),"/v1/"+path,
+                          json.dumps(data) if data else None,h)
+                r=c.getresponse()
+                return r.status,r.read()
+            finally:
+                c.close()
+
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            HTTPSConnection("127.0.0.1",home.server_port,timeout=3).connect()
+        self.assertEqual(local("library")[0],401)
+        code=issue(self.root)
+        self.assertEqual(local("pair",{"code":code})[0],403)
+        self.token=self.send("pair",{"code":code})[1]["token"]
+        self.assertEqual(local("home",method="HEAD")[0],200)
+        self.assertEqual(local("library")[0],200)
+        headers={"Range":"bytes=3-5","X-Playback-Session":self.session}
+        def media():
+            return local("media/m-1",headers=headers)
+        self.assertEqual(media()[0],403)
+        lease={"id":"m-1","action":"start","session":self.session}
+        self.assertEqual(local("lease",lease)[0],200)
+        self.assertEqual(media(),(206,b"345"))
+        self.assertEqual(self.stream()[:2],(206,b"345"))
+        self.assertEqual(self.send("library",user="guest")[0],403)
+        self.assertEqual(self.lease("stop"),200)
+        self.assertEqual(media()[0],403)
+        self.assertEqual(self.lease("start"),200)
+        self.assertEqual(media(),(206,b"345"))
+        if shutil.which("ffmpeg"):
+            subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",
+                            "color=black:s=128x72:d=1","-c:v","mpeg4",str(self.video)],check=True)
+            headers["Range"]="bytes=0-"
+            status,movie=media()
+            self.assertEqual(status,206)
+            self.assertEqual(movie,self.video.read_bytes())
+            subprocess.run(["ffmpeg","-v","error","-xerror","-i","pipe:0","-f","null","-"],
+                           input=movie,check=True)
+        self.server.access.forget(digest(self.token))
+        self.assertEqual(media()[0],401)
 
     def test_local_pairing_preserves_the_manual_invite(self):
         manual=issue(self.root)

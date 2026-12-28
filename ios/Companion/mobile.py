@@ -1,4 +1,4 @@
-"""Loopback-only TV Hub adapter for Tailscale Serve. Python standard library only."""
+"""TV Hub adapter for Tailscale Serve and optional paired home TLS. Python standard library only."""
 import argparse
 import copy
 import contextlib
@@ -15,6 +15,9 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
+import subprocess
+import ipaddress
 import stat
 import tempfile
 import threading
@@ -440,6 +443,53 @@ class Mobile(ThreadingHTTPServer):
             return True
 
 
+class HomeListener(ThreadingHTTPServer):
+    """Separate socket, same authorization state as Serve. Never trust proxy headers here."""
+    def __init__(self,address,mobile,context):
+        self.mobile=mobile
+        self.context=context
+        self.network=ipaddress.ip_network(address[0]+"/24",strict=False)
+        super().__init__(address,Handler)
+
+    def verify_request(self,request,address):
+        return ipaddress.ip_address(address[0]) in self.network
+
+    def finish_request(self,request,address):
+        # Handshake in the worker, never on the Serve or LAN accept loop.
+        request.settimeout(5)
+        with contextlib.suppress(OSError):
+            with self.context.wrap_socket(request,server_side=True) as tls:
+                Handler(tls,address,self.mobile)
+
+
+def home_listener(root,mobile,port=19191):
+    address=ipaddress.IPv4Address((root/"home-ip").read_text().strip())
+    if not any(address in ipaddress.ip_network(net) for net in
+               ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")):
+        raise ValueError("Expected a private home address")
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version=ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(root/"home.crt",root/"home.key",password=b"")
+    return HomeListener((str(address),port),mobile,context)
+
+
+@contextlib.contextmanager
+def advertise_home(root,mobile):
+    with contextlib.ExitStack() as stack:
+        if (root/"home-ip").exists():
+            try:
+                home=stack.enter_context(home_listener(root,mobile))
+                advert=subprocess.Popen(["/usr/bin/dns-sd","-R","TV Hub","_tvhub._tcp",
+                                         "local.",str(home.server_port)],stdout=subprocess.DEVNULL)
+                stack.callback(advert.wait)
+                stack.callback(advert.terminate)
+                threading.Thread(target=home.serve_forever,daemon=True).start()
+                stack.callback(home.shutdown)
+            except (OSError,ValueError):
+                print("Home TLS unavailable. Keeping Serve active.",flush=True)
+        yield
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
@@ -518,9 +568,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self):
         access=self.server.access
-        if not access.trusted(self.headers.get("Tailscale-User-Login")):
+        home=isinstance(self.connection,ssl.SSLSocket)
+        if not home and not access.trusted(self.headers.get("Tailscale-User-Login")):
             return self.reply(403)
         u=urlsplit(self.path)
+        key=access.authenticate(self.headers.get("Authorization",""))
+        if home:
+            if u.path=="/v1/pair":
+                return self.reply(403)
+            if not key:
+                return self.reply(401)
+            if self.command=="HEAD" and u.path=="/v1/home":
+                return self.reply(200)
         viewer = "jaack"
         self.backend = self.server.backend
         if u.path.startswith("/v1/profiles/"):
@@ -541,7 +600,6 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=="/v1/pair":
                 token=access.pair(data.get("code"))
                 return self.reply(200,dict(token=token)) if token else self.reply(401)
-        key=access.authenticate(self.headers.get("Authorization",""))
         if not key:
             return self.reply(401)
         if self.command=="POST":
@@ -736,7 +794,8 @@ def main():
         backend=Companion(args.base,args.root/"catalogue.db",provider)
         server=Mobile(19189,Access(args.root),backend)
         threading.Thread(target=backend.youtube.run,daemon=True).start()
-        server.serve_forever()
+        with advertise_home(args.root,server):
+            server.serve_forever()
 
 
 if __name__=="__main__":

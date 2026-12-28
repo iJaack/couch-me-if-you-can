@@ -6,6 +6,32 @@ import XCTest
 @testable import TVHub
 
 final class TVHubTests: XCTestCase {
+  func testHomeFallbackKeepsOriginAndDoesNotRetryDenials() async throws {
+    let origin = URL(string: "https://fixture.example.ts.net:10443")!
+    let request = URLRequest(url: origin.appending(path: "v1/library"))
+    let client = Companion(pairing: Pairing(origin: origin, token: "fixture"))
+    func local(_ session: URLSession) -> Bool { !session.configuration.proxyConfigurations.isEmpty }
+    let unpaired = Companion(pairing: Pairing(origin: origin, token: ""))
+    let usedHome = try await unpaired.routed(request, traffic: .regular) { local($0) }
+    XCTAssertFalse(usedHome)
+    do {
+      _ = try await client.routed(request, traffic: .regular) { session -> Bool in
+        XCTAssertTrue(local(session))
+        throw HubError.identity
+      }
+      XCTFail("A denial must be terminal")
+    } catch HubError.identity {}
+    var attempts = [Bool]()
+    try await client.routed(request, traffic: .regular) { session in
+      attempts.append(local(session))
+      if local(session) { throw URLError(.serverCertificateUntrusted) }
+    }
+    XCTAssertEqual(attempts, [true, false])
+    let retry = try await client.routed(request, traffic: .regular) { local($0) }
+    XCTAssertFalse(retry)
+    XCTAssertEqual(client.pairing.origin, origin)
+  }
+
   func testViewerMediaRoutes() throws {
     let pairing = Pairing(origin: URL(string: "https://mini.example")!, token: "test")
     let title = Title(id: "m-42", name: "Film", status: "Ready", synopsis: "")

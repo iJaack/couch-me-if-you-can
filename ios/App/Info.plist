@@ -18,6 +18,12 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tvhub._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Find your paired Mini to play cached videos on your home network.</string>
 	<key>TVHubDirectAddress</key>
 	<string>$(TVHUB_DIRECT_ADDRESS)</string>
 	<key>TVHubDirectHost</key>

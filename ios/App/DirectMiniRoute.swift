@@ -1,12 +1,14 @@
-#if os(iOS)
 import Foundation
 import Network
 
 // A loopback CONNECT proxy lets URLSession keep the paired HTTPS hostname for SNI
-// and trust evaluation while Network.framework dials the Mini's Tailscale IP.
-enum DirectMiniRoute {
+// and trust evaluation for both Bonjour and the configured Tailscale IP.
+struct DirectMiniRoute: Sendable {
+  let pairedHost: String
+  let home: Bool
+
   // The household Mini is set at build time in ios/Config/Local.xcconfig, which git ignores.
-  // Without it, the app keeps using ordinary DNS for every pairing.
+  // Without it, the remote path uses ordinary DNS.
   private static let hostname = configured("TVHubDirectHost")
   private static let port: NWEndpoint.Port = 10443
   private static let address = configured("TVHubDirectAddress").flatMap(IPv4Address.init)
@@ -28,12 +30,12 @@ enum DirectMiniRoute {
     return origin.scheme == "https" && origin.host == hostname && origin.port == Int(port.rawValue)
   }
 
-  static func start(restrictData: Bool) async throws -> (NWListener, ProxyConfiguration) {
+  func start(restrictData: Bool) async throws -> (NWListener, ProxyConfiguration) {
     let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(loopback), port: .any)
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(Self.loopback), port: .any)
     let listener = try NWListener(using: parameters)
     listener.newConnectionHandler = { client in
-      client.start(queue: queue)
+      client.start(queue: Self.queue)
       readConnect(client, buffered: Data(), restrictData: restrictData)
     }
     let proxyPort: NWEndpoint.Port = try await withCheckedThrowingContinuation { continuation in
@@ -55,17 +57,17 @@ enum DirectMiniRoute {
           break
         }
       }
-      listener.start(queue: queue)
+      listener.start(queue: Self.queue)
     }
-    var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .ipv4(loopback), port: proxyPort))
+    var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .ipv4(Self.loopback), port: proxyPort))
     proxy.allowFailover = false
     return (listener, proxy)
   }
 
   private static let headerEnd = Data([13, 10, 13, 10])
-  private static let connectLine = "CONNECT \(hostname ?? ""):\(port.rawValue) HTTP/1.1"
+  private var connectLine: String { "CONNECT \(pairedHost):10443 HTTP/1.1" }
 
-  private static func readConnect(_ client: NWConnection, buffered: Data, restrictData: Bool) {
+  private func readConnect(_ client: NWConnection, buffered: Data, restrictData: Bool) {
     client.receive(minimumIncompleteLength: 1, maximumLength: 8192 - buffered.count) {
       chunk, _, complete, error in
       guard !complete, error == nil, let chunk, !chunk.isEmpty else {
@@ -73,7 +75,7 @@ enum DirectMiniRoute {
         return
       }
       let header = buffered + chunk
-      if let end = header.range(of: headerEnd) {
+      if let end = header.range(of: Self.headerEnd) {
         guard end.upperBound == header.endIndex,
           let firstLine = header.range(of: Data([13, 10])),
           header.prefix(upTo: firstLine.lowerBound).elementsEqual(connectLine.utf8)
@@ -90,7 +92,7 @@ enum DirectMiniRoute {
     }
   }
 
-  private static func connect(_ client: NWConnection, restrictData: Bool) {
+  private func connect(_ client: NWConnection, restrictData: Bool) {
     let parameters = NWParameters.tcp
     parameters.preferNoProxies = true
     if restrictData {
@@ -98,14 +100,21 @@ enum DirectMiniRoute {
       parameters.prohibitExpensivePaths = true
       parameters.prohibitConstrainedPaths = true
     }
-    guard let address else { client.cancel(); return }
-    let upstream = NWConnection(host: .ipv4(address), port: port, using: parameters)
-    let timeout = DispatchSource.makeTimerSource(queue: queue)
+    let endpoint: NWEndpoint
+    if home {
+      parameters.prohibitedInterfaceTypes = [.cellular, .other, .loopback]
+      endpoint = .service(name: "TV Hub", type: "_tvhub._tcp", domain: "local.", interface: nil)
+    } else {
+      guard let address = Self.address else { client.cancel(); return }
+      endpoint = .hostPort(host: .ipv4(address), port: Self.port)
+    }
+    let upstream = NWConnection(to: endpoint, using: parameters)
+    let timeout = DispatchSource.makeTimerSource(queue: Self.queue)
     timeout.setEventHandler {
       client.cancel()
       upstream.cancel()
     }
-    timeout.schedule(deadline: .now() + .seconds(10))
+    timeout.schedule(deadline: .now() + .seconds(home ? 2 : 10))
     timeout.activate()
     upstream.stateUpdateHandler = { state in
       switch state {
@@ -120,8 +129,8 @@ enum DirectMiniRoute {
               upstream.cancel()
               return
             }
-            forward(client, to: upstream)
-            forward(upstream, to: client)
+            Self.forward(client, to: upstream)
+            Self.forward(upstream, to: client)
           })
       case .waiting, .failed, .cancelled:
         timeout.cancel()
@@ -132,7 +141,7 @@ enum DirectMiniRoute {
         break
       }
     }
-    upstream.start(queue: queue)
+    upstream.start(queue: Self.queue)
   }
 
   private static func forward(_ source: NWConnection, to destination: NWConnection) {
@@ -150,10 +159,9 @@ enum DirectMiniRoute {
             source.cancel()
             destination.cancel()
           } else {
-            forward(source, to: destination)
+            Self.forward(source, to: destination)
           }
         })
     }
   }
 }
-#endif

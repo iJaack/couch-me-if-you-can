@@ -200,7 +200,7 @@ final class DuoTests: XCTestCase {
       }
       XCTAssertTrue(app.buttons["Connection"].firstMatch.waitForExistence(timeout: 10))
       XCTAssertEqual(
-        app.buttons["Connection"].firstMatch.value as? String, "Connected through Tailscale")
+        app.buttons["Connection"].firstMatch.value as? String, "Connected to the Mini")
       capture("home", wait: 3)
       rotate("landscape-left")
       capture("cover-landscape")
