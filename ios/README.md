@@ -1,6 +1,6 @@
-# TV Hub for iPhone Duo
+# TV Hub for iPhone, iPad and Mac
 
-TV Hub 0.2 (10) shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
+TV Hub shares Trakt activity with the TVs through the paired Mini. Stream compatible MP4 files, download a movie or episode to iPhone, or resume a title from another device. A Mini without the activity service still supports local saves and downloads.
 
 On the Duo in tabletop mode, Home keeps the Tailscale button at the upper left beside the system status indicators. Tap it to check the connection. The title and playback controls stay above the hinge and the shelves or live guide stay below.
 
@@ -62,18 +62,30 @@ Review existing iPhone saves before importing them. Only selected titles move to
 ## Pair an iPhone
 
 1. If you belong to the internal TestFlight group, install **Couch Me If You Can** on iOS 26 or later. To build from source, see [Build and test](#build-and-test). On your Home Screen, look for the orange running sofa on purple labeled **TV Hub**. Duo posture support requires iOS 27.1 or later.
-2. Connect Tailscale on the phone as the same user as the Mini. Keep it connected at home and away. Cellular playback uses mobile data.
+2. Connect Tailscale on the phone as the same user as the Mini to pair. Keep it connected for remote access. A paired device on the home network can use [home playback](HomePlayback.md) when the Mini is configured and Local Network access is allowed. Cellular playback uses mobile data.
 3. On the Mac with the configured `mac-mini` SSH alias, open [pair.command](pair.command). In TV Hub, tap **Scan Mac QR**, allow the camera and point it at the Mac. Check the displayed Mini name and port against the Mac, then tap **Pair this device**. Nothing is sent to the Mini until you confirm.
 4. If the camera is unavailable, choose **Enter manually** and enter the private address and 12-character code from the same window. For a terminal-only display, run `./pair.command --text`. Issuing another code replaces the old one. Each code works once and expires in ten minutes.
 5. Choose a cached title and tap **Stream**. After downloading, tap **Play** to watch the iPhone copy. Tap the connection indicator to check the Mini or disconnect.
 
 If the Mini cannot be found, check the Tailscale connection and DNS on the phone. For a timeout, check that the Mini is awake. Tap **Try again** while the code is valid. For an invalid or expired code, reopen the command and scan the new QR.
 
-The credential stays in this device’s Keychain and expires after 180 days. The app uses a private HTTPS address ending in `.ts.net:10443` for shelves, search, leases and media. It can fetch artwork from MetaHub by IMDb ID and from Trakt’s media host. Artwork requests carry no pairing credentials.
+The credential stays in this device’s Keychain and expires after 180 days. The remote route uses a private HTTPS address ending in `.ts.net:10443` for shelves, search, leases and media. It can fetch artwork from MetaHub by IMDb ID and from Trakt’s media host. Artwork requests carry no pairing credentials.
 
 ## Companion on the Mini
 
 The companion reads the existing Letto configuration and forwards selected operations to the local TV service. Tailscale Serve proxies the private mobile port to loopback port 19189. The mobile service checks the Serve user identity and a per-device pairing before returning private data. Keep the loopback binding for remote access and pairing. For paired devices at home, see [Home playback](HomePlayback.md). Keep Funnel off and preserve the household listener.
+
+### Build the Mac app
+
+From `ios/`, use the Xcode and XcodeGen setup in [Build and test](#build-and-test). Build the `TVHubMac` scheme for My Mac in Release configuration with the signing identity approved for the Mini. The build bundles the Python service scripts and the server LaunchAgent alongside the Mac app.
+
+```sh
+xcodegen generate
+xcodebuild -project TVHub.xcodeproj -scheme TVHubMac -configuration Release -destination 'platform=macOS' -derivedDataPath build/mac build
+codesign --verify --deep --strict 'build/mac/Build/Products/Release/Couch Me If You Can.app'
+```
+
+Stage the complete signed bundle before installing it on the Mini. The Apple version and build number come from [project.yml](project.yml). Build and install the Mac app separately from the public webOS IPKs.
 
 ### Adopt an existing Mini into the Mac app
 
@@ -96,6 +108,18 @@ Review the job summary. The check leaves launch agents untouched. When authorize
 
 **Retirement and recovery.** Run `python3 -B Server/adopt-server.py retire` only after those checks pass. This moves the old Letto scripts, standalone helper apps and watcher directory into the backup. Keep the backup and `adoption.json` for recovery. On a failed switch the installer attempts recovery. For an interrupted switch or a later rollback, wait for idle playback and run `python3 -B Server/adopt-server.py rollback`. This restores the saved app, files and previously loaded agents. If a restore conflict or agent startup fails, retain the record, resolve the reported problem and retry **rollback**. Check the original companion and cache before resuming playback. The prepared Python environment and copied keys remain private on disk.
 
+### Update an adopted Mini
+
+Build and verify the replacement bundle, then stage it separately on the Mini. Compare the installed and staged server scripts first so that an upgrade does not silently discard local changes. Use an idle window with no playback, download, conversion or feed job in progress. Quit the app, unregister its bundled LaunchAgent, and confirm the server has stopped. Retain the previous signed bundle for recovery. Install the new bundle at `~/Applications/Couch Me If You Can.app` and register its server in the Mini owner’s logged-in session. Keep the existing private support directories and pairing state. The adoption script is for the initial migration.
+
+```sh
+app="$HOME/Applications/Couch Me If You Can.app"
+"$app/Contents/MacOS/Couch Me If You Can" --status-server
+launchctl print "gui/$(id -u)/me.jaack.tvhub.server"
+```
+
+Use the executable above with `--unregister-server` before replacing the bundle and `--register-server` after replacement. Confirm `enabled` after registration, check that `launchctl` reports the agent running, and check the dashboard for fresh service status. Verify an existing pairing can stream, the queue refreshes after stopping an episode, and the feed reaches each configured TV. For a bundle rollback, unregister the new app’s server, restore the previous bundle at the same path and register its server. The adoption rollback restores the original standalone agents.
+
 ### Standalone companion only
 
 The following installation and removal steps apply to the legacy `me.jaack.tvhub.mobile` agent. On an adopted Mini, use the app’s server and recovery steps above.
@@ -108,7 +132,7 @@ The included companion adds optional byte counts for ready videos and distinguis
 
 ## Mac cache dashboard
 
-Open the Mac app on the cache host and choose **Open Server Dashboard** in Settings. It shows the live queue, current download or conversion, recent cached items, and the media-cache space in use. A waiting item with a scheduled retry can be sent back to the worker queue with **Retry now**.
+Open the Mac app on the cache host and choose **Open Server Dashboard** in Settings. It shows the live queue, current download or conversion, recent cached items, and the media-cache space in use. A waiting item with a scheduled retry can be sent back to the worker queue with **Retry now**. During series playback the worker prioritizes the next aired episode. It can prefetch up to four more after that and rebuild the queue on refresh after local playback stops.
 
 The dashboard uses an owner-only Unix socket beside the cache state. The unified Mac app includes the worker and companion. For standalone installations only, install `daily/cache_server.py`, `daily/cache_media.py`, `daily/cache_dashboard.py`, and `daily/youtube_discovery.py` together under the same account as the Mac app. Keep a copy of the previous app and worker files, then restart the cache worker and companion when playback and downloads are idle. Verify cache reads and playback after the restart. To roll back, restore the previous files and app and restart the two agents. Cache media and pairing data stay in their existing locations.
 

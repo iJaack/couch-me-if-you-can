@@ -44,7 +44,16 @@ def art(row):
         im=Image.open(io.BytesIO(get(url)))
         if im.width*im.height>8000000:return
         out=io.BytesIO()
-        ImageOps.fit(im.convert('RGB'),(768,432)).save(out,'JPEG',quality=74,optimize=True)
+        frame=ImageOps.fit(im.convert('RGB'),(768,432))
+        if row.get('netflix') and row.get('rank'):
+            # Both Top 10s share the TV's 600k state budget with the rest of the library.
+            for size in ((320,180),(224,126)):
+                thumb=io.BytesIO()
+                frame.resize(size,Image.Resampling.LANCZOS).save(thumb,'JPEG',quality=72,optimize=True)
+                if thumb.tell()<=13500:
+                    row['chart_jpeg']=base64.b64encode(thumb.getvalue()).decode()
+                    break
+        frame.save(out,'JPEG',quality=74,optimize=True)
         if out.tell()<110000:row['jpeg']=base64.b64encode(out.getvalue()).decode()
     except Exception:pass
 def discovery():

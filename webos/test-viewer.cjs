@@ -324,6 +324,7 @@ async function verifyProfiles(browser, app) {
       window.webOSSystem = { launchParams: sessionStorage.getItem('shortcut') || '{"lettoWake":"first"}' }
       localStorage.setItem('letto.completed.v1', JSON.stringify({ owner: 'e-12-2-9' }))
     })
+    const chartJpeg = await page.evaluate(() => document.createElement('canvas').toDataURL('image/jpeg').split(',')[1])
     let alexaState = false
     const alexaEvents = []
     const errors = []
@@ -344,7 +345,7 @@ async function verifyProfiles(browser, app) {
           services:['netflix','prime'], suggestions:[
             {type:'movie',name:'Two offers',trakt:456,offers:['netflix:80183187','prime']},
             {type:'show',name:'Suggested series',trakt:876,offers:['prime']}],
-          charts:[{name:'Chart film',type:'movie',netflix:'80183187',week:'2026-12-20',rank:4,offers:['netflix:80183187']}],
+          charts:[{name:'Chart film',jpeg:chartJpeg,type:'movie',netflix:'80183187',week:'2026-12-20',rank:4,offers:['netflix:80183187']}],
           popular:[{name:'Popular series',type:'show',trakt:888,offers:['prime','netflix']}],
           additions:[{name:'Recent film',type:'movie',trakt:123,offers:['prime'],added:'2026-12-18'}],
         }})
@@ -381,6 +382,8 @@ async function verifyProfiles(browser, app) {
     assert.equal(await page.getByText('Late Alexa').count(),0)
     const headings = () => page.locator('.heading').allTextContents()
     assert.deepEqual((await headings()).slice(0,5),['Up next','Suggested Movies','Suggested TV Shows','Streaming service','Top 10 Movies'])
+    await page.locator('#rail4 .heading').evaluate(node => node.click())
+    await page.waitForFunction(jpeg => document.querySelector('#rail4 .cardArtwork').style.backgroundImage.includes(jpeg), chartJpeg)
     const choose = name => page.locator('.showCard').filter({hasText:name}).first().evaluate(node => node.click())
     assert.ok((await headings()).includes('Popular TV Shows'))
     await choose('Two offers')
