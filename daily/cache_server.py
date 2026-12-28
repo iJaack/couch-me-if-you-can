@@ -48,7 +48,7 @@ CATALOG_RETRY = 2 * 60
 # A playable copy already exists, so searching again for the preferred
 # language can wait instead of polling the catalogs every few minutes.
 PREFERRED_UPGRADE_RETRY = 6 * 60 * 60
-SLOW_PREFETCH_DEPTH = 2
+PREFETCH_DEPTH = 4
 AUTO_UHD_BYTES_PER_SECOND = 770_000  # Combined video, copied audio and container budget.
 CACHE_GUARD_TEXT = (
     "TV Hub private media cache.\n"
@@ -270,6 +270,10 @@ class Service:
                     set(self.state.db['hot']) | set(self.state.db.get('prefetch', []))
                 )
                 continuing = {before[i]['trakt'] for i in retained if i in before}
+                previous_prefetch = set(self.state.db.get('prefetch', []))
+                prefetch_shows = {before[i]['trakt'] for i in previous_prefetch if i in before}
+                cached_up = {item['id'] for item in episodes
+                             if item['trakt'] in prefetch_shows and self.state.ready(item['id'])}
             viewing = [v for i,v in before.items() if i in active and v['kind']=='series']
             for record in get('/sync/playback/episodes?limit=20'):
                 episode = record.get('episode')
@@ -292,23 +296,34 @@ class Service:
             for item in episodes:
                 identity, show = item['id'], item['trakt']
                 if (identity in immediate or not item['aired'] or not item.get('imdb')
-                        or (identity not in slow and show not in continuing)):
+                        or (identity not in slow and show not in continuing
+                            and identity not in cached_up)):
                     continue
                 try:
                     seasons = self.details_for(get,f"/shows/{show}/seasons?extended=episodes,full")
                 except trakt_api.Unavailable:
                     continue
+                # Keep the lookahead anchored to the next episode after playback stops.
+                if identity in cached_up:
+                    next_item = policy.next_episode(item, seasons, now)
+                    if next_item and next_item['id'] in previous_prefetch:
+                        next_id = next_item['id']
+                        following[next_id] = next_item
+                        prefetch_seeds[next_id] = (next_item, seasons)
+                        continue
+                    if show not in continuing:
+                        continue
                 prefetch_seeds[identity] = (item, seasons)
             # Keep actively watched next episodes in hot (ahead of Up Next);
             # speculative multi-episode expansions go in prefetch (behind Up Next).
-            for depth in range(1, SLOW_PREFETCH_DEPTH + 1):
+            for _ in range(PREFETCH_DEPTH):
                 for head, (item, seasons) in list(prefetch_seeds.items()):
                     successor = policy.next_episode(item,seasons,now)
                     if not successor:
                         del prefetch_seeds[head]
                         continue
                     identity = successor['id']
-                    if (depth == 1 and head in immediate) or head in slow or identity in retained:
+                    if head in immediate or head in previous_prefetch or head in slow or identity in retained:
                         following[identity] = successor
                     prefetch_seeds[head] = (successor, seasons)
             hot = list(immediate.values())

@@ -1007,7 +1007,7 @@ class MediaCache(unittest.TestCase):
         self.assertEqual(self.cache.public()['next'][identity]['id'],target)
         self.assertEqual(self.cache.public()['next'][identity]['status'],'Ready')
 
-    def test_prefetch_expands_for_slow_episode_and_shrinks_after_recovery(self):
+    def test_four_episode_prefetch_during_playback_stalls_and_recovery(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
         svc=Service(self.root,dict(lan='10.77.0.21',clients=['10.77.0.22'],token='a'*48))
         self.addCleanup(svc.search_pool.shutdown)
@@ -1035,18 +1035,19 @@ class MediaCache(unittest.TestCase):
             svc.sync()
             self.assertTrue(svc.trakt_ok.is_set())
             immediate=[NEXT['id'],'e-13-2-12']
-            additional=['e-12-3-1', 'e-12-3-2']
+            additional=[f'e-12-3-{n}' for n in range(1, 6)]
+            expected=[f'e-{show}-3-{n}' for n in range(1, 5) for show in (12, 13)]
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             self.assertEqual(self.cache.take(),dict(NEXT,episodeTitle='Episode Title'))
             self.now += policy.SLOW_EPISODE_SECONDS - 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             self.now += 1
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1', additional[1]])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             self.cache.finish(NEXT['id'],retry=3600)
             # Do not jump over an unaired episode even when the head has stalled.
             seasons[0]['episodes'][0]['first_aired']='2027-01-01'
@@ -1056,7 +1057,7 @@ class MediaCache(unittest.TestCase):
             seasons[0]['episodes'][0]['first_aired']='2026-12-01'
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1', additional[1]])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             self.assertEqual(self.cache.take()['id'],immediate[1])
             self.assertEqual(self.cache.take()['id'],additional[0])
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['id'],NEXT['id'])
@@ -1069,7 +1070,7 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(self.cache.public()['next'][CURRENT['id']]['status'],'Ready')
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             # Speculative prefetch yields while an active hot episode is still waiting.
             self.assertTrue(self.cache.should_stop(additional[0]))
             self.cache.file(immediate[1]).write_bytes(b'ready')
@@ -1077,7 +1078,7 @@ class MediaCache(unittest.TestCase):
             self.cache.finish(additional[0])
             svc.sync()
             self.assertEqual(self.cache.db['hot'],immediate)
-            self.assertEqual(self.cache.db['prefetch'],[additional[0], 'e-13-3-1'])
+            self.assertEqual(self.cache.db['prefetch'],expected)
             # Move forward one episode, with only the local session remaining.
             playback.clear()
             self.assertTrue(self.cache.claim(CURRENT['id'],'tv','start'))
@@ -1095,6 +1096,7 @@ class MediaCache(unittest.TestCase):
         svc.state=self.cache
         first=dict(season=2,number=12,first_aired='2026-12-01')
         second=dict(season=3,number=1,first_aired='2026-12-01')
+        following = [second]
         policy.save(self.root/'daily.json',{'up':[dict(name=SHOW['title'],slug='example',
                                                      season=2,episode=12)]})
 
@@ -1103,7 +1105,7 @@ class MediaCache(unittest.TestCase):
             if route=='/shows/example':return SHOW
             if route=='/shows/12/seasons/2/episodes/12':return first
             if route=='/shows/12/seasons':
-                return [dict(number=2,episodes=[first]),dict(number=3,episodes=[second])]
+                return [dict(number=2,episodes=[first]),dict(number=3,episodes=following)]
             if route=='/shows/12/progress/watched':return {}
             if route.startswith(('/users/hidden/','/sync/')):return []
             self.fail(path)
@@ -1124,6 +1126,15 @@ class MediaCache(unittest.TestCase):
             self.assertEqual(self.cache.db['hot'],[])
             self.assertEqual(self.cache.db['prefetch'],['e-12-3-1'])
             self.assertEqual(self.cache.take()['id'],'e-12-3-1')
+            # A ready Up Next and its in-flight successor keep the four subsequent episodes.
+            self.complete(NEXT)
+            following.extend(dict(second, number=n) for n in range(2, 7))
+            expected = [f'e-12-3-{n}' for n in range(1, 6)]
+            svc.sync()
+            self.assertEqual(self.cache.db['prefetch'], expected)
+            self.cache.finish('e-12-3-1')
+            svc.sync()
+            self.assertEqual(self.cache.db['prefetch'], expected)
 
     def test_watchlisted_premiere_moves_to_trakt_up_next_only_after_completion(self):
         (self.root/'stremio-up.json').write_text(json.dumps({'torrentioFilters':'providers=yts|language=italian'}))
