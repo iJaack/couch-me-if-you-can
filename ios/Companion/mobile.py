@@ -571,6 +571,13 @@ class Handler(BaseHTTPRequestHandler):
         home=isinstance(self.connection,ssl.SSLSocket)
         if not home and not access.trusted(self.headers.get("Tailscale-User-Login")):
             return self.reply(403)
+        # Drain bounded POSTs before an early TLS denial. Closing with unread
+        # bytes can reset the connection before the client receives 401/403.
+        if self.command=="POST":
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=1024:
+                return self.reply(400)
+            body=self.rfile.read(size)
         u=urlsplit(self.path)
         key=access.authenticate(self.headers.get("Authorization",""))
         if home:
@@ -591,10 +598,7 @@ class Handler(BaseHTTPRequestHandler):
             u = u._replace(path="/v1/"+route)
         data={}
         if self.command=="POST":
-            size=int(self.headers.get("Content-Length","0"))
-            if not 0<size<=1024:
-                return self.reply(400)
-            data=json.loads(self.rfile.read(size))
+            data=json.loads(body)
             if not isinstance(data,dict):
                 return self.reply(400)
             if u.path=="/v1/pair":

@@ -38,6 +38,7 @@ jobs:
       - name: Run checks
         run: |
           python -B -m unittest discover -s daily
+          python -B -m unittest discover -s ios/Companion -p test_mobile.py
           for file in daily/app/*.js daily/corner/*.js daily/receive.js; do node --check "$file"; done
       - name: Build public packages and checksums
         run: |

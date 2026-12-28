@@ -142,6 +142,9 @@ class TestMobile(unittest.TestCase):
         with self.assertRaises(ssl.SSLCertVerificationError):
             HTTPSConnection("127.0.0.1",home.server_port,timeout=3).connect()
         self.assertEqual(local("library")[0],401)
+        self.assertEqual(local("lease",{"session":"x"*990})[0],401)
+        self.assertEqual(local("lease",{"session":"x"*990},
+                               {"Authorization":"Bearer invalid"})[0],401)
         code=issue(self.root)
         self.assertEqual(local("pair",{"code":code})[0],403)
         self.token=self.send("pair",{"code":code})[1]["token"]
