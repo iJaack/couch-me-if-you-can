@@ -10,7 +10,7 @@ ambiguous write or retry an authorization denial. Recheck after network changes.
 Verify with isolated certificates, tokens and media, client builds, denial and
 cross-route lease tests and the webOS suite. Before release, independently play
 on all three devices with Tailscale off, switch networks during playback, deny
-local permission and check both TVs. No deployment approved. Preserve the old
+local permission and check both TVs. The Apple 1.3 rollout requires these checks. Preserve the old
 loopback route, device store and TV settings throughout migration and rollback.
 
 ## Operator prerequisites for a separately approved rollout
