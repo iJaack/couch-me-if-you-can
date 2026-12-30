@@ -756,7 +756,7 @@ window.createViewer = function (api) {
     if(!value||!value.height)return '';
     var height=value.sourceHeight||value.height;
     return value.upscaled?height+'p upscaled to '+value.height+'p':
-      value.height>=2160?'Native 4K':value.height+'p';
+      value.height>=2160?'Native 4K':(value.height===720||value.height===1080?'HD · ':'')+value.height+'p';
   }
   var miniAlerts=[], miniAlertTimer;
   function checkMiniAlerts(){
@@ -845,7 +845,7 @@ window.createViewer = function (api) {
       }
       if(!snapshot&&!connection)lines.push('Checking the Mini…');
       if(title){
-        lines.push(title.status+[title.stage,title.detail].filter(Boolean).map(function(text){return ' · '+text;}).join(''));
+        lines.push((title.status==='Ready'?'Ready to play':title.status)+[title.stage,title.detail].filter(Boolean).map(function(text){return ' · '+text;}).join(''));
         if(title.retryAt)lines.push('Next retry '+new Date(title.retryAt*1000).toLocaleTimeString());
         if(title.transfer){
           var transfer=title.transfer, received=transfer.bytes;
@@ -939,7 +939,7 @@ window.createViewer = function (api) {
         var upcoming=snapshot.upcoming||[], eligible=snapshot.prepare||[];
         if(snapshot.scheduleError)lines.push(snapshot.scheduleError);
         else if(!upcoming.length)lines.push('No more aired episodes');
-        function rowLabel(row){return 'S'+row.season+' E'+row.episode+(row.episodeTitle?' '+row.episodeTitle:'');}
+        function rowLabel(row){return 'S'+row.season+' · E'+row.episode+(row.episodeTitle?' '+row.episodeTitle:'');}
         upcoming.forEach(function(row){
           var parts=[rowLabel(row),row.stage||row.detail||row.status,miniPicture(row.miniQuality)];
           if(row.audio&&row.audio.length)parts.push('Audio '+row.audio.map(miniLanguage).join(', '));
@@ -947,9 +947,10 @@ window.createViewer = function (api) {
           lines.push(parts.filter(Boolean).join(' · '));
         });
         if(!connection&&!sending&&eligible.length)actions.push(['Prepare missing',function(){
-          showDialog('Prepare these episodes?',upcoming.filter(function(row){return eligible.indexOf(row.id)>=0;})
-            .map(rowLabel).join('\n')+'\nOnly these episodes move up in the Mini queue.',
-            [['Prepare episodes',function(){panel=dialog;send('prepare',{episodes:eligible});}]],enter('next','Prepare missing'));
+          var single=eligible.length===1;
+          showDialog(single?'Prepare this episode?':'Prepare these episodes?',upcoming.filter(function(row){return eligible.indexOf(row.id)>=0;})
+            .map(rowLabel).join('\n')+'\n'+(single?'Only this episode moves':'Only these episodes move')+' up in the Mini queue.',
+            [[single?'Prepare episode':'Prepare episodes',function(){panel=dialog;send('prepare',{episodes:eligible});}]],enter('next','Prepare missing'));
         }]);
         else if(!connection&&upcoming.length)lines.push('No missing episodes can move up right now.');
       }
