@@ -395,6 +395,7 @@ window.createViewer = function (api) {
       item.progress?'Resume':item.number||item.stream?'Watch live':cached&&cached.status==='Ready'?'Play':'Open';
     hero.resume.setAttribute('aria-label',item.youtubeTopics?playLabel:playLabel+' '+item.name);
     setText(hero.remaining,playLabel);
+    setText(hero.status,miniSummary(item,cached));
     if(item.progress){
       var minutes=Math.ceil((item.progress.duration-item.progress.position)/60);
       setText(hero.remaining,'Resume · '+minutes+' min left');
@@ -781,12 +782,16 @@ window.createViewer = function (api) {
     });
     miniAlertTimer=setTimeout(checkMiniAlerts,20000);
   }
+  function miniSummary(item,cache){
+    if(!cache||!window.lettoCache.hasMiniActions||!window.lettoCache.hasMiniActions(item))return '';
+    return cache.status==='Ready'?'Ready on the Mini':cache.status;
+  }
   function miniStatus(item,section,selected){
     var cache=window.lettoCache;
     var scope=cache.scope();
     if(scope!==miniScope){miniScope=scope;miniSnapshots={};}
     var key=cache.cardId(item)+(section==='next'?':next':'');
-    var note='', connection='', snapshot=miniSnapshots[key], panel, timer, loading=false, sending=false;
+    var note='', connection='', snapshot=miniSnapshots[key], panel, timer, loading=false, sending=false, accepted;
     function enter(destination,label){return function(){miniStatus(item,destination,label);};}
     function back(){
       if(section!=='home')miniStatus(item,'home',{next:'Next four',audio:'Audio',subtitles:'Subtitles',alerts:'Notify me when ready'}[section]);
@@ -809,6 +814,8 @@ window.createViewer = function (api) {
           miniSnapshots[key]=reply;
         }
         render();
+        accepted=null;
+        if(!connection)note='';
         timer=setTimeout(refresh,6000);
       });
     }
@@ -821,6 +828,7 @@ window.createViewer = function (api) {
       cache.miniCommand(item,action,options,function(reply){
         sending=false;
         if(dialog!==current)return;
+        if(reply&&reply.ok&&reply.language)accepted={action:action,code:reply.language};
         note=reply?reply.message:'Reply unavailable. Check connection before trying again.';
         connection=reply?'':'Mini unreachable';
         refresh();
@@ -829,7 +837,7 @@ window.createViewer = function (api) {
     function render(){
       var title=snapshot&&snapshot.title, mini=snapshot&&snapshot.mini;
       var lines=[], actions=[], old=panel, buttons, focus;
-      if(old&&old.contains(document.activeElement))focus=document.activeElement.textContent;
+      if(old&&old.contains(document.activeElement)&&old.dataset.loading!=='true')focus=document.activeElement.textContent;
       if(note)lines.push(note);
       if(connection){
         lines.push(connection);
@@ -883,12 +891,13 @@ window.createViewer = function (api) {
           [['ita','ita','Italian'],['eng','eng','English'],
            ['original',title.originalLanguage,title.originalLanguage?'Original ('+miniLanguage(title.originalLanguage)+')':'']]
             .forEach(function(option){
-              if(!option[1])return;
+              if(!option[1]||option[0]!=='original'&&option[1]===title.originalLanguage)return;
               var available=tracks&&tracks.indexOf(option[1])>=0;
               var action=available?recheck:section;
               var pending=(title.requests||[]).some(function(entry){
                 return entry.action===action&&entry.language===option[1]&&/^(queued|searching|checking)$/.test(entry.status);
               });
+              if(accepted&&accepted.action===action&&accepted.code===option[1])return;
               if(!pending)actions.push([(available?'Recheck ':'Find ')+option[2]+' '+track,
                 function(){send(action,{language:option[0]});}]);
             });
@@ -944,7 +953,7 @@ window.createViewer = function (api) {
         }]);
         else if(!connection&&upcoming.length)lines.push('No missing episodes can move up right now.');
       }
-      actions.push(['Check connection',refresh]);
+      if(!sending&&(snapshot||connection))actions.push(['Check connection',refresh]);
       var heading={next:'Next four',audio:'Audio',subtitles:'Subtitles',alerts:'Notify me when ready'}[section]||'On the Mini';
       var message=lines.join('\n');
       var labels=actions.map(function(action){return action[0];}).concat(['Cancel']);
@@ -960,6 +969,8 @@ window.createViewer = function (api) {
       }
       showDialog(heading+' · '+item.name,message,actions,back);
       panel=dialog;
+      panel.classList.add('miniDialog');
+      if(!snapshot&&!connection)panel.dataset.loading='true';
       if(focus||selected)focusDialog(focus||selected);
     }
     render();
@@ -974,6 +985,8 @@ window.createViewer = function (api) {
     if(item.app||item.number||cache&&cache.status==='Ready')actions.push([playLabel,function(){play(item);}]);
     if(window.lettoCache.hasMiniActions&&window.lettoCache.hasMiniActions(item))
       actions.push(['On the Mini',function(){miniStatus(item,'home');}]);
+    var status=miniSummary(item,cache);
+    if(status)notes.push(status);
     if(cache&&cache.status==='Ready'&&cache.pendingCaption)notes.push(cache.pendingCaption+' captions pending');
     if(cache&&cache.status!=='Ready'&&cache.status!=='Mini offline'){
       if(cache.stage)notes.push(cache.stage);
@@ -1026,6 +1039,7 @@ window.createViewer = function (api) {
     if(!notes.length||item.description)notes.push((item.description||[item.source,item.episode,item.meta].filter(Boolean).join(' · ')).slice(0,170));
     if(cache&&cache.quality)notes.push(cache.quality);
     showDialog(item.name,notes.join('\n'),actions);
+    if(status)dialog.classList.add('miniDialog');
     if(selectedLabel)focusDialog(selectedLabel);
   }
   function cinema(anchor,exact){
@@ -1055,7 +1069,7 @@ window.createViewer = function (api) {
       '<div class="hero"><small></small><h1></h1><p class="heroAction"></p><p class="blurb"></p><div class="heroButtons">'+
       '<button class="resumeAction" type="button"><span class="resumePlay" aria-hidden="true"></span>'+
       '<span class="resumeRemaining"></span></button><button type="button" class="detailsAction" aria-label="Details">'+window.lettoIcon('info')+'</button>'+
-      '<button class="saveAction" type="button" aria-label="Add to Watchlist" hidden><svg width="30" height="34" viewBox="0 0 24 28" aria-hidden="true"><path d="M5 3h14v22l-7-5-7 5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button></div></div>'+
+      '<button class="saveAction" type="button" aria-label="Add to Watchlist" hidden><svg width="30" height="34" viewBox="0 0 24 28" aria-hidden="true"><path d="M5 3h14v22l-7-5-7 5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button><span class="miniStatus" role="status"></span></div></div>'+
       '<div class="shelf"><div class="stack">'+html+'</div></div>'+
       (shelves.length?'':'<div class="emptyLibrary"><p>No titles available</p><button>Search</button></div>'));
     host.dataset.section=section;
@@ -1063,7 +1077,7 @@ window.createViewer = function (api) {
     stack=host.querySelector('.stack');
     wall=host.querySelector('.wall');
     var h=host.querySelector('.hero');
-    hero={source:h.querySelector('small'),title:h.querySelector('h1'),action:h.querySelector('.heroAction'),
+    hero={status:h.querySelector('.miniStatus'),source:h.querySelector('small'),title:h.querySelector('h1'),action:h.querySelector('.heroAction'),
       resume:h.querySelector('.resumeAction'),remaining:h.querySelector('.resumeRemaining'),summary:h.querySelector('.blurb')};
     var actions=dockActions().concat([airplay]);
     if(pinEnabled)actions.push(function(){
@@ -1264,6 +1278,16 @@ window.createViewer = function (api) {
         if(dialog.classList.contains('topicsDialog')&&(k===38||k===40)){
           if(k===38)destination=index<3?index:index<6?index-3:index===6?3:5;
           else destination=index<3?index+3:index<6?(index===3?6:7):index;
+        }
+        if(dialog.classList.contains('miniDialog')&&(k===38||k===40)){
+          var distance=Infinity;
+          destination=index;
+          buttons.forEach(function(button,i){
+            var dy=(button.offsetTop-current.offsetTop)*(k===38?-1:1);
+            if(dy<=0)return;
+            var score=dy*dialog.offsetWidth+Math.abs(button.offsetLeft-current.offsetLeft);
+            if(score<distance){distance=score;destination=i;}
+          });
         }
         var next=buttons[Math.max(0,Math.min(buttons.length-1,destination))];
         next.classList.add('active');

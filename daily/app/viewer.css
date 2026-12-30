@@ -295,6 +295,7 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 }
 #viewer .hero p, #viewer .hero .blurb { color: #e1e4ec; }
 #viewer .hero .blurb { width: 800px; }
+#viewer .miniStatus { margin-left: 22px; color: #d9dce6; font-size: 26px; }
 #viewer .heroButtons { display: flex; align-items: center; margin-top: 21px; }
 #viewer .hero .resumeAction {
   min-height: 65px;
