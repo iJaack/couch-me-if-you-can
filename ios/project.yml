@@ -13,7 +13,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "1.3"
-    CURRENT_PROJECT_VERSION: "7"
+    CURRENT_PROJECT_VERSION: "8"
     TARGETED_DEVICE_FAMILY: "1,2"
     GENERATE_INFOPLIST_FILE: YES
 targets:
@@ -92,7 +92,7 @@ targets:
         PRODUCT_NAME: Couch Me If You Can
         PRODUCT_BUNDLE_IDENTIFIER: me.jaack.tvhub.mac
         MARKETING_VERSION: "1.3"
-        CURRENT_PROJECT_VERSION: "7"
+        CURRENT_PROJECT_VERSION: "8"
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Find your paired Mini for playback and reach your TVs for the daily feed and playback status.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

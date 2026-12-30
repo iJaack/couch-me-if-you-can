@@ -4,10 +4,15 @@ Couch Me If You Can is an independent home screen project for LG webOS. It bring
 
 Download the latest webOS packages from [GitHub Releases](https://github.com/iJaack/couch-me-if-you-can/releases/latest). Read how the project came together in [English](https://jaack.me/tv-hub/) or [Italian](https://jaack.me/tv-hub-it/).
 
-## What’s new in 2.4.1
+## What’s new in 2.5.0
 
-- The Mini rebuilds its four-episode prefetch queue after local episode playback stops. Update the [Mac app on an adopted Mini](ios/README.md#update-an-adopted-mini) or update the standalone cache worker.
-- Netflix Italy Top 10 shelves retain artwork when it’s available. Update the companion, refresh its feed and install the updated webOS Home package to see the artwork on the TV.
+Open **On the Mini** from a title on LG, iPhone or Mac to check its status, retry preparation or look for a 4K copy. The current playable copy stays available while the Mini checks for improvements.
+
+- Request **Italian**, **English** or **Original language** subtitles separately from audio. When the original language is known, the label shows it.
+- Review up to four upcoming aired episodes and confirm which missing episodes the Mini should prepare.
+- Turn on ready alerts for a title. LG and Mac check while the app is running. On iPhone, background delivery depends on when iOS allows a refresh.
+
+Update the [Mini service and companion](ios/README.md#update-an-adopted-mini) alongside the clients for these [title controls](docs/stream-selection/mini-actions.md). The public webOS packages use the starter configuration. Apple builds are distributed separately.
 
 ## Watch on iPhone
 
@@ -33,7 +38,7 @@ Replace `root@tv.example` with your SSH login or host alias and use the Home IPK
 
 ```sh
 tv=root@tv.example
-ipk=dist/io.github.ijaack.tvhub_2.4.1_all.ipk
+ipk=dist/io.github.ijaack.tvhub_2.5.0_all.ipk
 remote_dir=$(ssh "$tv" 'mktemp -d /tmp/tvhub.XXXXXXXX') &&
   ssh "$tv" "cat > '$remote_dir/tvhub.ipk'" < "$ipk"
 ```
@@ -55,7 +60,7 @@ ssh "$tv" "rm '$remote_dir/tvhub.ipk' && rmdir '$remote_dir'"
 Enable the Developer Mode app on the TV and register the TV with `ares-setup-device`. Substitute your device name for `my-tv` and use the Home IPK filename from your download or build. [LG Developer Mode setup](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app)
 
 ```sh
-ares-install -d my-tv dist/io.github.ijaack.tvhub_2.4.1_all.ipk
+ares-install -d my-tv dist/io.github.ijaack.tvhub_2.5.0_all.ipk
 ares-launch -d my-tv io.github.ijaack.tvhub
 ```
 
@@ -141,7 +146,7 @@ installer's verification-only command.
 
 ## Publishing a release
 
-GitHub Actions runs the backend and mobile companion tests, checks JavaScript syntax, and builds the two public IPKs on pull requests and pushes to `main`. To publish an approved build, set the version in `daily/app/appinfo.json` and tag the tested commit with the matching version, such as `v2.4.1`. The tag workflow verifies the version, rebuilds the public Home and Corner IPKs, and publishes them with `SHA256SUMS.txt` as the latest GitHub release. Household TV rollout, the Mac app, and the internal TestFlight build follow separate procedures.
+GitHub Actions runs the backend and mobile companion tests, checks JavaScript syntax, and builds the two public IPKs on pull requests and pushes to `main`. To publish an approved build, set the version in `daily/app/appinfo.json` and tag the tested commit with the matching version, such as `v2.5.0`. The tag workflow verifies the version, rebuilds the public Home and Corner IPKs, and publishes them with `SHA256SUMS.txt` as the latest GitHub release. Household TV rollout, the Mac app, and the internal TestFlight build follow separate procedures.
 
 ## License
 
