@@ -69,16 +69,35 @@ class Access:
         self.owner=read(root/"owner.json")["owner"]
         self.devices=root/"devices.json"
 
+    @staticmethod
+    def _expiry(entry):
+        if isinstance(entry, dict):
+            value = entry.get("expires", 0)
+            return value if isinstance(value, (int, float)) else 0
+        return entry if isinstance(entry, (int, float)) else 0
+
+    @staticmethod
+    def _record(entry):
+        if isinstance(entry, dict):
+            return entry
+        return dict(expires=float(entry), name="Paired device", lastSeen=None, created=None)
+
     def trusted(self,login):
         return bool(login) and hmac.compare_digest(self.owner,digest(login.strip().lower()))
 
     def keys(self):
         return read(self.devices) if self.devices.exists() else {}
 
-    def pair(self,code):
+    def count(self):
+        now = time.time()
+        return sum(1 for v in self.keys().values() if self._expiry(v) > now)
+
+    def pair(self,code,device_name=None):
         if not isinstance(code,str):
             return None
         provided=digest(code.strip().upper())
+        label = (device_name.strip()[:48]
+                 if isinstance(device_name, str) and device_name.strip() else "Paired device")
         with LOCK, invite_lock(self.root):
             for name in INVITES:
                 pending=self.root/name
@@ -91,8 +110,9 @@ class Access:
             else:
                 return None
             token=secrets.token_urlsafe(32)
-            keys={k:v for k,v in self.keys().items() if v>time.time()}
-            keys[digest(token)]=time.time()+180*86400
+            now=time.time()
+            keys={k:v for k,v in self.keys().items() if self._expiry(v)>now}
+            keys[digest(token)]=dict(expires=now+180*86400, name=label, lastSeen=now, created=now)
             store(self.devices,keys)
             return token
 
@@ -100,13 +120,64 @@ class Access:
         if not header.startswith("Bearer "):
             return None
         key=digest(header[7:])
-        return key if self.keys().get(key,0)>time.time() else None
+        now=time.time()
+        raw=self.keys()
+        entry=raw.get(key)
+        if not entry or self._expiry(entry)<=now:
+            return None
+        if isinstance(entry, dict) and now - (entry.get("lastSeen") or 0) > 60:
+            with LOCK:
+                latest=self.keys()
+                cur=latest.get(key)
+                if isinstance(cur, dict) and self._expiry(cur)>now:
+                    cur["lastSeen"]=now
+                    store(self.devices,latest)
+        return key
+
+    def list_devices(self,current_key):
+        now=time.time()
+        rows=[]
+        for key, raw in self.keys().items():
+            if self._expiry(raw)<=now:
+                continue
+            info=self._record(raw)
+            rows.append(dict(id=key[:12], name=info.get("name") or "Paired device",
+                             expires=self._expiry(raw), lastSeen=info.get("lastSeen"),
+                             current=(key==current_key)))
+        rows.sort(key=lambda r: (not r["current"], -(r["lastSeen"] or 0)))
+        return rows
 
     def forget(self,key):
         with LOCK:
             keys=self.keys()
             keys.pop(key,None)
             store(self.devices,keys)
+
+    def revoke_id(self,short_id):
+        if not isinstance(short_id,str) or not re.fullmatch(r"[a-f0-9]{12}",short_id):
+            return []
+        removed=[]
+        with LOCK:
+            keys=self.keys()
+            for k in list(keys):
+                if k[:12]==short_id:
+                    keys.pop(k)
+                    removed.append(k)
+            if removed:
+                store(self.devices,keys)
+        return removed
+
+    def revoke_others(self,current_key):
+        removed=[]
+        with LOCK:
+            keys=self.keys()
+            for k in list(keys):
+                if k!=current_key:
+                    keys.pop(k)
+                    removed.append(k)
+            if removed:
+                store(self.devices,keys)
+        return removed
 
 
 def number(value):
@@ -610,11 +681,60 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data,dict):
                 return self.reply(400)
             if u.path=="/v1/pair":
-                token=access.pair(data.get("code"))
+                token=access.pair(data.get("code"), data.get("name"))
                 return self.reply(200,dict(token=token)) if token else self.reply(401)
         if not key:
             return self.reply(401)
         if self.command=="POST":
+            if u.path=="/v1/server/retry":
+                identity=data.get("id")
+                if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
+                    return self.reply(400)
+                result=self.backend.call("mini",dict(action="retry",id=identity))
+                return self.reply(200,result) if result.get("ok") else self.reply(409,result)
+            if u.path=="/v1/server/remove":
+                identity=data.get("id")
+                if not isinstance(identity,str) or not MEDIA.fullmatch(identity):
+                    return self.reply(400)
+                result=self.backend.call("mini",dict(action="remove",id=identity))
+                return self.reply(200,result) if result.get("ok") else self.reply(409,result)
+            if u.path=="/v1/server/refresh":
+                result=self.backend.call("mini",dict(action="refresh"))
+                return self.reply(200,result)
+            if u.path=="/v1/server/picture":
+                settings={}
+                for field in ("enabled","auto4k","upscale"):
+                    if field in data:
+                        if type(data[field]) is not bool:
+                            return self.reply(400)
+                        settings[field]=data[field]
+                if "targetMbps" in data:
+                    val=data["targetMbps"]
+                    if val is not None and (type(val) is not int or not 12<=val<=40):
+                        return self.reply(400)
+                    settings["targetMbps"]=val
+                result=self.backend.call("mini",dict(action="picture",settings=settings))
+                return self.reply(200,result) if result.get("ok") else self.reply(409,result)
+            if u.path=="/v1/devices/pair":
+                host=(self.headers.get("Host") or "").strip().lower()
+                origin=("https://"+host
+                        if re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net:10443",host) else None)
+                code=issue(access.root)
+                return self.reply(200,dict(code=code,expires=time.time()+600,origin=origin))
+            if u.path=="/v1/devices/revoke":
+                if data.get("others") is True:
+                    removed=access.revoke_others(key)
+                elif isinstance(data.get("id"),str):
+                    if data["id"]==key[:12]:
+                        return self.reply(400)
+                    removed=access.revoke_id(data["id"])
+                else:
+                    return self.reply(400)
+                for entry in list(self.server.leases):
+                    if entry[0] in removed:
+                        with contextlib.suppress(OSError):
+                            self.server.lease(*entry[:3],"stop",entry[3])
+                return self.reply(200,dict(ok=True,revoked=len(removed)))
             if u.path=="/v1/title-actions":
                 return self.reply(200,self.backend.call("title-actions",data))
             if u.path=="/v1/availability":
@@ -691,6 +811,13 @@ class Handler(BaseHTTPRequestHandler):
                     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size<=0:
                         return self.reply(404)
                 return self.reply(409)
+        elif u.path=="/v1/server":
+            snapshot=self.backend.call("mini")
+            snapshot["devicesCount"]=access.count()
+            snapshot["tailscale"]=True
+            return self.reply(200,snapshot)
+        elif u.path=="/v1/devices":
+            return self.reply(200,dict(devices=access.list_devices(key)))
         elif u.path=="/v1/youtube":
             return self.reply(200,self.backend.youtube.snapshot())
         elif u.path=="/v1/rooms":

@@ -638,3 +638,35 @@ h3{font-size:2.35vw;font-weight:500;letter-spacing:-.05vw;margin-bottom:1.45vw}
 
 #viewer .streamCard .cardText[hidden] { display: none; }
 #viewer .rail .streamCard.active .cardArtwork { box-shadow: inset 0 0 0 5px #f5f6fb; }
+
+/* Mac mini remote overlay (Chromium 68 safe) */
+#viewer .connection { cursor: pointer; }
+#viewer .connection.active { background: #f5f6fb; color: #191c24; border-color: #f5f6fb; }
+#viewer .miniDialog > div { width: 1120px; }
+#viewer .miniHead { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 24px; }
+#viewer .miniHead h2 { margin: 0; font-size: 54px; line-height: 1.05; }
+#viewer .miniSub { font-size: 27px; margin-top: 8px; color: #d9dce6; }
+#viewer .miniSub.ok { color: #9af4d6; }
+#viewer .miniSub.warn { color: #f5d6a1; }
+#viewer .miniSub.active { color: #b7d7ff; }
+#viewer .miniSpace { text-align: right; font-size: 25px; color: #d9dce6; line-height: 1.35; }
+#viewer .miniSpace strong { color: #fff; font-weight: 650; }
+#viewer .miniMeter { display: flex; height: 12px; border-radius: 6px; background: #ffffff24; overflow: hidden; margin-bottom: 28px; }
+#viewer .miniMeter i { display: block; height: 100%; }
+#viewer .miniMeter i.pin { background: #9af4d6; }
+#viewer .miniMeter i.cache { background: #8fc4ff; }
+#viewer .miniMeter i.tv { background: #b9a6f6; }
+#viewer .miniList { border-top: 1px solid #f5f6fb24; border-bottom: 1px solid #f5f6fb24; margin-bottom: 28px; }
+#viewer .miniRow { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; border-bottom: 1px solid #f5f6fb14; }
+#viewer .miniRow:last-child { border-bottom: none; }
+#viewer .miniRowMain { flex: 1; min-width: 0; padding-right: 24px; }
+#viewer .miniRowMain strong { display: block; font-size: 29px; font-weight: 600; color: #f5f6fb; }
+#viewer .miniRowMain small { display: block; font-size: 23px; color: #c7ccd8; margin-top: 4px; }
+#viewer .miniProg { display: block; height: 6px; margin-top: 10px; border-radius: 3px; background: #ffffff24; overflow: hidden; }
+#viewer .miniProg b { display: block; height: 100%; border-radius: 3px; background: #8fc4ff; }
+#viewer .miniBadge { flex: 0 0 auto; font-size: 23px; font-weight: 600; padding: 8px 18px; border-radius: 18px; white-space: nowrap; }
+#viewer .miniBadge.warn { background: #f5d6a12e; color: #f5d6a1; }
+#viewer .miniBadge.active { background: #8fc4ff29; color: #b7d7ff; }
+#viewer .miniBadge.ok { background: #9af4d624; color: #9af4d6; }
+#viewer .miniActions { display: flex; flex-wrap: wrap; }
+#viewer .miniNote { margin-top: 20px; font-size: 22px; color: #d9dce6aa; }

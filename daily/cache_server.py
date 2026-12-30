@@ -51,11 +51,25 @@ CATALOG_RETRY = 2 * 60
 PREFERRED_UPGRADE_RETRY = 6 * 60 * 60
 PREFETCH_DEPTH = 4
 AUTO_UHD_BYTES_PER_SECOND = 770_000  # Combined video, copied audio and container budget.
+CAPTION_MEMORY_RECHECK = 5
 CACHE_GUARD_TEXT = (
     "TV Hub private media cache.\n"
     "Do not delete files in media/ with automated cleaners; TV Hub manages\n"
     "retention and eviction automatically.\n"
 )
+
+
+def caption_memory_available():
+    if sys.platform != 'darwin':
+        return True
+    try:
+        level = subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level'],
+            stderr=subprocess.DEVNULL, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return level.strip() == b'1'  # Darwin reports normal pressure as 1.
 
 
 class Service:
@@ -82,6 +96,8 @@ class Service:
                       and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 -]{0,30}', name)
                       and name not in ('Trakt','iPhone')} if isinstance(rooms,dict) else {}
         self.prefix = '/'+self.token
+        self.config_path = base/'lan-cache.json'
+        self.config_lock = threading.Lock()
         self.tv_picture = config.get('tv_picture', True) is True
         self.auto_4k = self.tv_picture and config.get('tv_auto_4k') is True
         self.upscale = not self.auto_4k and config.get('tv_upscale') is True
@@ -123,7 +139,8 @@ class Service:
         self.trakt_ok = threading.Event()
         self.dashboard = cache_dashboard.Dashboard(
             self.state, self.trakt_ok.is_set,
-            work=self.work, clear_cooldowns=self.failed_sources.clear_cooldowns)
+            work=self.work, clear_cooldowns=self.failed_sources.clear_cooldowns,
+            progress_for=self.download_rates.snapshot, extra=self.mini_meta)
         self.state._stages = self.dashboard.stages
         self.condition = threading.Event()
         self.account_wake = threading.Event()
@@ -149,7 +166,8 @@ class Service:
         other.trakt_ok = threading.Event()
         other.dashboard = cache_dashboard.Dashboard(
             other.state, other.trakt_ok.is_set, work=self.work,
-            clear_cooldowns=self.failed_sources.clear_cooldowns)
+            clear_cooldowns=self.failed_sources.clear_cooldowns,
+            progress_for=other.download_rates.snapshot, extra=other.mini_meta)
         other.state._stages = other.dashboard.stages
         other.activity = trakt_sync.Activity(other, alexa=True)
         other.condition = threading.Event()
@@ -389,6 +407,69 @@ class Service:
             print('Cache sync deferred',type(error).__name__,flush=True)
         finally:
             self.sync_guard.release()
+
+    def mini_meta(self):
+        return dict(
+            traktReady=self.trakt_ok.is_set(),
+            captionsEnabled=bool(cache_subtitles.auto_model()),
+            picture=dict(
+                enabled=self.tv_picture,
+                targetMbps=self.target_mbps,
+                upscale=self.upscale,
+                auto4k=self.auto_4k,
+            ),
+        )
+
+    def set_picture(self, payload):
+        if not isinstance(payload, dict):
+            return None
+        with self.config_lock:
+            config = policy.load(self.config_path, {})
+            enabled = payload.get('enabled', config.get('tv_picture', True) is True)
+            if type(enabled) is not bool:
+                return None
+            auto4k = payload.get('auto4k', config.get('tv_auto_4k') is True)
+            if type(auto4k) is not bool:
+                return None
+            upscale = payload.get('upscale', config.get('tv_upscale') is True)
+            if type(upscale) is not bool:
+                return None
+            target = payload.get('targetMbps', config.get('tv_target_mbps', 20))
+            if target is not None and (type(target) is not int or not 12 <= target <= 40):
+                return None
+            config['tv_picture'] = enabled
+            config['tv_auto_4k'] = auto4k
+            config['tv_upscale'] = upscale
+            config['tv_target_mbps'] = target
+            policy.save(self.config_path, config)
+            self.tv_picture = enabled
+            self.auto_4k = enabled and auto4k
+            self.upscale = not self.auto_4k and upscale
+            self.target_mbps = target
+            return dict(enabled=self.tv_picture, targetMbps=self.target_mbps,
+                        upscale=self.upscale, auto4k=self.auto_4k)
+
+    def mini_action(self, payload):
+        if not isinstance(payload, dict):
+            return {'ok': False}
+        action = payload.get('action')
+        if action == 'retry':
+            identity = payload.get('id')
+            if isinstance(identity, str) and policy.ID.fullmatch(identity):
+                return self.dashboard.retry(identity)
+            return {'ok': False}
+        if action == 'remove':
+            identity = payload.get('id')
+            if isinstance(identity, str) and policy.ID.fullmatch(identity):
+                return self.dashboard.remove(identity)
+            return {'ok': False}
+        if action == 'refresh':
+            self.home()
+            return {'ok': True}
+        if action == 'picture':
+            updated = self.set_picture(payload.get('settings'))
+            return {'ok': True, 'picture': updated} if updated is not None else {'ok': False}
+        return {'ok': False}
 
     def event(self,data):
         if not isinstance(data,dict):
@@ -729,6 +810,9 @@ class Service:
         def budget(size):
             return self.state.download_budget(identity,size,self.work)
 
+        def race_budget(size):
+            return self.state.download_budget(identity,size,self.work,allow_eviction=False)
+
         retry = 0
         primary = None
         fallback_code = False
@@ -748,7 +832,8 @@ class Service:
                         stage=lambda status: self.dashboard.stage(identity, status),
                         failures=self.failed_sources,
                         tv_upgrade=target_picture if self.tv_picture else None,
-                        target_mbps=self.target_mbps if self.tv_picture else None)
+                        target_mbps=self.target_mbps if self.tv_picture else None,
+                        race_budget=race_budget if target['kind'] == 'series' and not signature else None)
                 try:
                     primary = attempt(item, commit)
                 except cache_media.Unavailable as error:
@@ -1141,6 +1226,8 @@ class Service:
                         self.reply(200, data)
                 elif self.path==service.prefix+'/api/trakt':
                     self.reply(200,service.activity.snapshot())
+                elif self.path==service.prefix+'/api/mini':
+                    self.reply(200,service.dashboard.snapshot())
                 elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/corner/frame':
                     frame=service.corner.frame()
                     if frame:
@@ -1170,6 +1257,18 @@ class Service:
                 if self.path==service.prefix+'/api/home':
                     service.home()
                     self.reply(200,{'ok':True})
+                    return
+                if self.path==service.prefix+'/api/mini':
+                    try:
+                        size=int(self.headers.get('Content-Length','0'))
+                        if not 0<size<=2048:
+                            raise ValueError('Invalid payload')
+                        self.connection.settimeout(4)
+                        payload=json.loads(self.rfile.read(size))
+                        result=service.mini_action(payload)
+                        self.reply(200 if result.get('ok') else 409,result)
+                    except (ValueError,OSError):
+                        self.reply(400)
                     return
                 if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt',
                                      service.prefix+'/api/youtube/topics', service.prefix+'/api/title-actions'):
@@ -1324,10 +1423,37 @@ class Service:
                         existing.add(code)
             if interrupted():
                 return False
+            if existing.issuperset(cache_subtitles.CODES):
+                return True
+
+            next_memory_check = 0
+            memory_available = True
+
+            def generation_interrupted():
+                nonlocal next_memory_check, memory_available
+                if interrupted() or not memory_available:
+                    return True
+                now = time.monotonic()
+                if now >= next_memory_check:
+                    memory_available = caption_memory_available()
+                    next_memory_check = now + CAPTION_MEMORY_RECHECK
+                    if not memory_available:
+                        print('Cache subtitle generation deferred: memory pressure not normal',
+                              identity, flush=True)
+                return not memory_available
+
+            def generation_execute(args, timeout=30):
+                if generation_interrupted():
+                    raise cache_media.Interrupted()
+                return cache_media.run(args, generation_interrupted, timeout)
+
+            if generation_interrupted():
+                return False
             with self.state.lock:
                 self.state.caption_stages[identity] = 'Generating subtitles'
             return cache_subtitles.generate_missing(
-                cache_media.FFMPEG, video, audio, self.work, duration, execute, publish, existing=existing)
+                cache_media.FFMPEG, video, audio, self.work, duration,
+                generation_execute, publish, existing=existing)
         finally:
             with self.state.lock:
                 self.state.caption_stages.pop(identity, None)

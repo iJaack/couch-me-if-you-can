@@ -303,12 +303,14 @@ struct Companion: Sendable {
     return try await operation(session(for: traffic))
   }
 
-  static func pair(address: String, code: String) async throws -> Pairing {
+  static func pair(address: String, code: String, deviceName: String? = nil) async throws -> Pairing {
     let invite = try PairInvite(address: address, code: code)
     let url = invite.origin
     let client = Companion(pairing: Pairing(origin: url, token: ""))
     struct Response: Decodable { let token: String }
-    let response: Response = try await client.request("pair", body: ["code": invite.code])
+    var payload: [String: Any] = ["code": invite.code]
+    if let deviceName, !deviceName.isEmpty { payload["name"] = String(deviceName.prefix(48)) }
+    let response: Response = try await client.request("pair", body: payload)
     guard !response.token.isEmpty else { throw HubError.invalid }
     return Pairing(origin: url, token: response.token)
   }
@@ -333,7 +335,7 @@ struct Companion: Sendable {
     }
   }
 
-  private func request<Value: Decodable>(
+  func request<Value: Decodable>(
     _ path: String, query: [URLQueryItem] = [],
     body: [String: Any]? = nil, traffic: Traffic = .regular
   ) async throws -> Value {
@@ -487,7 +489,7 @@ struct Companion: Sendable {
     return results.titles
   }
 
-  private struct Reply: Decodable { let ok: Bool }
+  struct Reply: Decodable { let ok: Bool }
 
   func disconnect() async throws {
     let reply: Reply = try await request("disconnect", body: ["confirm": true])

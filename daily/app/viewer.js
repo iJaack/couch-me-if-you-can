@@ -97,7 +97,7 @@ window.createViewer = function (api) {
       else localStorage.removeItem(storageKey);
     } catch (ignore) {}
   }
-  var page=0, size=5, selected=0, library=[], shelves=[], first=0;
+  var page=0, size=5, selected=0, library=[], shelves=[], first=0, miniTimer=null;
   var ranked=window.lettoCatalog.ranked.slice(), live=window.lettoCatalog.live.slice();
   var films=window.lettoCatalog.films||[
     {name:'Klaus', source:'Netflix', app:'netflix', art:'k.jpg', meta:'2019  ·  1h 36m  ·  Animation',
@@ -555,6 +555,7 @@ window.createViewer = function (api) {
     setText(pill,label||state);
   }
   function closeDialog(){
+    if(miniTimer){clearInterval(miniTimer);miniTimer=null;}
     if(!dialog)return;
     host.removeChild(dialog);
     dialog=null;dialogBack=null;
@@ -719,6 +720,154 @@ window.createViewer = function (api) {
       recovery=null;
       return true;
     }:null);
+  }
+  function formatBytes(value){
+    if(typeof value!=='number'||value<0)return '—';
+    if(value>=1000000000)return (value/1000000000).toFixed(1)+' GB';
+    if(value>=1000000)return (value/1000000).toFixed(value>=10000000?0:1)+' MB';
+    if(value>=1000)return Math.round(value/1000)+' KB';
+    return value+' B';
+  }
+  function formatEta(seconds){
+    if(typeof seconds!=='number'||seconds<=0)return '';
+    if(seconds<60)return Math.round(seconds)+'s left';
+    var mins=Math.floor(seconds/60);
+    if(mins<60)return mins+'m left';
+    return Math.floor(mins/60)+'h '+(mins%60)+'m left';
+  }
+  function formatLabel(item){
+    return item.season&&item.episode?'S'+item.season+' E'+item.episode:'Film';
+  }
+  function miniQualityDialog(snap){
+    var pic=snap&&snap.picture||{enabled:true,targetMbps:20,auto4k:false};
+    var summary='TV HEVC copy: '+(pic.enabled?'On':'Off')+
+      '\nTarget bitrate: '+(pic.targetMbps?pic.targetMbps+' Mbps':'Remux only')+
+      '\nAuto 4K upgrades: '+(pic.auto4k?'On (HEVC required on all devices)':'Off')+
+      '\n\nApplies to new downloads safely when playback is idle.';
+    function update(patch){
+      window.lettoCache.miniAction({action:'picture',settings:patch},function(res){
+        if(res&&res.ok){api.toast('TV quality updated');openMini();}
+        else api.toast('Could not save TV quality');
+      });
+    }
+    showDialog('TV picture quality',summary,[
+      [pic.enabled?'Turn TV HEVC off':'Turn TV HEVC on',function(){update({enabled:!pic.enabled});}],
+      [pic.auto4k?'Turn Auto 4K off':'Turn Auto 4K on',function(){update({auto4k:!pic.auto4k});}]
+    ],openMini);
+  }
+  function renderMiniDialog(snap){
+    if(!dialog||!dialog.classList.contains('miniDialog'))return;
+    var body=dialog.querySelector('div');
+    var focusedText=(body.querySelector('.active')||{}).textContent;
+    if(!snap||!Array.isArray(snap.items)){
+      var msg=body.querySelector('p');
+      if(msg)msg.textContent='Mini status is unavailable. Check the Mini connection and try again.';
+      return;
+    }
+    var limit=snap.limit>0?snap.limit:1;
+    var pPct=Math.min(100,100*(snap.pinnedBytes||0)/limit);
+    var cPct=Math.min(100,100*(snap.cacheBytes||snap.bytes||0)/limit);
+    var tPct=Math.min(100,100*(snap.tvBytes||0)/limit);
+    var retries=snap.items.filter(function(i){return i.canRetry;});
+    var active=snap.items.filter(function(i){return i.status==='Downloading'||i.status==='Converting';});
+    var sub=dialog.querySelector('.miniSub');
+    if(!snap.workerReady)setText(sub,'● Waiting for Trakt');
+    else if(active.length&&active[0].progress&&typeof active[0].progress.percent==='number')
+      setText(sub,'● Downloading '+active[0].name+' · '+active[0].progress.percent+'%');
+    else if(retries.length)setText(sub,'● '+retries.length+(retries.length===1?' item':' items')+' waiting to retry');
+    else setText(sub,'● All systems healthy');
+    sub.className='miniSub'+((!snap.workerReady||retries.length)?' warn':active.length?' active':' ok');
+    dialog.querySelector('.miniSpace').innerHTML='<strong>'+safeText(formatBytes(snap.bytes))+'</strong> of '+
+      safeText(formatBytes(snap.limit))+(typeof snap.freeBytes==='number'?'<br>'+safeText(formatBytes(snap.freeBytes))+' free':'');
+    dialog.querySelector('.miniMeter').innerHTML=
+      (pPct>0?'<i class="pin" style="width:'+pPct.toFixed(1)+'%"></i>':'')+
+      (cPct>0?'<i class="cache" style="width:'+cPct.toFixed(1)+'%"></i>':'')+
+      (tPct>0?'<i class="tv" style="width:'+tPct.toFixed(1)+'%"></i>':'');
+    var list=dialog.querySelector('.miniList');
+    var rowsHtml='';
+    active.slice(0,3).forEach(function(item){
+      var prog=item.progress;
+      var meta=[formatLabel(item)];
+      if(item.status==='Converting')meta.push('Converting playable copy…');
+      else if(prog){
+        if(prog.total)meta.push(formatBytes(prog.received)+' of '+formatBytes(prog.total));
+        else if(prog.received>0)meta.push(formatBytes(prog.received));
+        if(prog.speed>0)meta.push(formatBytes(prog.speed)+'/s');
+        if(prog.eta>0)meta.push(formatEta(prog.eta));
+      }else meta.push('Starting download…');
+      var badge=prog&&typeof prog.percent==='number'?prog.percent+'%':item.status;
+      var bar=prog&&typeof prog.percent==='number'?'<span class="miniProg"><b style="width:'+prog.percent+'%"></b></span>':'';
+      rowsHtml+='<div class="miniRow"><div class="miniRowMain"><strong>'+safeText(item.name)+'</strong>'+
+        '<small>'+safeText(meta.join(' · '))+'</small>'+bar+'</div>'+
+        '<span class="miniBadge active">'+safeText(badge)+'</span></div>';
+    });
+    retries.slice(0,2).forEach(function(item){
+      var msg=(item.attempts&&item.attempts[0]&&item.attempts[0].message)||'Waiting to retry';
+      var when=item.retryAt?' · Next try '+time(new Date(item.retryAt*1000)):'';
+      rowsHtml+='<div class="miniRow"><div class="miniRowMain"><strong>'+safeText(item.name+' · '+formatLabel(item))+'</strong>'+
+        '<small>'+safeText(msg+when)+'</small></div>'+
+        '<span class="miniBadge warn">Retry</span></div>';
+    });
+    var pic=snap.picture;
+    if(pic){
+      rowsHtml+='<div class="miniRow"><div class="miniRowMain"><strong>TV picture quality</strong>'+
+        '<small>HEVC copy '+(pic.enabled?'on':'off')+' · '+(pic.targetMbps?pic.targetMbps+' Mbps':'Remux only')+
+        ' · Auto 4K '+(pic.auto4k?'on':'off')+'</small></div>'+
+        '<span class="miniBadge ok">'+(pic.enabled?'HEVC On':'Standard')+'</span></div>';
+    }
+    if(!rowsHtml)rowsHtml='<div class="miniRow"><div class="miniRowMain"><strong>Queue idle</strong><small>Nothing downloading or waiting to retry.</small></div></div>';
+    list.innerHTML=rowsHtml;
+    var actions=[];
+    if(retries.length){
+      var first=retries[0];
+      actions.push(['Retry '+first.name.slice(0,18),function(){
+        window.lettoCache.miniAction({action:'retry',id:first.id},function(res){
+          api.toast(res&&res.ok?'Retry queued':'Item is no longer waiting');
+          window.lettoCache.mini(renderMiniDialog);
+        });
+      }]);
+    }
+    actions.push(['Refresh library',function(){
+      window.lettoCache.miniAction({action:'refresh'},function(){
+        api.toast('Library refresh started');
+        refreshLibrary(true);
+      });
+    }]);
+    if(pic)actions.push(['TV quality',function(){miniQualityDialog(snap);}]);
+    actions.push(['Close',closeDialog]);
+    var barEl=dialog.querySelector('.miniActions');
+    barEl.innerHTML='';
+    actions.forEach(function(action,i){
+      var button=document.createElement('button');
+      button.type='button';
+      button.textContent=action[0];
+      button.onclick=action[1];
+      button.onfocus=function(){
+        var prev=barEl.querySelector('.active');
+        if(prev)prev.classList.remove('active');
+        button.classList.add('active');
+      };
+      barEl.appendChild(button);
+      if(focusedText?action[0]===focusedText:i===0){button.classList.add('active');button.focus();}
+    });
+    if(!barEl.querySelector('.active')&&barEl.firstChild){
+      barEl.firstChild.classList.add('active');barEl.firstChild.focus();
+    }
+  }
+  function openMini(){
+    showDialog('Mac mini','Loading Mini status…',[]);
+    dialog.classList.add('miniDialog');
+    var body=dialog.querySelector('div');
+    body.innerHTML='<div class="miniHead"><div><h2>Mac mini</h2><div class="miniSub">● Checking…</div></div>'+
+      '<div class="miniSpace"></div></div><div class="miniMeter"></div>'+
+      '<div class="miniList"><p>Loading Mini status…</p></div><div class="miniActions"></div>'+
+      '<div class="miniNote">Manage paired devices, pairing QR codes, and cache removals from TV Hub on iPhone or Mac.</div>';
+    var closeBtn=document.createElement('button');
+    closeBtn.type='button';closeBtn.textContent='Close';closeBtn.className='active';closeBtn.onclick=closeDialog;
+    body.querySelector('.miniActions').appendChild(closeBtn);
+    closeBtn.focus();
+    window.lettoCache.mini(renderMiniDialog);
+    miniTimer=setInterval(function(){window.lettoCache.mini(renderMiniDialog);},2500);
   }
   function focusDialog(label){
     var buttons=dialog.querySelectorAll('button');
@@ -1065,7 +1214,7 @@ window.createViewer = function (api) {
     var pinEnabled=window.lettoCache.enabled();
     var utility=action('airplay','AirPlay')+
       (pinEnabled?action('offline','Keep offline','cachePin')+action('corner','Canale 5 in corner','cornerAction'):'');
-    screen('cinema','<div class="wall"></div>'+top(dock(section==='home'?'Home':'Library')+'<span class="connection" role="status" hidden></span>')+
+    screen('cinema','<div class="wall"></div>'+top(dock(section==='home'?'Home':'Library')+'<button type="button" class="connection" role="status" hidden></button>')+
       '<div class="utility">'+utility+'</div><h1 class="libraryTitle">Library</h1>'+
       '<div class="hero"><small></small><h1></h1><p class="heroAction"></p><p class="blurb"></p><div class="heroButtons">'+
       '<button class="resumeAction" type="button"><span class="resumePlay" aria-hidden="true"></span>'+
@@ -1080,7 +1229,7 @@ window.createViewer = function (api) {
     var h=host.querySelector('.hero');
     hero={status:h.querySelector('.miniStatus'),source:h.querySelector('small'),title:h.querySelector('h1'),action:h.querySelector('.heroAction'),
       resume:h.querySelector('.resumeAction'),remaining:h.querySelector('.resumeRemaining'),summary:h.querySelector('.blurb')};
-    var actions=dockActions().concat([airplay]);
+    var actions=dockActions().concat([openMini,airplay]);
     if(pinEnabled)actions.push(function(){
       var item=currentItem();
       if(item)window.lettoCache.pin(item);
@@ -1089,7 +1238,7 @@ window.createViewer = function (api) {
       if(base)api.launch(config.cornerApp||'com.gathin.letto.corner','Canale 5',{base:base});
       else api.toast('Canale 5 corner is unavailable');
     });
-    row('.dock button,.utility button',actions);
+    row('.dock button,.connection,.utility button',actions);
     shelves.forEach(function(s,i){
       var rail=host.querySelector('#rail'+i);
       s.current=s.shown=s.offset=null;

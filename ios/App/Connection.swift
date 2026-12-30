@@ -351,14 +351,29 @@ struct RouteSheet: View {
   @Environment(Screening.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var confirming = false
+  @State private var showLegacy = false
   #if os(macOS)
   @Environment(\.openWindow) private var openWindow
   var settings = false
   #endif
   var body: some View {
     NavigationStack {
-      connectionContents
-      .navigationTitle("Connection")
+      Group {
+        #if os(macOS)
+        if settings || model.client == nil || showLegacy {
+          connectionContents
+        } else {
+          MiniConsoleView(onFallbackConnection: { showLegacy = true })
+        }
+        #else
+        if model.client != nil && !showLegacy {
+          MiniConsoleView(onFallbackConnection: { showLegacy = true })
+        } else {
+          connectionContents
+        }
+        #endif
+      }
+      .navigationTitle(model.client != nil && !showLegacy ? "Mini" : "Connection")
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           #if os(macOS)
@@ -378,9 +393,10 @@ struct RouteSheet: View {
       }
     }
     #if os(macOS)
-    .frame(minWidth: 410, minHeight: 420)
+    .frame(minWidth: 480, minHeight: 540)
     #else
-    .presentationDetents([.medium, .large])
+    .presentationDetents([.large])
+    .presentationDragIndicator(.visible)
     #endif
   }
 

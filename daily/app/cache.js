@@ -250,6 +250,8 @@ window.lettoCache = (function () {
       status:reachable?entry.status:'Mini offline'};
   }
   function home(){if(endpoint)request('POST','home',{},function(){});}
+  function mini(done){request('GET','mini',null,done);}
+  function miniAction(payload,done){request('POST','mini',payload,done);}
   function search(query,availability,done){
     request('GET','search?q='+encodeURIComponent(query)+(availability?'&availability=1':''),null,done);
   }
@@ -396,7 +398,7 @@ window.lettoCache = (function () {
   return {selectProfile:selectProfile,profile:function(){return profile;},scope:function(){return generation;},
     streaming:function(){return reachable&&view&&view.streaming;},configure:configure,refresh:refresh,info:info,pin:pin,prioritize:prioritize,health:health,play:play,cards:cards,
     cardId:cardId,progress:progress,hasMiniActions:hasMiniActions,titleActions:titleActions,miniCommand:miniCommand,
-    home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
+    home:home,mini:mini,miniAction:miniAction,search:search,feed:function(){return reachable&&view?view.feed:null;},
     youtubeTopics:youtubeTopics,saveYoutubeTopics:saveYoutubeTopics,
     hasYoutubeTopics:function(){return !!sharedTopics||localTopics.length>0;},
     youtubeForYou:function(topics,done){

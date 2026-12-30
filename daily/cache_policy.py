@@ -1722,7 +1722,7 @@ class State:
         return (cached + outputs * SOURCE_LIMIT + extra - reclaimable <= CAP
                 and shutil.disk_usage(work).free + reclaimable - temporary_bytes >= FREE)
 
-    def download_budget(self, identity, incoming, work, *, picture=False, native=False):
+    def download_budget(self, identity, incoming, work, *, picture=False, native=False, allow_eviction=True):
         with self.lock:
             reservations={key:size for key,size in self.downloads.items() if size}
             if incoming:
@@ -1746,7 +1746,7 @@ class State:
                 growth += incoming
             needed = sum(reservations.values())
             if not self.budget(needed,outputs,work,extra=growth):
-                if picture or not incoming or self.ready(identity):
+                if not allow_eviction or picture or not incoming or self.ready(identity):
                     return False
                 # Make room for a primary only by retiring known, idle TV copies.
                 protected = self.live() | self.downloads.keys() | set(self.db['pins'])

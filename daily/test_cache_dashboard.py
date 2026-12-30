@@ -107,3 +107,30 @@ class CacheDashboard(unittest.TestCase):
             self.assertTrue(rows[self.next]["prioritized"])
             self.assertFalse(rows[self.next]["canPrioritize"])
             self.assertNotIn(self.next, self.state.db["retry"])
+
+    def test_progress_breakdown_and_manual_remove(self):
+        self.state.file(self.current).write_bytes(b"0123456789")
+        self.state.picture_file(self.current).write_bytes(b"1234")
+        self.state.db["pins"] = [self.current]
+        self.state.downloads[self.next] = object()
+        self.dashboard.progress_for = lambda identity: (
+            dict(bytes=512, totalBytes=1024, bytesPerSecond=128) if identity == self.next else None
+        )
+        self.dashboard.start(self.next)
+        snap = self.dashboard.snapshot()
+        self.assertEqual((snap["pinnedBytes"], snap["cacheBytes"], snap["tvBytes"], snap["bytes"]), (10, 0, 4, 14))
+        rows = {item["id"]: item for item in snap["items"]}
+        self.assertEqual(rows[self.next]["progress"], dict(received=512, total=1024, percent=50, speed=128, eta=4))
+        self.assertEqual(rows[self.current]["bytes"], 14)
+        self.assertTrue(rows[self.current]["pinned"])
+        # Active download cannot be removed
+        self.assertEqual(self.dashboard.remove(self.next), {"ok": False})
+        # Converting clears byte progress
+        self.dashboard.stage(self.next, "Converting")
+        rows = {item["id"]: item for item in self.dashboard.snapshot()["items"]}
+        self.assertIsNone(rows[self.next]["progress"])
+        # Removing ready item frees bytes and clears pin
+        self.assertEqual(self.dashboard.remove(self.current), {"ok": True, "freedBytes": 14})
+        self.assertFalse(self.state.file(self.current).exists())
+        self.assertFalse(self.state.picture_file(self.current).exists())
+        self.assertNotIn(self.current, self.state.db["pins"])

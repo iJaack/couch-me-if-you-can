@@ -172,7 +172,7 @@ class NativeRepair(unittest.TestCase):
     def test_transfer_time_tracks_size_with_bounds(self):
         self.assertEqual(media.transfer_timeout(50_000_000), 1800)
         self.assertGreater(media.transfer_timeout(9_000_000_000), 3600)
-        self.assertEqual(media.transfer_timeout(20_000_000_000), 10800)
+        self.assertEqual(media.transfer_timeout(20_000_000_000), 24 * 3600)
 
     def test_existing_uhd_is_checked_before_network_and_not_promoted(self):
         self.state.record_quality(self.id, 'quality', self.signature, dict(height=1080))

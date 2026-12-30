@@ -1,8 +1,10 @@
 """Prepare one complete TV-compatible file with the mini's existing tools."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
-from http.client import HTTPException
+from html.parser import HTMLParser
+from http.client import HTTPException, parse_headers
 import hashlib
 import json
 import math
@@ -17,7 +19,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from stremio_sources import TOASTFLIX, episode_match, episode_source_alias, fetch_listing, public_https
 from cache_hls import PlaylistRelay, playback_headers, public_address, public_target
@@ -31,8 +33,10 @@ FFPROBE = '/opt/homebrew/bin/ffprobe'
 SOURCE_LIMIT = 2_500_000_000
 INPUT_SOURCE_LIMIT = 5_000_000_000
 TV_SOURCE_LIMIT = 10_000_000_000
-CACHE_RATE = 8 * 1024**2
+# Shared torrent budget in bytes/s. Leave direct HTTP transfers uncapped.
+CACHE_RATE = 1_000_000_000 // 8
 SOURCE_TRIALS = 6
+PROGRESSIVE_SUFFIXES = ('.mp4', '.m4v', '.mov', '.mkv', '.webm')
 UPSCALE = re.compile(r'\bup[ ._-]*scal(?:e|ed|ing)\b', re.IGNORECASE)
 HLS_TIMEOUT = 45 * 60
 INCOMPLETE_TRANSFER_COOLDOWN = 30 * 60
@@ -42,6 +46,7 @@ TRIAL_SPEED_WINDOW = 60
 PORT_PAIRS = ((19370,19371),(19372,19373),(19374,19375),
               (19376,19377),(19378,19379),(19380,19381))
 ACTIVE_PORT_PAIRS = PORT_PAIRS[:3]
+RACE_PORT_PAIR = PORT_PAIRS[len(ACTIVE_PORT_PAIRS)]
 ENGINE_PRELOAD = r"""const {EventEmitter}=require('events');
 const fs=require('fs'),net=require('net'),listen=net.Server.prototype.listen;
 const stream=Number(process.env.LETTO_STREAM_PORT),addon=Number(process.env.LETTO_ADDON_PORT);
@@ -236,22 +241,24 @@ class DownloadRates:
         self.path = path
         self.active = 0
         self.lock = threading.Lock()
+        self.race_slot = threading.Lock()
         self.report_title = threading.local()
         self.samples = {}
 
     @contextmanager
-    def reporting(self, identity):
-        self.report_title.identity = identity
+    def reporting(self, identity, source=None):
+        key = (identity, source)
+        self.report_title.key = key
         try:
             yield
         finally:
             with self.lock:
-                self.samples.pop(identity, None)
-            self.report_title.identity = None
+                self.samples.pop(key, None)
+            self.report_title.key = None
 
     def observe(self, path, total=None):
-        identity = getattr(self.report_title, 'identity', None)
-        if not identity:
+        key = getattr(self.report_title, 'key', None)
+        if key is None:
             return
         try:
             size = path.stat().st_size
@@ -259,7 +266,7 @@ class DownloadRates:
             return
         now = time.monotonic()
         with self.lock:
-            previous = self.samples.get(identity)
+            previous = self.samples.get(key)
             if previous and previous[0] == path:
                 delta = now - previous[1]
                 if delta < 1:
@@ -267,14 +274,16 @@ class DownloadRates:
                 speed = max(0, round((size - previous[2]) / delta)) if size >= previous[2] else None
             else:
                 speed = None
-            self.samples[identity] = (path, now, size, total, speed)
+            self.samples[key] = (path, now, size, total, speed)
 
     def snapshot(self, identity):
+        now = time.monotonic()
         with self.lock:
-            sample = self.samples.get(identity)
-        if not sample or time.monotonic() - sample[1] > 4:
+            recent = [sample for (title, _), sample in self.samples.items()
+                      if title == identity and now - sample[1] <= 4]
+        if not recent:
             return None
-        _, _, size, total, speed = sample
+        _, _, size, total, speed = max(recent, key=lambda row: row[2] / (row[3] or math.inf))
         return dict(bytes=size, totalBytes=total if total and size <= total else None,
                     bytesPerSecond=speed)
 
@@ -744,8 +753,9 @@ def paused_uhd(work, identity, choice, trial):
 
 
 def transfer_timeout(length):
-    # Allow 1 MiB/s plus startup time under the shared bandwidth cap.
-    return max(1800, min(10800, 60 + length // (1024 ** 2)))
+    # Give a source meeting curl's minimum speed enough time to finish.
+    seconds = (length + TRIAL_MIN_SPEED - 1) // TRIAL_MIN_SPEED
+    return max(1800, min(24 * 3600, seconds + 120))
 
 
 def download_source(choice, trial, interrupted, budget, ports, rates):
@@ -772,7 +782,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
                            str(ENGINE/'server.js')], env=dict(os.environ, APP_PATH=str(trial),
                            FFMPEG_BIN=str(ENGINE/'ffmpeg'), FFPROBE_BIN=str(ENGINE/'ffprobe'),
                            LETTO_STREAM_PORT=str(ports[0]), LETTO_ADDON_PORT=str(ports[1]),
-                           LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//worker_count),
+                           LETTO_CACHE_RATE=str(rates.path), LETTO_MIN_CACHE_RATE=str(CACHE_RATE//(worker_count + 1)),
                            LETTO_MAX_CACHE_RATE=str(CACHE_RATE)),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
@@ -785,8 +795,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
             cmd = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=http',
                    '--max-time', str(timeout), '--speed-limit', str(minimum_speed),
                    '--speed-time', str(speed_window),
-                   '--max-filesize', str(maxsize), '--limit-rate',
-                   str(CACHE_RATE),
+                   '--max-filesize', str(maxsize),
                    '-o', str(raw), url]
             def check():
                 rates.observe(raw, length)
@@ -867,15 +876,26 @@ def toastflix_sources(item, unreachable=None):
             continue
         streams.extend((source, stream) for stream in listing)
     choices = {}
+    direct = set()
     for source, stream in streams:
         if not isinstance(stream, dict):
             continue
         url = stream.get('url')
-        if not public_https(url) or not urlsplit(url).path.lower().endswith(('.mp4', '.m3u8')):
+        external = not public_https(url)
+        if external:
+            url = stream.get('externalUrl')
+        try:
+            parsed = public_target(url)
+        except ValueError:
+            continue
+        # External links can point straight at a CDN. Only inspect generic
+        # browser handoffs from the configured add-on.
+        if (external and parsed.hostname != urlsplit(TOASTFLIX).hostname
+                and not parsed.path.lower().endswith((*PROGRESSIVE_SUFFIXES, '.m3u8'))):
             continue
         title = str(stream.get('title', ''))[:1000]
         if item['kind'] == 'series' and not episode_match(
-                stream, source['season'], source['episode'], 'toastflix'):
+                dict(stream, url=url), source['season'], source['episode'], 'toastflix'):
             # Some ToastFlix servers label the season-specific result "Show E01".
             match = re.fullmatch(r'(.+?)\s+E0*([0-9]+)', title.partition('\n')[0], re.I)
             if (not match or int(match[2]) != source['episode']
@@ -884,38 +904,164 @@ def toastflix_sources(item, unreachable=None):
         hints = stream.get('behaviorHints')
         proxy = hints.get('proxyHeaders') if isinstance(hints, dict) else None
         headers = proxy.get('request') if isinstance(proxy, dict) else None
-        choices.setdefault(url, (title, headers))
+        if not external and url not in direct:
+            direct.add(url)
+            choices[url] = (title, headers)
+        else:
+            choices.setdefault(url, (title, headers))
     preferred = item.get('preferred_language')
-    return sorted(choices.items(), key=lambda entry: not bool(
-        audio_hints(entry[1][0]) & ({preferred} if preferred else set(cache_subtitles.PREFERRED_CODES))))
+    languages = {preferred} if preferred else set(cache_subtitles.PREFERRED_CODES)
+    return sorted(choices.items(), key=lambda entry: (
+        not bool(audio_hints(entry[1][0]) & languages), entry[0] not in direct))
+
+
+class VideoSources(HTMLParser):
+    """Read static HTML video alternatives only. Never run a provider page."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_video = False
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'video':
+            self.in_video = True
+        if self.in_video and tag in ('video', 'source'):
+            src = dict(attrs).get('src')
+            if src and src not in self.urls and len(self.urls) < SOURCE_TRIALS:
+                self.urls.append(src)
+
+    def handle_endtag(self, tag):
+        if tag == 'video':
+            self.in_video = False
+
+
+def progressive_container(prefix):
+    if prefix[4:8] == b'ftyp':
+        return 'mp4'
+    if prefix.startswith(b'\x1a\x45\xdf\xa3'):
+        return 'mkv'  # Matroska and WebM use the same EBML container.
+    return None
+
+
+def toastflix_targets(url, headers, *, allow_page):
+    """Resolve a bounded public HTTPS response without handing remote URLs to FFmpeg."""
+    relay = PlaylistRelay(headers, SOURCE_LIMIT)
+    with relay.open(url, None) as (response, final_url):
+        if response.status != 200:
+            return []
+        prefix = response.read(512)
+        if prefix.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'#EXTM3U'):
+            return [(final_url, True)]
+        if progressive_container(prefix):
+            return [(final_url, False)]
+        content_type = response.getheader('Content-Type', '').partition(';')[0].strip().lower()
+        if not allow_page or content_type != 'text/html':
+            return []
+        page = prefix + response.read(256 * 1024)
+        if len(page) > 256 * 1024:
+            return []
+    parser = VideoSources()
+    try:
+        parser.feed(page.decode('utf-8', 'replace'))
+        parser.close()
+    except AssertionError:  # HTMLParser rejects malformed declarations.
+        return []
+    targets = []
+    for src in parser.urls:
+        try:
+            target = urljoin(final_url, src)
+            public_target(target)
+        except ValueError:
+            continue
+        targets.append((target, None))
+    return targets
+
+
+def _content_length(header_path):
+    try:
+        with header_path.open('rb') as reply:
+            status = reply.readline(1024).split()[1:2]
+            if status != [b'200']:
+                return None
+            length = parse_headers(reply).get('Content-Length')
+            if length and length.strip().isdigit():
+                value = int(length.strip())
+                return value if value > 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def download_toastflix(url, headers, trial, interrupted, budget, *, preferred_language=None,
                        byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None,
-                       prefer_hd=False, native_uhd=False):
-    try:
-        parsed = public_target(url)
-        if parsed.path.lower().endswith('.m3u8'):
-            return download_hls(url, headers, trial, interrupted, budget, preferred_language,
-                                byte_limit=byte_limit, duration=duration, target_mbps=target_mbps,
-                                prefer_hd=prefer_hd, native_uhd=native_uhd)
-        host = parsed.hostname
-        address = public_address(host)
-    except (OSError, ValueError):
-        return None
+                       prefer_hd=False, native_uhd=False, rates=None):
+    # Resolve at most one static page. Revalidate each redirect and each
+    # alternate independently, including destinations with no file suffix.
+    pending = [(url, None)]
+    visited = set()
+    while pending and len(visited) < 2 * (SOURCE_TRIALS + 1):
+        target, playlist = pending.pop(0)
+        if (target, playlist) in visited:
+            continue
+        visited.add((target, playlist))
+        if interrupted():
+            raise Interrupted()
+        if not budget(0):
+            raise WaitingForSpace()
+        try:
+            path = public_target(target).path.lower()
+            if playlist is None:
+                if path.endswith('.m3u8'):
+                    playlist = True
+                elif path.endswith(PROGRESSIVE_SUFFIXES):
+                    playlist = False
+                else:
+                    pending[:0] = toastflix_targets(target, headers, allow_page=target == url)
+                    continue
+            # A failed alternative may have left a partial transfer.
+            (trial/'source.mp4').unlink(missing_ok=True)
+            (trial/'source.mkv').unlink(missing_ok=True)
+            if playlist:
+                raw = download_hls(target, headers, trial, interrupted, budget, preferred_language,
+                                   byte_limit=byte_limit, duration=duration, target_mbps=target_mbps,
+                                   prefer_hd=prefer_hd, native_uhd=native_uhd, rates=rates)
+            else:
+                raw = download_progressive(target, headers, trial, interrupted, budget,
+                                           min(byte_limit, SOURCE_LIMIT), rates=rates)
+                if isinstance(raw, str):
+                    pending.insert(0, (raw, None))
+                    continue
+        except (OSError, ValueError, HTTPException):
+            continue
+        if raw:
+            return raw
+    return None
+
+
+def download_progressive(url, headers, trial, interrupted, budget, byte_limit, *, rates=None):
+    """Return a verified container path, a redirect URL, or None."""
+    host = public_target(url).hostname
+    address = public_address(host)
     raw = trial/'source.mp4'
     response = trial/'headers'
+    total = None
     timeout = 1800
     command = ['/usr/bin/curl', '-q', '-fsS', '--noproxy', '*', '--proto', '=https',
                '--resolve', f'{host}:443:{address}', '--connect-timeout', '10',
                '--max-time', str(timeout), '--speed-limit', str(TRIAL_MIN_SPEED),
-               '--speed-time', str(TRIAL_SPEED_WINDOW), '--limit-rate', str(CACHE_RATE),
-               '--max-filesize', str(SOURCE_LIMIT), '--dump-header', str(response)]
+               '--speed-time', str(TRIAL_SPEED_WINDOW),
+               '--max-filesize', str(byte_limit), '--dump-header', str(response)]
     for key, value in playback_headers(headers).items():
         command.extend(['--header', f'{key}: {value}'])
     def check():
+        nonlocal total
+        if rates is not None:
+            if total is None and response.exists():
+                total = _content_length(response)
+            rates.observe(raw, total)
         return interrupted() or not budget(0) or (
-            raw.exists() and raw.stat().st_size > SOURCE_LIMIT)
+            raw.exists() and raw.stat().st_size > byte_limit)
     try:
         good = run([*command, '-o', str(raw), '--', url], check, timeout + 10)
     except Interrupted:
@@ -924,16 +1070,28 @@ def download_toastflix(url, headers, trial, interrupted, budget, *, preferred_la
         if not budget(0):
             raise WaitingForSpace()
         return None
-    if good and raw.is_file() and 0 < raw.stat().st_size <= SOURCE_LIMIT:
-        with response.open('rb') as reply, raw.open('rb') as video:
-            status = reply.readline(1024).split()
-            if status[1:2] == [b'200'] and video.read(8)[4:] == b'ftyp':
-                return raw
-    return None
+    if not good:
+        return None
+    with response.open('rb') as reply:
+        status = reply.readline(1024).split()[1:2]
+        if status and status[0] in (b'301', b'302', b'303', b'307', b'308'):
+            location = parse_headers(reply).get('Location')
+            raw.unlink(missing_ok=True)
+            return urljoin(url, location) if location else None
+    if status != [b'200'] or not raw.is_file() or not 0 < raw.stat().st_size <= byte_limit:
+        raw.unlink(missing_ok=True)
+        return None
+    with raw.open('rb') as video:
+        container = progressive_container(video.read(8))
+    if not container:
+        raw.unlink()
+        return None
+    return raw.rename(trial / ('source.' + container))
 
 
 def download_hls(url, headers, trial, interrupted, budget, preferred_language=None, *,
-                 byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None, prefer_hd=False, native_uhd=False):
+                 byte_limit=SOURCE_LIMIT, duration=None, target_mbps=None, prefer_hd=False,
+                 native_uhd=False, rates=None):
     raw = trial/'source.mkv'
     def new_relay():
         return PlaylistRelay(headers, byte_limit, LANGUAGE_CODES, preferred_language,
@@ -944,6 +1102,8 @@ def download_hls(url, headers, trial, interrupted, budget, preferred_language=No
     deadline = time.monotonic() + HLS_TIMEOUT
 
     def check():
+        if rates is not None:
+            rates.observe(raw, None)
         return (interrupted() or not budget(0) or relay.failed.is_set()
                 or time.monotonic() >= deadline
                 or (raw.exists() and raw.stat().st_size > byte_limit))
@@ -1004,7 +1164,7 @@ def candidates(item, addon, failures, *, donor=False, tv_picture=True, unreachab
 
 def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             stage=lambda _status: None, failures=None, tv_upgrade=None, target_mbps=None,
-            prepare_source=None, minimum_height=0):
+            prepare_source=None, minimum_height=0, race_budget=None):
     film = item['kind']=='movie'
     runtime = item.get('runtime')
     preferred = item.get('preferred_language')
@@ -1022,9 +1182,109 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
                          unreachable=unreachable, minimum_height=minimum_height, skipped_dubs=skipped_dubs)
     attempted = incomplete = False
 
-    def try_torrent_choices(subset, limit=SOURCE_TRIALS):
-        nonlocal attempted, incomplete
-        for choice in subset[:limit]:
+    def accept_torrent(choice, raw, trial):
+        nonlocal incomplete
+        if interrupted():
+            raise Interrupted()
+        if raw is None:
+            incomplete = True
+            if failures is not None:
+                failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
+                print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
+            return None
+        try:
+            result = prepare_source(raw, trial)
+        except CaptionsUnavailable:
+            if not interrupted() and failures is not None:
+                failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, purpose)
+                print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
+            return None
+        except (ValueError, KeyError, subprocess.CalledProcessError):
+            result = None
+        if result is False:
+            # The file could still supply tracks in another language.
+            if failures is not None and not interrupted():
+                failures.reject(item['id'], choice, purpose)
+            return None
+        if result is None:
+            if failures is not None and not interrupted():
+                if minimum_height == 2160:
+                    failures.reject(item['id'], choice, purpose)
+                else:
+                    failures.reject(item['id'], choice)
+            return None
+        if interrupted() or not commit(*result):
+            raise Interrupted()
+        return result[2]
+
+    def race_torrents(subset):
+        nonlocal attempted
+        if interrupted():
+            raise Interrupted()
+        with tempfile.TemporaryDirectory(prefix='race-', dir=work) as directory:
+            if not rates.race_slot.acquire(blocking=False):
+                return None, subset
+            try:
+                # The engines store pieces as well as downloaded files. Media
+                # preparation runs on one candidate at a time.
+                needed = 2 * sum(source_budget(choice[3]) for choice in subset[:2]) + SOURCE_LIMIT + 100_000_000
+                if not race_budget(needed):
+                    return None, subset
+                attempted = True
+                stage('Downloading')
+                retry = set()
+                winner = None
+                stop_losers = threading.Event()
+
+                def transfer(choice, trial, pair):
+                    with rates.reporting(item['id'], trial):
+                        return download_source(choice, trial, lambda: stop_losers.is_set() or interrupted(),
+                                               budget, pair, rates)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = {}
+                    try:
+                        for index, (choice, pair) in enumerate(zip(subset[:2], (ports, RACE_PORT_PAIR))):
+                            trial = Path(directory)/str(index)
+                            trial.mkdir()
+                            futures[pool.submit(transfer, choice, trial, pair)] = (index, choice, trial)
+                        for future in as_completed(futures):
+                            index, choice, trial = futures[future]
+                            try:
+                                raw = future.result()
+                            except (EngineBusy, Unavailable):
+                                # A worker startup failure says nothing about the source.
+                                retry.add(index)
+                                continue
+                            duration = accept_torrent(choice, raw, trial)
+                            if duration is not None:
+                                winner = (choice, raw, trial, duration)
+                                break
+                            stage('Downloading')
+                    finally:
+                        stop_losers.set()
+                if winner:
+                    choice, raw, trial, duration = winner
+                    for other in Path(directory).iterdir():
+                        if other != trial:
+                            shutil.rmtree(other)
+                    race_budget(source_budget(choice[3]))
+            finally:
+                rates.race_slot.release()
+            if winner:
+                if tv_upgrade:
+                    tv_upgrade(raw, trial, duration)
+                return choice, []
+        return None, [choice for index, choice in enumerate(subset) if index >= 2 or index in retry]
+
+    def try_torrent_choices(subset, limit=SOURCE_TRIALS, *, race=False):
+        nonlocal attempted
+        subset = subset[:limit]
+        if race and race_budget is not None and len(subset) >= 2:
+            chosen, subset = race_torrents(subset)
+            if chosen is not None:
+                return chosen
+        for choice in subset:
             if interrupted():
                 raise Interrupted()
             maxsize = source_budget(choice[3])
@@ -1035,40 +1295,13 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             with tempfile.TemporaryDirectory(prefix='job-', dir=work) as directory:
                 trial = Path(directory)
                 pause = paused_uhd(work, item['id'], choice, trial) if minimum_height == 2160 else nullcontext()
-                with pause:
+                with pause, (rates.reporting(item['id'], trial) if rates is not None else nullcontext()):
                     raw = download_source(choice, trial, interrupted, budget, ports, rates)
-                if raw is None:
-                    incomplete = True
-                    if not interrupted() and failures is not None:
-                        failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
-                        print('Cache source cooling down', item['id'], 'Incomplete download', flush=True)
-                    continue
-                try:
-                    result = prepare_source(raw, trial)
-                except CaptionsUnavailable:
-                    if not interrupted() and failures is not None:
-                        failures.defer(item['id'], choice, UNVERIFIED_CAPTIONS_COOLDOWN, purpose)
-                        print('Cache source cooling down', item['id'], 'Matching captions could not be verified', flush=True)
-                    continue
-                except (ValueError, KeyError, subprocess.CalledProcessError):
-                    result = None
-                if result is False:
-                    # The file could still supply tracks in another language.
-                    if failures is not None and not interrupted():
-                        failures.reject(item['id'], choice, purpose)
-                    continue
-                if result is None:
-                    if failures is not None and not interrupted():
-                        if minimum_height == 2160:
-                            failures.reject(item['id'], choice, purpose)
-                        else:
-                            failures.reject(item['id'], choice)
-                    continue
-                if commit(*result):
+                duration = accept_torrent(choice, raw, trial)
+                if duration is not None:
                     if tv_upgrade:
-                        tv_upgrade(raw, trial, result[2])
+                        tv_upgrade(raw, trial, duration)
                     return choice
-                raise Interrupted()
         return None
 
     if minimum_height == 0:
@@ -1088,12 +1321,12 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             hd_choices = sorted(choices, key=fresh)
         sd_choices = []
 
-    if (chosen := try_torrent_choices(hd_choices)) is not None:
+    if (chosen := try_torrent_choices(hd_choices, race=not film and minimum_height == 0)) is not None:
         return chosen
     if interrupted():
         raise Interrupted()
     direct = toastflix_sources(item, unreachable)
-    for url, (title, headers) in direct[:3]:
+    for url, (title, headers) in direct[:SOURCE_TRIALS]:
         if interrupted():
             raise Interrupted()
         if minimum_height and UPSCALE.search(title):
@@ -1121,8 +1354,9 @@ def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *,
             languages = audio_hints(title)
             advertised = next(iter(languages)) if len(languages) == 1 else None
             language = preferred if item.get('original_audio') else preferred or advertised
-            raw = download_toastflix(url, headers, trial, interrupted, budget,
-                                     preferred_language=language, **options)
+            with (rates.reporting(item['id'], trial) if rates is not None else nullcontext()):
+                raw = download_toastflix(url, headers, trial, interrupted, budget,
+                                         preferred_language=language, rates=rates, **options)
             if raw is None:
                 continue
             try:
@@ -1786,6 +2020,16 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
     code = missing[0]
     donor_item = dict(item, preferred_language=code)
     primary_id = primary[1:3] if isinstance(primary, (tuple, list)) and len(primary) >= 3 else None
+
+    def blend(raw, trial):
+        if raw is None or interrupted():
+            return None
+        try:
+            return blend_tracks(base, raw, trial, item, code, interrupted, current,
+                                **({'audio_only': True, 'replace_audio': replace_audio} if audio_only else {}))
+        except (ValueError, KeyError, subprocess.SubprocessError):
+            return None
+
     choices = (choice for choice in candidates(donor_item, addon, failures, donor=True)
                if choice[1:3] != primary_id)
     for choice in list(choices)[:SOURCE_TRIALS if audio_only else 1]:
@@ -1797,12 +2041,7 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
         with tempfile.TemporaryDirectory(prefix='blend-', dir=work) as directory:
             trial = Path(directory)
             raw = download_source(choice, trial, interrupted, budget, ports, rates)
-            try:
-                result = blend_tracks(
-                    base, raw, trial, item, code, interrupted, current,
-                    **({'audio_only': True, 'replace_audio': replace_audio} if audio_only else {})) if raw else None
-            except (ValueError, KeyError, subprocess.CalledProcessError):
-                result = None
+            result = blend(raw, trial)
             if result is not None:
                 return commit(result[0], code, result[1], result[2])
             if not interrupted() and failures is not None:
@@ -1810,4 +2049,19 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
                     failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
                 else:
                     failures.reject(item['id'], choice, 'donor:' + code)
+
+    if interrupted() or not budget(2 * SOURCE_LIMIT + output_limit + 100_000_000):
+        return False
+    for url, (title, headers) in toastflix_sources(donor_item)[:SOURCE_TRIALS]:
+        if interrupted():
+            return False
+        if code not in audio_hints(title):
+            continue
+        with tempfile.TemporaryDirectory(prefix='blend-', dir=work) as directory:
+            trial = Path(directory)
+            raw = download_toastflix(url, headers, trial, interrupted, budget,
+                                     preferred_language=code, duration=duration)
+            result = blend(raw, trial)
+            if result is not None:
+                return commit(result[0], code, result[1], result[2])
     return False

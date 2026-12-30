@@ -453,8 +453,13 @@ final class Screening {
     busy = true
     notice = nil
     do {
+      #if os(iOS)
+      let deviceName = UIDevice.current.name
+      #else
+      let deviceName = Host.current().localizedName
+      #endif
       let pairing = try await Companion.pair(
-        address: invite.origin.absoluteString, code: invite.code)
+        address: invite.origin.absoluteString, code: invite.code, deviceName: deviceName)
       let live = Companion(pairing: pairing)
       do { try pairing.store(replacing: repairing) } catch {
         try? await live.disconnect()

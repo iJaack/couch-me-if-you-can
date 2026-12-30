@@ -355,7 +355,7 @@ class MediaCache(unittest.TestCase):
         def torrent(*_args):
             timeline.append('torrent')
 
-        def direct(url, headers, trial, *_args, preferred_language):
+        def direct(url, headers, trial, *_args, preferred_language, **_kwargs):
             self.assertEqual(preferred_language, 'ita')
             timeline.append(url)
             return trial/'source.mp4'
@@ -1618,7 +1618,7 @@ class MediaCache(unittest.TestCase):
         completed = threading.Barrier(slot_count,action=svc.stop.set,timeout=4)
         observed = []
         def acquire(item, addon, work, commit, interrupted, budget, ports, rates, *, stage, failures,
-                    tv_upgrade=None, target_mbps=None):
+                    tv_upgrade=None, target_mbps=None, race_budget=None):
             self.assertTrue(budget(4_000_000_000))
             observed.append((item['id'],ports))
             with rates.transfer():
