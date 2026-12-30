@@ -241,7 +241,8 @@ final class MediaTracks {
     else { return nil }
     let parsed = await Task.detached(priority: .utility) { Caption.parse(file) }.value
     guard !parsed.isEmpty, self.item === item, !Task.isCancelled else { return nil }
-    let choice = Choice(name: TrackLanguage.name(code), option: nil, sidecar: code)
+    let name = ["ita": "Italiano", "eng": "English", "spa": "Español"][code] ?? TrackLanguage.name(code)
+    let choice = Choice(name: name, option: nil, sidecar: code)
     if options[.subtitles] == nil {
       options[.subtitles] = [Choice(name: "Off", option: nil)]
       current[.subtitles] = "off"
