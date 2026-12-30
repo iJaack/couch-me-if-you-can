@@ -418,6 +418,28 @@ final class TVHubTests: XCTestCase {
     XCTAssertEqual(shelves.trackPreferences?[shelves.ready[0].showKey]?.subtitles, "ita")
   }
 
+  @MainActor
+  func testMiniSubtitleReadinessFollowsTheRequestedTrack() throws {
+    let source = """
+      {"ok":true,"title":{"id":"m-42","name":"Film","status":"Ready","ready":true,
+       "originalLanguage":"jpn","audio":["jpn"],"subtitles":["ita","eng"],
+       "requests":[{"action":"subtitles","language":"jpn","status":"queued"}]}}
+      """
+    let response = try JSONDecoder().decode(MiniActionStatus.self, from: Data(source.utf8))
+    var title = try XCTUnwrap(response.title)
+    let original = try XCTUnwrap(title.originalLanguage)
+    XCTAssertEqual(title.requests?.first?.language, original)
+    XCTAssertEqual(title.requests?.first?.active, true)
+    XCTAssertTrue(MiniReadiness.Trigger.audio(original).ready(title))
+    XCTAssertTrue(MiniReadiness.Trigger.subtitles("ita").ready(title))
+    XCTAssertTrue(MiniReadiness.Trigger.subtitles("eng").ready(title))
+    XCTAssertFalse(MiniReadiness.Trigger.subtitles(original).ready(title))
+    title.subtitles?.append(original)
+    XCTAssertTrue(MiniReadiness.Trigger.subtitles(original).ready(title))
+    title.ready = false
+    XCTAssertFalse(MiniReadiness.Trigger.subtitles(original).ready(title))
+  }
+
   func testTrackLanguageKeepsExplicitOffAndDefaultsToEnglishThenItalian() {
     XCTAssertEqual(TrackLanguage.code("ja-JP"), "jpn")
     XCTAssertEqual(TrackLanguage.code("fr-CA"), "fre")
