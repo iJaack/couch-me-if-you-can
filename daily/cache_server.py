@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 
+import cache_actions
 import cache_dashboard
 import paths
 import cache_media
@@ -61,6 +62,7 @@ class Service:
     viewer = 'jaack'
     secondary = None
     streaming_rows = None
+    prefetch_depth = PREFETCH_DEPTH
 
     def __init__(self, base, config):
         self.base = base
@@ -158,11 +160,14 @@ class Service:
         other.details = {}
         other.search_cache = {}
         self.secondary = other
+        self.active_viewer_actions = other.active_viewer_actions = set()
+        self.actions, other.actions = cache_actions.Actions(self), cache_actions.Actions(other)
+        self.action_peer, other.action_peer = other.actions, self.actions
 
     def authorize_media(self, uri):
         # Caddy forwards the original URI before stripping the viewer prefix.
         match = re.fullmatch(re.escape(self.prefix) + r'/media/(?:(jaack|alexa)/)?'
-                             r'([em]-[0-9-]+)\.(?:mp4|tv\.mp4|(?:ita|eng|spa)\.vtt)', uri)
+                             r'([em]-[0-9-]+)\.(?:mp4|tv\.mp4|[a-z]{3}\.vtt)', uri)
         if not match or not policy.ID.fullmatch(match[2]):
             return False
         service = self.secondary if match[1]=='alexa' else self
@@ -637,6 +642,7 @@ class Service:
         while not self.stop.is_set():
             blend = None
             repair = None
+            viewer_task = None
             with self.state.wake:
                 if self.stop.is_set():
                     return
@@ -650,7 +656,15 @@ class Service:
                         item = worker.state.take(prefer_movies)
                         if item:
                             break
-                if not item and self.trakt_ok.is_set():
+                if not item:
+                    try:
+                        for candidate in workers:
+                            if hasattr(candidate, 'actions') and (task := candidate.actions.take()):
+                                viewer_task = (candidate, task)
+                                break
+                    except OSError as error:
+                        print('Cache viewer scheduling deferred', type(error).__name__, flush=True)
+                if not item and not viewer_task and self.trakt_ok.is_set():
                     blend = self.take_blend()
                     if not blend:
                         try:
@@ -661,16 +675,26 @@ class Service:
                                         break
                         except OSError as error:
                             print('Cache native HD scheduling deferred', type(error).__name__, flush=True)
-                if not item and not blend and not repair:
+                if not item and not blend and not repair and not viewer_task:
                     self.state.wake.wait(30)
                     continue
+            if viewer_task:
+                viewer, task = viewer_task
+                try:
+                    viewer.actions.perform(task, ports)
+                except OSError as error:
+                    print('Cache viewer status write deferred', type(error).__name__, flush=True)
+                continue
             if blend:
-                self.upgrade_tracks(*blend, ports)
+                with self.download_rates.reporting(blend[0]['id']):
+                    self.upgrade_tracks(*blend, ports)
                 continue
             if repair:
-                worker.upgrade_quality(*repair, ports)
+                with worker.download_rates.reporting(repair[0]['id']):
+                    worker.upgrade_quality(*repair, ports)
                 continue
-            worker.download_item(item, ports, prioritize_next)
+            with worker.download_rates.reporting(item['id']):
+                worker.download_item(item, ports, prioritize_next)
 
     def download_item(self, item, ports, prioritize_next):
         identity=item['id']
@@ -1095,6 +1119,8 @@ class Service:
                         with service.state.lock:
                             data['upNext']=[service.state.db['items'][i] for i in service.state.db['up']
                                             if i in data['items']]
+                    if hasattr(service, 'actions'):
+                        data['miniActions']=True
                     data['corner']=True
                     data['youtubeTopics']=service.youtube_topics.snapshot()
                     subscriptions=policy.load(service.base/'youtube-feed.json',{})
@@ -1103,6 +1129,16 @@ class Service:
                             subscriptions={'status':'unavailable','videos':[]}
                         data['youtube']=subscriptions
                     self.reply(200,data)
+                elif (len(self.path) <= 512 and urlsplit(self.path).path == service.prefix+'/api/title-actions'
+                      and hasattr(service, 'actions')):
+                    args = parse_qs(urlsplit(self.path).query)
+                    try:
+                        data = service.actions.status(args.get('id', [''])[0],
+                                                      include_next=args.get('next') == ['1'])
+                    except (OSError, ValueError):
+                        self.reply(503)
+                    else:
+                        self.reply(200, data)
                 elif self.path==service.prefix+'/api/trakt':
                     self.reply(200,service.activity.snapshot())
                 elif len(self.path)<=512 and urlsplit(self.path).path==service.prefix+'/api/corner/frame':
@@ -1136,7 +1172,7 @@ class Service:
                     self.reply(200,{'ok':True})
                     return
                 if self.path not in (service.prefix+'/api/event',service.prefix+'/api/trakt',
-                                     service.prefix+'/api/youtube/topics'):
+                                     service.prefix+'/api/youtube/topics', service.prefix+'/api/title-actions'):
                     self.reply(404)
                     return
                 try:
@@ -1145,6 +1181,12 @@ class Service:
                         raise ValueError('Invalid payload')
                     self.connection.settimeout(4)
                     event=json.loads(self.rfile.read(size))
+                    if self.path==service.prefix+'/api/title-actions':
+                        if not hasattr(service, 'actions'):
+                            self.reply(404)
+                        else:
+                            self.reply(200, service.actions.command(event))
+                        return
                     if self.path==service.prefix+'/api/youtube/topics':
                         try:
                             topics=service.youtube_topics.save(event)

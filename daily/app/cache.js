@@ -79,7 +79,7 @@ window.lettoCache = (function () {
     var xhr=new XMLHttpRequest();
     try {
       xhr.open(method,endpoint+'/api/'+(profile==='jaack'?'':'profiles/'+profile+'/')+path,true);
-      xhr.timeout=/^(search|youtube\/for-you)\?/.test(path)?45000:1800;
+      xhr.timeout=/^(search|youtube\/for-you)\?/.test(path)?45000:/^title-actions/.test(path)?20000:1800;
       xhr.onload=function() {
         var parsed=null;
         if(xhr.status===200 && xhr.responseText.length<(path==='trakt'?12000000:600000)){
@@ -146,8 +146,9 @@ window.lettoCache = (function () {
     var id=cardId(item);
     var data=id&&view.items[id];
     if(!data||['Ready','Queued','Source unavailable'].indexOf(data.status)<0)return null;
-    var subtitles=Array.isArray(data.subtitles)?['ita','eng','spa'].filter(function(code){
-      return data.subtitles.indexOf(code)>=0;
+    var subtitles=Array.isArray(data.subtitles)?data.subtitles.filter(function(code){
+      return typeof code==='string'&&/^[a-z]{3}$/.test(code)&&
+        (view.miniActions===true||['ita','eng','spa'].indexOf(code)>=0);
     }):[];
     var episodeTitle=typeof data.episodeTitle==='string'?data.episodeTitle.trim().slice(0,120):'';
     var intro=data.intro;
@@ -158,6 +159,19 @@ window.lettoCache = (function () {
       prioritized:data.prioritized===true,stage:stage,intro:intro,
       pendingCaption:pendingCaption,subtitles:subtitles,originalLanguage:data.original_language,
       episodeTitle:episodeTitle,quality:data.status==='Ready'?pictureQuality(data):''};
+  }
+  function hasMiniActions(item) {
+    return !!(view&&view.miniActions===true&&cardId(item));
+  }
+  function titleActions(item, next, done) {
+    var id=cardId(item);
+    if(!id){done(null);return;}
+    request('GET','title-actions?id='+encodeURIComponent(id)+(next?'&next=1':''),null,done);
+  }
+  function miniCommand(item, action, options, done) {
+    var id=cardId(item);
+    if(!id){done(null);return;}
+    request('POST','title-actions',Object.assign({id:id,action:action},options),done);
   }
   function health() {
     return reachable&&view&&view.health&&typeof view.health.status==='string'?view.health:null;
@@ -292,6 +306,9 @@ window.lettoCache = (function () {
         return {code:code,url:endpoint+'/media/'+(profile==='jaack'?'':profile+'/')+data.id+'.'+code+'.vtt'};
       }),data.id,{
         resume:reply.resume, future:future, originalLanguage:data.originalLanguage,
+        recheckTrack:hasMiniActions(item)?function(kind,code,done){
+          miniCommand(item,kind==='audio'?'audio-recheck':'recheck',{language:code},done);
+        }:null,
         trackPreference:view.trackPreferences&&view.trackPreferences[showKey],
         saveTrackPreference:function(kind,code){
           if(!view||!view.trackPreferences)return;
@@ -376,9 +393,9 @@ window.lettoCache = (function () {
     return started;
   }
   setInterval(refresh,15000);
-  return {selectProfile:selectProfile,profile:function(){return profile;},
+  return {selectProfile:selectProfile,profile:function(){return profile;},scope:function(){return generation;},
     streaming:function(){return reachable&&view&&view.streaming;},configure:configure,refresh:refresh,info:info,pin:pin,prioritize:prioritize,health:health,play:play,cards:cards,
-    cardId:cardId,progress:progress,
+    cardId:cardId,progress:progress,hasMiniActions:hasMiniActions,titleActions:titleActions,miniCommand:miniCommand,
     home:home,search:search,feed:function(){return reachable&&view?view.feed:null;},
     youtubeTopics:youtubeTopics,saveYoutubeTopics:saveYoutubeTopics,
     hasYoutubeTopics:function(){return !!sharedTopics||localTopics.length>0;},

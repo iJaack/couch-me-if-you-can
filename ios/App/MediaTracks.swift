@@ -90,6 +90,10 @@ enum TrackLanguage {
     "kat": "geo", "isl": "ice", "mkd": "mac", "cym": "wel", "mya": "bur",
   ]
 
+  static func name(_ code: String) -> String {
+    Locale.current.localizedString(forLanguageCode: code) ?? code.uppercased()
+  }
+
   static func subtitlePreference(future: String?, synced: String?, local: String?) -> String? {
     let saved = synced ?? local
     return future == "original" ? saved : future ?? saved
@@ -163,7 +167,6 @@ final class MediaTracks {
     let preference = model.snapshot.tracks?[title.trackKey]
     let savedAudio = language ?? synced?.audio
     let preferredAudio = savedAudio == "original" ? TrackLanguage.code(title.originalLanguage) : savedAudio
-    let movie = model.playbackFile
     for kind in [TrackKind.audio, .subtitles] {
       let trait: AVMediaCharacteristic = kind == .audio ? .audible : .legible
       guard let group = try? await item.asset.loadMediaSelectionGroup(for: trait),
@@ -206,20 +209,8 @@ final class MediaTracks {
       }
       update(kind)
     }
-    for (code, name) in Caption.languages where title.captions?.contains(code) == true {
-      guard groups[.subtitles]?.allowsEmptySelection != false, let client = model.client,
-        let file = try? await Caption.load(title, code: code, movie: movie, client: client)
-      else { continue }
-      let parsed = await Task.detached(priority: .utility) { Caption.parse(file) }.value
-      guard !parsed.isEmpty, self.item === item, !Task.isCancelled else { continue }
-      let choice = Choice(name: name, option: nil, sidecar: code)
-      if options[.subtitles] == nil {
-        options[.subtitles] = [Choice(name: "Off", option: nil)]
-        current[.subtitles] = "off"
-      }
-      if options[.subtitles]?.contains(where: { $0.name == choice.name }) == true { continue }
-      cues[choice.id] = parsed
-      options[.subtitles]?.append(choice)
+    for code in title.captions ?? [] {
+      _ = await addSidecar(code, title: title, model: model)
     }
     guard !changedSubtitles, self.item === item, !Task.isCancelled,
       let choices = options[.subtitles] else { return }
@@ -227,7 +218,7 @@ final class MediaTracks {
       future: language, synced: synced?.subtitles, local: preference?.subtitles)
     let selected: Choice?
     if let saved {
-      selected = choices.first { $0.id == saved }
+      selected = choices.first { $0.id == saved || $0.id == "vtt-" + saved }
         ?? choices.first { $0.languageCode != nil && $0.languageCode == TrackLanguage.code(saved) }
     } else {
       let audioChoices = options[.audio] ?? []
@@ -240,6 +231,36 @@ final class MediaTracks {
     if let choice = selected ?? choices.first(where: { $0.id == "off" }) {
       select(choice, kind: .subtitles, title: title, model: model, remember: false)
     }
+  }
+
+  private func addSidecar(
+    _ code: String, title: Title, model: Screening, prefer: Bool = false
+  ) async -> Choice? {
+    guard let item, groups[.subtitles]?.allowsEmptySelection != false, let client = model.client,
+      let file = try? await Caption.load(title, code: code, movie: model.playbackFile, client: client)
+    else { return nil }
+    let parsed = await Task.detached(priority: .utility) { Caption.parse(file) }.value
+    guard !parsed.isEmpty, self.item === item, !Task.isCancelled else { return nil }
+    let choice = Choice(name: TrackLanguage.name(code), option: nil, sidecar: code)
+    if options[.subtitles] == nil {
+      options[.subtitles] = [Choice(name: "Off", option: nil)]
+      current[.subtitles] = "off"
+    }
+    cues[choice.id] = parsed
+    if options[.subtitles]?.contains(where: { $0.id == choice.id }) == false {
+      if prefer {
+        options[.subtitles]?.insert(choice, at: 1)
+      } else {
+        options[.subtitles]?.append(choice)
+      }
+    }
+    return choice
+  }
+
+  func selectMiniCaption(_ code: String, title: Title, model: Screening) async -> Bool {
+    guard let choice = await addSidecar(code, title: title, model: model, prefer: true) else { return false }
+    select(choice, kind: .subtitles, title: title, model: model)
+    return current[.subtitles] == choice.id
   }
 
   private func update(_ kind: TrackKind) {
@@ -276,7 +297,7 @@ final class MediaTracks {
     model.snapshot.tracks = preferences
     let code = choice.id == "off" ? "off" : choice.languageCode
     let audio = kind == .audio && code?.count == 3 ? code : nil
-    let subtitles = kind == .subtitles && ["ita", "eng", "spa", "off"].contains(code ?? "") ? code : nil
+    let subtitles = kind == .subtitles && code?.count == 3 ? code : nil
     if let client = model.client, audio != nil || subtitles != nil {
       var synced = model.snapshot.shelves.trackPreferences ?? [:]
       var tracks = synced[title.showKey] ?? SyncedTrackPreference()

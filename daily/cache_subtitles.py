@@ -42,6 +42,18 @@ def language(value):
     return LANGUAGES.get(re.split(r'[-_]',str(value).strip().lower(),maxsplit=1)[0])
 
 
+
+def track_language(track):
+    # Normalize ISO tags the same way as audio and original title metadata.
+    from cache_media import normalize_language
+    return normalize_language((track.get('tags') or {}).get('language'))
+
+def sidecars(video):
+    prefix = video.stem + '.'
+    return [path for path in video.parent.glob(prefix + '???.vtt')
+            if re.fullmatch(r'[a-z]{3}', path.name[len(prefix):-4])]
+
+
 def sidecar(video, code):
     return video.with_suffix('.'+code+'.vtt')
 
@@ -136,6 +148,11 @@ def synchronized(path, samples):
             and all(abs(offset) <= 1.0 for _,offset in matched))
 
 
+def whisper_languages():
+    from cache_media import ISO639_1_TO_2
+    return {**{code: language for language, code in ISO639_1_TO_2.items()}, **WHISPER_LANGUAGES}
+
+
 def sync_verifier(ffmpeg, video, audio, duration, execute):
     """Return a per-video validator using a locally provisioned Whisper model."""
     model = os.environ.get('LETTO_CAPTION_MODEL')
@@ -143,8 +160,9 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
         return None
     if not Path(WHISPER).is_file() or not Path(model).is_dir():
         return lambda _path, _code: False
+    languages = whisper_languages()
     track_indices = {code: track['index'] for track in audio
-                     if (code := language((track.get('tags') or {}).get('language')))}
+                     if (code := track_language(track)) in languages}
     transcribed = {}
 
     def sample_audio(code):
@@ -165,7 +183,7 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
                                 '-ac','1','-ar','16000',str(wave)]):
                     continue
                 transcript.unlink(missing_ok=True)
-                if not execute([WHISPER,str(wave),'--model',model,'--language',WHISPER_LANGUAGES[code],
+                if not execute([WHISPER,str(wave),'--model',model,'--language',languages[code],
                                 '--word-timestamps','True','--output-dir',str(folder),
                                 '--output-format','json','--verbose','False']):
                     continue
@@ -190,11 +208,11 @@ def sync_verifier(ffmpeg, video, audio, duration, execute):
 def transcribe_episode(ffmpeg, video, audio, work, code, duration, execute, verify):
     """Generate a sidecar from the selected output track and verify its timing."""
     model = os.environ.get('LETTO_CAPTION_MODEL')
+    whisper_language = whisper_languages().get(code)
     if (verify is None or not model or not Path(model).is_dir()
-            or not Path(WHISPER).is_file() or code not in WHISPER_LANGUAGES):
+            or not Path(WHISPER).is_file() or not whisper_language):
         return None
-    track = next((track for track in audio
-                  if language((track.get('tags') or {}).get('language')) == code), None)
+    track = next((track for track in audio if track_language(track) == code), None)
     if track is None:
         return None
     try:
@@ -205,7 +223,7 @@ def transcribe_episode(ffmpeg, video, audio, work, code, duration, execute, veri
             if not execute([ffmpeg, '-nostdin', '-v', 'error', '-i', str(video),
                             '-map', f"0:{track['index']}", '-ac', '1', '-ar', '16000', str(sound)], 60):
                 return None
-            if not execute([WHISPER, str(sound), '--model', model, '--language', WHISPER_LANGUAGES[code],
+            if not execute([WHISPER, str(sound), '--model', model, '--language', whisper_language,
                             '--word-timestamps', 'True', '--condition-on-previous-text', 'False',
                             '--output-dir', str(folder), '--output-format', 'vtt', '--verbose', 'False'], 600):
                 return None
@@ -406,7 +424,7 @@ def extract(ffmpeg, source, work, tracks, duration, execute, verify=None, *, cod
         flags = track.get('disposition') or {}
         return bool(flags.get('forced')),not flags.get('default')
     for track in sorted(tracks,key=rank):
-        code = language((track.get('tags') or {}).get('language'))
+        code = track_language(track)
         if code not in codes or code in results or track['codec_name'] not in TEXT_CODECS:
             continue
         out = work/(code+'.vtt')
@@ -464,10 +482,10 @@ def fetch(host, path):
     return b''
 
 
-def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None):
+def find_missing(ffmpeg, source, work, item, video, duration, existing, execute, verify=None, *, codes=None):
     code = None if item.get('original_audio') else item.get('preferred_language')
     default_codes = CODES if item.get('kind') == 'series' else PREFERRED_CODES
-    missing = set((code,) if code else default_codes) - set(existing)
+    missing = set(codes if codes is not None else (code,) if code else default_codes) - set(existing)
     if not missing:
         return {}
     imdb, kind = item.get('imdb'), item.get('kind')
@@ -499,7 +517,7 @@ def find_missing(ffmpeg, source, work, item, video, duration, existing, execute,
     for entry in entries:
         if not isinstance(entry,dict):
             continue
-        code = language(entry.get('lang'))
+        code = track_language({'tags': {'language': entry.get('lang')}})
         entry_fps = entry.get('fpsMilli')
         if (code not in missing or code in found or attempts[code]>=3
                 or type(entry_fps) is not int or abs(entry_fps-fps)>12

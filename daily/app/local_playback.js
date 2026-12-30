@@ -231,7 +231,7 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
     var kind=key==='subtitle'?'subtitles':key;
     var code=key==='audio'?value.code:value;
     if(episodeActions&&episodeActions.saveTrackPreference &&
-        (key==='audio' ? /^[a-z]{3}$/.test(code) : /^(ita|eng|spa|off)$/.test(code))){
+        /^[a-z]{3}$/.test(code)){
       synced[kind]=code;
       episodeActions.saveTrackPreference(kind,code);
     }
@@ -451,11 +451,15 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
   if (subtitles && subtitles.length) video.crossOrigin = 'anonymous';
   (subtitles||[]).forEach(function (descriptor) {
     var code=languageCode(descriptor.code);
-    var label=code==='ita'?'Italian':code==='eng'?'English':code==='spa'?'Spanish':'';
-    if (!label) return;
+    if (!/^[a-z]{3}$/.test(code)) return;
+    var labels={ita:'Italian',eng:'English',spa:'Spanish'};
+    var label=labels[code]||code.toUpperCase();
+    try{if(window.Intl&&Intl.DisplayNames)label=new Intl.DisplayNames(['en'],{type:'language'}).of(code);}
+    catch(ignore){}
+
     var el = document.createElement('track');
     el.kind = 'subtitles';
-    el.srclang = code==='ita' ? 'it' : code==='spa' ? 'es' : 'en';
+    el.srclang = code==='ita' ? 'it' : code==='spa' ? 'es' : code==='eng' ? 'en' : code;
     el.label = label;
     el.src = descriptor.url;
     video.appendChild(el);
@@ -562,6 +566,32 @@ window.openLettoLocalPlayer = function (title, url, back, unavailable, subtitles
       var note = document.createElement('p');
       note.textContent = 'No subtitles available';
       menu.appendChild(note);
+    }
+    if(episodeActions&&episodeActions.recheckTrack){
+      var activeAudio=audio&&Array.prototype.find.call(audio,function(track){return track.enabled;});
+      var currentAudio=activeAudio&&languageCode(activeAudio.language);
+      var reports=[['Audio','audio',currentAudio],['Subtitles','subtitles',choice&&choice.code]];
+      reports.forEach(function(report){
+        var code=report[2];
+        if(!code||!(code==='ita'||code==='eng'||code===nativeLanguage))return;
+        option('Recheck '+report[0].toLowerCase()+' timing',false,'report-'+report[1],function(){
+          var message=menu.querySelector('[data-report-status]');
+          if(!message){
+            message=document.createElement('p');
+            message.setAttribute('role','status');
+            message.dataset.reportStatus='';
+            menu.appendChild(message);
+          }
+          if(message.dataset.sending==='yes')return false;
+          message.dataset.sending='yes';
+          message.textContent='Sending to the Mini…';
+          episodeActions.recheckTrack(report[1],code==='ita'||code==='eng'?code:'original',function(reply){
+            message.dataset.sending='no';
+            message.textContent=reply?reply.message:'Reply unavailable. Check On the Mini before trying again.';
+          });
+          return false;
+        });
+      });
     }
     if (future) {
       section('Future episodes');

@@ -10,6 +10,7 @@ const episode = 'e-12-2-9'
 const film = 'm-41'
 
 async function verifyViewer(browser, app, nextEntry, prompts = false) {
+  const commands = []
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
   try {
     page.setDefaultTimeout(5000)
@@ -35,13 +36,24 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
     await page.route('**/*', route => {
       const url = new URL(route.request().url())
       const send = json => route.fulfill({ json, headers: { 'Access-Control-Allow-Origin': '*' } })
+      if (url.href === cache + '/api/title-actions' && route.request().method() === 'POST') {
+        commands.push(route.request().postDataJSON())
+        return send({ ok: true, message: 'Request queued on the Mini' })
+      }
+      if (url.pathname.endsWith('/api/title-actions') && url.searchParams.get('id') === episode) return send({
+        ok: true, sampledAt: 1800000000,
+        title: { id: episode, status: 'Ready', ready: true, episode: 9, originalLanguage: 'jpn',
+          audio: ['eng'], subtitles: ['spa'], canLookFor4K: true, miniQuality: { height: 1080 } },
+        mini: { freeBytes: 50000000000, reserveBytes: 30000000000, activeDownloads: 1, queuedUpNext: 2 },
+      })
       if (url.href === cache + '/api/state') return send({
+        miniActions: prompts,
         up: { 'georgie-mandy-s-first-marriage|2|9|Example': episode },
         films: [{ id: film, name: 'Watchlist Film', year: 2026, service: 'netflix', providerId: '12345678' }],
         next: nextEntry ? { [episode]: nextEntry } : {},
         pins: [],
         items: {
-          [episode]: { status: 'Ready', subtitles: ['spa', 'bad'], intro: { start: 5, end: 18 } },
+          [episode]: { status: 'Ready', subtitles: prompts ? ['spa'] : ['spa', 'bad'], intro: { start: 5, end: 18 } },
           [film]: { status: 'Queued' },
           ...(nextEntry && { [nextEntry.id]: { status: nextEntry.status } }),
         },
@@ -90,7 +102,23 @@ async function verifyViewer(browser, app, nextEntry, prompts = false) {
     await page.keyboard.press('ArrowDown')
     await page.keyboard.press('ArrowUp')
     await page.locator('#rail0 .showCard:focus').filter({ hasText: 'Example' }).waitFor()
-    await page.keyboard.press('Enter')
+    if (prompts) {
+      await page.locator('.detailsAction').click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('button', { name: 'On the Mini' }).click()
+      await dialog.getByText('1080p', { exact: false }).waitFor()
+      await dialog.getByRole('button', { name: 'Subtitles', exact: true }).click()
+      await dialog.getByRole('button', { name: 'Find Original (Japanese) subtitles' }).click()
+      await dialog.getByText('Request queued on the Mini', { exact: false }).waitFor()
+      assert.deepEqual(commands, [{ id: episode, action: 'subtitles', language: 'original' }])
+      await page.keyboard.press('Escape')
+      await dialog.getByRole('button', { name: 'Audio', exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await dialog.getByRole('button', { name: 'On the Mini' }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.locator('.detailsAction:focus').waitFor()
+      await primary.click()
+    } else await page.keyboard.press('Enter')
     await page.locator('#lettoLocalPlayer').waitFor()
     const track = page.locator('track')
     assert.equal(await track.count(), 1)

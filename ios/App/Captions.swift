@@ -3,9 +3,9 @@ import Foundation
 /// The TV cache stores optional WebVTT tracks beside the MP4. Keep them
 /// separate from the verified movie so video checksums and byte ranges stay valid.
 struct Caption: Sendable, Equatable {
-  static let languages = [
-    (code: "ita", name: "Italiano"), (code: "eng", name: "English"), (code: "spa", name: "Español"),
-  ]
+  static func supports(_ code: String) -> Bool {
+    code.range(of: "^[a-z]{3}$", options: .regularExpression) != nil
+  }
 
   let start: Double
   let end: Double
@@ -42,7 +42,7 @@ struct Caption: Sendable, Equatable {
   static func load(_ title: Title, code: String, movie: URL?, client: Companion) async throws
     -> String
   {
-    guard languages.contains(where: { $0.code == code }) else { throw HubError.invalid }
+    guard supports(code) else { throw HubError.invalid }
     if let movie {
       let url = movie.deletingPathExtension().appendingPathExtension(code + ".vtt")
       guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 750_000,

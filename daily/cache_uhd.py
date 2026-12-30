@@ -165,6 +165,35 @@ def prepare_native_uhd(source, original, raw, trial, interrupted, target_mbps=No
     return staged, picture.describe(output), finished
 
 
+
+def follow_audio_remux(source, alternate, trial, interrupted, target_mbps=None):
+    """Copy an already verified TV picture onto the unchanged base timeline."""
+    _, audio, subtitles, duration = media.probe(source)
+    picture_track, _, _, _ = media.probe(alternate)
+    if not picture_track or not audio or not math.isfinite(duration) or duration <= 16:
+        return None
+    before = _audio_hashes(source)
+    if len(before) != len(audio):
+        return None
+    staged = trial/'tv-audio.mp4'
+    if not media.run([media.FFMPEG, '-nostdin', '-v', 'error', '-xerror',
+                      '-i', str(alternate), '-i', str(source), '-map', '0:v:0', '-map', '1:a',
+                      '-map', '1:s?', '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart+write_colr',
+                      str(staged)], interrupted, 1800):
+        return None
+    video, tracks, subs, end = media.probe(staged)
+    bandwidth = target_mbps * 1_000_000 if target_mbps else picture.TV_MAX_RATE
+    if (not video or not _same_timing(picture_track, video)
+            or picture.describe(video) != picture.describe(picture_track)
+            or abs(end - duration) > .5 or staged.stat().st_size > media.TV_SOURCE_LIMIT
+            or staged.stat().st_size * 8 / duration > bandwidth
+            or not _same_audio(audio, tracks) or len(subtitles) != len(subs)
+            or before != _audio_hashes(staged)
+            or not all(media.decode_sample(staged, p, interrupted, native_uhd=True)
+                       for p in (5, duration / 2, min(duration, end) - 6))):
+        return None
+    return staged
+
 def check_quality(source, destination, interrupted):
     """Require intact AAC payloads and compare decoded samples at source resolution."""
     video, audio, _, duration = media.probe(source)

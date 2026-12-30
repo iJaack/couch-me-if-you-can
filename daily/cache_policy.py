@@ -1,6 +1,8 @@
 """Trakt selection and retention for Letto's private media cache."""
 
 import datetime as dt
+from contextlib import suppress
+import copy
 import json
 import math
 import os
@@ -788,11 +790,10 @@ class State:
         for identity in tuple(self.db['retry']):
             if self.is_dropped(identity):
                 del self.db['retry'][identity]
-        suffixes={'.mp4', '.tv.mp4', *('.'+code+'.vtt' for code in cache_subtitles.CODES)}
         identities=set()
         for path in self.media.glob('e-*'):
             identity, _, extension=path.name.partition('.')
-            if '.'+extension in suffixes and ID.fullmatch(identity) and self.is_dropped(identity):
+            if re.fullmatch(r'(?:tv\.)?mp4|[a-z]{3}\.vtt', extension) and ID.fullmatch(identity) and self.is_dropped(identity):
                 identities.add(identity)
         for identity in identities-busy:
             self.remove_media(identity)
@@ -810,8 +811,8 @@ class State:
             self._planned_removals += 1
         self.discard_picture(identity)
         video.unlink(missing_ok=True)
-        for code in cache_subtitles.CODES:
-            cache_subtitles.sidecar(video,code).unlink(missing_ok=True)
+        for sidecar in cache_subtitles.sidecars(video):
+            sidecar.unlink(missing_ok=True)
         self.movie_checks.pop(identity,None)
         self.db.get('intros', {}).pop(identity, None)
         self.db.get('language_versions',{}).pop(identity,None)
@@ -954,7 +955,7 @@ class State:
                 if now-folder.stat().st_mtime<RETENTION:
                     continue
                 video=folder/(entry[1]+'.mp4')
-                expected={video}|{cache_subtitles.sidecar(video,code) for code in cache_subtitles.CODES}
+                expected={video, *cache_subtitles.sidecars(video)}
                 contents=list(folder.iterdir())
                 if any(path not in expected or path.is_symlink() or not path.is_file() for path in contents):
                     continue
@@ -1010,25 +1011,28 @@ class State:
             return False
 
     def prioritize(self, identity):
+        return self.prioritize_many([identity])
+
+    def prioritize_many(self, identities):
         with self.wake:
-            if (not isinstance(identity, str) or not ID.fullmatch(identity)
-                    or self.is_dropped(identity) or self.ready(identity)
-                    or identity not in self.ordered()):
+            ordered = set(self.ordered())
+            if (not identities or len(identities) > MAX_URGENT
+                    or any(not isinstance(i, str) or not ID.fullmatch(i) or self.is_dropped(i)
+                           or self.ready(i) or i not in ordered for i in identities)):
                 return False
             previous_urgent = list(self.db.get('urgent', []))
-            had_retry = identity in self.db['retry']
-            previous_retry = self.db['retry'].pop(identity, None)
+            previous_retry = self.db['retry'].copy()
             previous_waiters = list(self.db.get('space_waiters', []))
-            self.db['urgent'] = [identity, *[i for i in previous_urgent if i != identity]][:MAX_URGENT]
-            if identity in previous_waiters:
-                self.db['space_waiters'] = [i for i in previous_waiters if i != identity]
+            for identity in identities:
+                self.db['retry'].pop(identity, None)
+            self.db['urgent'] = list(dict.fromkeys([*identities, *previous_urgent]))[:MAX_URGENT]
+            self.db['space_waiters'] = [i for i in previous_waiters if i not in identities]
             try:
                 self.persist()
             except OSError:
                 self.db['urgent'] = previous_urgent
+                self.db['retry'] = previous_retry
                 self.db['space_waiters'] = previous_waiters
-                if had_retry:
-                    self.db['retry'][identity] = previous_retry
                 raise
             self.wake.notify_all()
             return True
@@ -1103,11 +1107,14 @@ class State:
         if (audio is None and subtitles is None
                 or audio is not None and (not isinstance(audio, str)
                                           or not re.fullmatch(r'[a-z]{3}|original', audio))
-                or subtitles is not None and subtitles not in (*cache_subtitles.CODES, 'off')):
+                or subtitles is not None and (not isinstance(subtitles, str) or not re.fullmatch(r'[a-z]{3}|off', subtitles))):
             return False
         with self.lock:
             item = self.db['items'].get(identity)
             if not item or self.is_dropped(identity):
+                return False
+            if (subtitles is not None and subtitles not in (*cache_subtitles.CODES, 'off')
+                    and subtitles != normalize_language(item.get('original_language'))):
                 return False
             key = identity if identity.startswith('m-') else str(item['trakt'])
             preferences = self.db.setdefault('show_tracks', {})
@@ -1254,15 +1261,14 @@ class State:
             if film and (duration is None or not matches_movie_runtime(runtime,duration)):
                 return False
             video = self.file(identity)
-            if language:
+            if language or self.file_signature(identity):
                 # Publish the pair under the media lock. Restore the old cut's
                 # captions if either file cannot be installed.
                 with tempfile.TemporaryDirectory(dir=self.media) as backup:
                     moved = []
                     installed = []
                     try:
-                        for code in cache_subtitles.CODES:
-                            old = cache_subtitles.sidecar(video,code)
+                        for old in cache_subtitles.sidecars(video):
                             if old.is_symlink() or old.exists():
                                 saved = Path(backup)/old.name
                                 os.replace(old,saved)
@@ -1279,14 +1285,18 @@ class State:
                         for saved,old in moved:
                             os.replace(saved,old)
                         raise
-                self.discard_picture(identity)
-                self.record_language(identity,self.file_signature(identity),language)
-                if identity in self.db.get('urgent', []):
-                    self.db['urgent'].remove(identity)
-                if identity in self.db.get('space_waiters', []):
-                    self.db['space_waiters'].remove(identity)
-                return True
-            os.replace(staged,video)
+                if language:
+                    self.record_language(identity, self.file_signature(identity), language)
+                else:
+                    self.db.get('language_versions', {}).pop(identity, None)
+            else:
+                os.replace(staged,video)
+                for code in cache_subtitles.CODES:
+                    if captions and code in captions:
+                        try:
+                            os.replace(captions[code],cache_subtitles.sidecar(video,code))
+                        except OSError:
+                            print('Cache subtitle deferred',identity,code,flush=True)
             self.discard_picture(identity)
             if identity in self.db.get('urgent', []):
                 self.db['urgent'].remove(identity)
@@ -1295,12 +1305,6 @@ class State:
             if film:
                 self.movie_checks[identity] = self.file_signature(identity),runtime
                 self.movie_repairs.discard(identity)
-            for code in cache_subtitles.CODES:
-                if captions and code in captions:
-                    try:
-                        os.replace(captions[code],cache_subtitles.sidecar(video,code))
-                    except OSError:
-                        print('Cache subtitle deferred',identity,code,flush=True)
             return True
 
     def follow_uhd_remux(self, identity, signature):
@@ -1358,6 +1362,83 @@ class State:
                 self.follow_uhd_remux(identity, signature)
             return True
 
+    def commit_viewer_audio(self, identity, signature, staged, duration, alternate):
+        """Publish a verified, track-only remux while every household lease is idle."""
+        with self.lock, cache_subtitles.media_lock(self.media):
+            if (not self.owns(identity) or not self.ready(identity) or identity in self.live()
+                    or self.file_signature(identity) != signature):
+                return False
+            movie = identity.startswith('m-')
+            runtime = self.db['items'][identity].get('runtime')
+            if movie and not matches_movie_runtime(runtime, duration):
+                return False
+            source, picture = self.file(identity), self.picture_file(identity)
+            output = self.signature(staged)
+            if not output:
+                return False
+            owners = [owner for owner in (self, self.peer) if owner and owner.owns(identity)]
+            has_picture = any(owner.picture(identity) for owner in owners)
+            if has_picture != bool(alternate):
+                return False
+            replacements = [(staged, source)]
+            if alternate:
+                new_picture, original_picture = alternate
+                picture_sig = self.signature(new_picture)
+                if self.signature(picture) != original_picture or not picture_sig:
+                    return False
+                replacements.append((new_picture, picture))
+            tables = ('intros', 'quality', 'pictures', 'tv_quality', 'auto_uhd', 'language_versions')
+            copies = [(owner, {key: copy.deepcopy(owner.db.get(key)) for key in tables})
+                      for owner in owners]
+            with tempfile.TemporaryDirectory(prefix='.audio-backup-', dir=self.media) as backup:
+                saved = []
+                replaced = []
+                try:
+                    for _, target in replacements:
+                        previous = Path(backup) / target.name
+                        os.link(target, previous, follow_symlinks=False)
+                        saved.append((previous, target))
+                    for candidate, target in replacements:
+                        os.replace(candidate, target)
+                        replaced.append(target)
+                    for owner in owners:
+                        owner._follow_intro(identity, signature, output)
+                        for table, field in (('quality', 'file'), ('auto_uhd', 'source')):
+                            row = owner.db.get(table, {}).get(identity)
+                            if row and tuple(row.get(field, ())) == signature:
+                                row[field] = output
+                        language = owner.db.get('language_versions', {}).get(identity)
+                        if language and tuple(language[0]) == signature:
+                            owner.record_language(identity, output, language[1])
+                        row = owner.db.get('pictures', {}).get(identity)
+                        if row and tuple(row.get('base', ())) == signature:
+                            if alternate and tuple(row['file']) == original_picture:
+                                # Revalidate TV playback and seeking for the new container.
+                                row.pop('played', None)
+                                row.update(base=output, file=picture_sig)
+                                tv_quality = owner.db.get('tv_quality', {}).get(identity)
+                                if tv_quality and tuple(tv_quality['file']) == original_picture:
+                                    tv_quality['file'] = picture_sig
+                            else:
+                                owner.db['pictures'].pop(identity, None)
+                        owner.persist()
+                except OSError:
+                    for previous, target in saved:
+                        if target in replaced:
+                            os.replace(previous, target)
+                    for owner, original in copies:
+                        for key, value in original.items():
+                            if value is None:
+                                owner.db.pop(key, None)
+                            else:
+                                owner.db[key] = value
+                        with suppress(OSError):
+                            owner.persist()
+                    raise
+            if movie:
+                self.movie_checks[identity] = output, runtime
+            return True
+
     def quarantine_movie(self, identity, duration):
         if self.peer and self.peer.owns(identity):
             return
@@ -1372,9 +1453,8 @@ class State:
         video.replace(target/video.name)
         self.db.get('auto_uhd', {}).pop(identity, None)
         self.discard_picture(identity)
-        for code in cache_subtitles.CODES:
-            sidecar = cache_subtitles.sidecar(video,code)
-            if sidecar.exists():
+        for sidecar in cache_subtitles.sidecars(video):
+            if sidecar.is_file() and not sidecar.is_symlink():
                 sidecar.replace(target/sidecar.name)
         self.movie_checks.pop(identity,None)
         self.db['retry'].pop(identity,None)
@@ -1548,6 +1628,12 @@ class State:
                 return message
         return None
 
+    def sidecar_languages(self, identity):
+        video = self.file(identity)
+        present = {file.name[len(video.stem)+1:-4] for file in cache_subtitles.sidecars(video)
+                   if not file.is_symlink() and file.is_file()}
+        return [code for code in cache_subtitles.CODES if code in present] + sorted(present-set(cache_subtitles.CODES))
+
     def pending_caption(self, identity):
         language = self.db.get('language_versions', {}).get(identity)
         if (not identity.startswith('e-') or not language
@@ -1589,10 +1675,7 @@ class State:
                         item['tvQuality'] = (native[0] if native else self).quality(identity, 'tv_quality')
                         if native:
                             item['nativeUhd'] = True
-                    video = self.file(identity)
-                    item['subtitles'] = [code for code in cache_subtitles.CODES
-                                         if cache_subtitles.sidecar(video,code).is_file()
-                                         and not cache_subtitles.sidecar(video,code).is_symlink()]
+                    item['subtitles'] = self.sidecar_languages(identity)
                 statuses[identity] = item
             films=[]
             for identity in self.db['films']:

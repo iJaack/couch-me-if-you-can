@@ -13,6 +13,7 @@ struct Hero: View {
   var compactActions = false
   var space = DisplaySpace()
   @State private var storage = false
+  @State private var miniActions = false
   @State private var listings = false
   private var hasListings: Bool {
     model.shelves.capabilities?.contains("providers") == true
@@ -79,6 +80,10 @@ struct Hero: View {
           primary
           actions
         }
+        if detailed && model.hasMiniActions(title) {
+          Button("On the Mini", systemImage: "macmini") { miniActions = true }
+            .font(.subheadline.weight(.medium)).buttonStyle(.plain).frame(minHeight: 44)
+        }
         if let error = model.prioritizeErrors[title.id] {
           Text(error)
             .font(.footnote)
@@ -120,6 +125,7 @@ struct Hero: View {
     }
     .padding(.horizontal, detailed ? 25 : 18)
     .frame(maxWidth: .infinity, minHeight: height + headerLift, alignment: .leading)
+    .sheet(isPresented: $miniActions) { MiniActionsSheet(title: title) }
     .sheet(isPresented: $storage) {
       StoragePanel(title: title, space: space, transfer: transfer)
     }

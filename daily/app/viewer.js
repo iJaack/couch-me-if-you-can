@@ -742,6 +742,229 @@ window.createViewer = function (api) {
     dialog.classList.add('scoreDialog');paintScore();
     focusDialog(String(draft||1));
   }
+  var miniSnapshots={}, miniScope=null;
+  function miniLanguage(code){
+    if(!code)return 'Unknown';
+    var labels={ita:'Italian',eng:'English',spa:'Spanish',fre:'French',fra:'French',
+      deu:'German',jpn:'Japanese',kor:'Korean',por:'Portuguese'};
+    try{if(window.Intl&&Intl.DisplayNames)return new Intl.DisplayNames(['en'],{type:'language'}).of(code);}
+    catch(ignore){}
+    return labels[code]||code.toUpperCase();
+  }
+  function miniPicture(value){
+    if(!value||!value.height)return '';
+    var height=value.sourceHeight||value.height;
+    return value.upscaled?height+'p upscaled to '+value.height+'p':
+      value.height>=2160?'Native 4K':value.height+'p';
+  }
+  var miniAlerts=[], miniAlertTimer;
+  function checkMiniAlerts(){
+    clearTimeout(miniAlertTimer);
+    var cache=window.lettoCache;
+    miniAlerts=miniAlerts.filter(function(entry){return entry.expires>Date.now()&&entry.scope===cache.scope();});
+    if(!miniAlerts.length)return;
+    if(!document.hidden)miniAlerts.forEach(function(entry){
+      if(entry.checking)return;
+      entry.checking=true;
+      cache.titleActions({cacheId:entry.id},false,function(reply){
+        entry.checking=false;
+        var title=reply&&reply.title;
+        if(!title||!title.ready||miniAlerts.indexOf(entry)<0||cache.scope()!==entry.scope)return;
+        var ready=entry.kind==='playable'||(entry.kind==='picture'?
+          title.nativeUhd||title.quality&&title.quality.height===2160&&!title.quality.upscaled:
+          (title[entry.kind]||[]).indexOf(entry.code)>=0);
+        if(ready){
+          miniAlerts=miniAlerts.filter(function(alert){return alert!==entry;});
+          api.toast('A TV Hub request is ready.');
+        }
+      });
+    });
+    miniAlertTimer=setTimeout(checkMiniAlerts,20000);
+  }
+  function miniStatus(item,section,selected){
+    var cache=window.lettoCache;
+    var scope=cache.scope();
+    if(scope!==miniScope){miniScope=scope;miniSnapshots={};}
+    var key=cache.cardId(item)+(section==='next'?':next':'');
+    var note='', connection='', snapshot=miniSnapshots[key], panel, timer, loading=false, sending=false;
+    function enter(destination,label){return function(){miniStatus(item,destination,label);};}
+    function back(){
+      if(section!=='home')miniStatus(item,'home',{next:'Next four',audio:'Audio',subtitles:'Subtitles',alerts:'Notify me when ready'}[section]);
+      else details(item,'On the Mini');
+    }
+    function refresh(){
+      var current=panel;
+      clearTimeout(timer);
+      if(dialog!==current||loading||sending)return;
+      if(document.hidden){timer=setTimeout(refresh,6000);return;}
+      loading=true;
+      cache.titleActions(item,section==='next',function(reply){
+        loading=false;
+        if(dialog!==current){if(dialog===panel)refresh();return;}
+        if(!reply){connection='Mini unreachable';}
+        else if(!reply.ok){connection=reply.message||'Title unavailable';snapshot=null;delete miniSnapshots[key];}
+        else{
+          connection='';snapshot=reply;
+          if(Object.keys(miniSnapshots).length>=24&&!miniSnapshots[key])miniSnapshots={};
+          miniSnapshots[key]=reply;
+        }
+        render();
+        timer=setTimeout(refresh,6000);
+      });
+    }
+    function send(action,options){
+      if(sending)return;
+      sending=true;
+      note='Sending request…';
+      render();
+      var current=panel;
+      cache.miniCommand(item,action,options,function(reply){
+        sending=false;
+        if(dialog!==current)return;
+        note=reply?reply.message:'Reply unavailable. Check connection before trying again.';
+        connection=reply?'':'Mini unreachable';
+        refresh();
+      });
+    }
+    function render(){
+      var title=snapshot&&snapshot.title, mini=snapshot&&snapshot.mini;
+      var lines=[], actions=[], old=panel, buttons, focus;
+      if(old&&old.contains(document.activeElement))focus=document.activeElement.textContent;
+      if(note)lines.push(note);
+      if(connection){
+        lines.push(connection);
+        if(snapshot)lines.push('Last update '+new Date(snapshot.sampledAt*1000).toLocaleTimeString());
+      }
+      if(!snapshot&&!connection)lines.push('Checking the Mini…');
+      if(title){
+        lines.push(title.status+[title.stage,title.detail].filter(Boolean).map(function(text){return ' · '+text;}).join(''));
+        if(title.retryAt)lines.push('Next retry '+new Date(title.retryAt*1000).toLocaleTimeString());
+        if(title.transfer){
+          var transfer=title.transfer, received=transfer.bytes;
+          var progress=transfer.totalBytes&&Number.isFinite(received)?Math.floor(received/transfer.totalBytes*100)+'%':'';
+          var speed=transfer.bytesPerSecond>0?(transfer.bytesPerSecond/1000000).toFixed(1)+' MB/s':'';
+          if(progress||speed)lines.push([progress,speed].filter(Boolean).join(' · '));
+        }
+      }
+      if(title&&section==='home'){
+        var picture=miniPicture(title.miniQuality);
+        if(picture)lines.push('On the Mini · '+picture);
+        if(mini){
+          if(mini.message)lines.push(mini.message);
+          if(Number.isFinite(mini.freeBytes))lines.push((mini.freeBytes/1e9).toFixed(1)+' GB free · '+(mini.reserveBytes/1e9).toFixed(0)+' GB reserved');
+          lines.push(mini.activeDownloads+' downloading · '+mini.queuedUpNext+' Up Next waiting');
+        }
+        if(!connection&&!sending){
+          if(title.canRetry)actions.push(['Try another source',function(){send('retry',{});}]);
+          if(title.ready){
+            actions.push(['Audio',enter('audio')],['Subtitles',enter('subtitles')]);
+            var pictureRequest=(title.requests||[]).find(function(entry){return entry.action==='4k';});
+            var active=pictureRequest&&/^(queued|searching|checking)$/.test(pictureRequest.status);
+            if(pictureRequest)lines.push('4K · '+(pictureRequest.message||pictureRequest.status));
+            if(active)actions.push(['Stop looking for 4K',function(){send('stop-4k',{});}]);
+            else if(title.canLookFor4K&&!title.nativeUhd)actions.push(['Look for 4K',function(){send('4k',{});}]);
+          }
+          if(title.episode!=null)actions.push(['Next four',enter('next')]);
+          actions.push(['Notify me when ready',enter('alerts')]);
+        }
+      }
+      if(title&&(section==='audio'||section==='subtitles')){
+        var tracks=title[section];
+        var track=section==='audio'?'audio':'subtitles';
+        var recheck=section==='audio'?'audio-recheck':'recheck';
+        if(tracks&&tracks.length)lines.push('Available · '+tracks.map(miniLanguage).join(', ')+' · Select in the player');
+        else lines.push(tracks?'No verified tracks listed':'Track list unavailable');
+        (title.requests||[]).forEach(function(entry){
+          if(entry.action===section||entry.action===recheck)
+            lines.push(miniLanguage(entry.language)+' · '+(entry.message||entry.status));
+        });
+        if(!title.originalLanguage)lines.push('Original language is unknown');
+        if(!connection&&!sending){
+          [['ita','ita','Italian'],['eng','eng','English'],
+           ['original',title.originalLanguage,title.originalLanguage?'Original ('+miniLanguage(title.originalLanguage)+')':'']]
+            .forEach(function(option){
+              if(!option[1])return;
+              var available=tracks&&tracks.indexOf(option[1])>=0;
+              var action=available?recheck:section;
+              var pending=(title.requests||[]).some(function(entry){
+                return entry.action===action&&entry.language===option[1]&&/^(queued|searching|checking)$/.test(entry.status);
+              });
+              if(!pending)actions.push([(available?'Recheck ':'Find ')+option[2]+' '+track,
+                function(){send(action,{language:option[0]});}]);
+            });
+        }
+      }
+      if(title&&section==='alerts'){
+        lines.push('Alerts appear while TV Hub is open on this TV. They omit the title and language.');
+        var id=cache.cardId(item);
+        function alertChoice(kind,code,label,ready){
+          var existing=miniAlerts.find(function(entry){
+            return entry.id===id&&entry.scope===scope&&entry.kind===kind&&entry.code===code;
+          });
+          if(existing)actions.push(['Cancel '+label+' alert',function(){
+            miniAlerts=miniAlerts.filter(function(entry){return entry!==existing;});
+            note='Alert cancelled';
+            render();
+          }]);
+          else if(!ready&&!connection)actions.push(['Alert for '+label,function(){
+            if(miniAlerts.length>=12)note='Cancel an existing alert before adding another.';
+            else{
+              miniAlerts.push({id:id,scope:scope,kind:kind,code:code,expires:Date.now()+86400000});
+              note='Alert on while TV Hub is open';
+              checkMiniAlerts();
+            }
+            render();
+          }]);
+        }
+        alertChoice('playable',null,'playback',title.ready);
+        alertChoice('picture',null,'verified 4K',title.nativeUhd||title.quality&&title.quality.height===2160&&!title.quality.upscaled);
+        ['audio','subtitles'].forEach(function(kind){
+          ['ita','eng',title.originalLanguage].filter(function(code,i,codes){
+            return code&&codes.indexOf(code)===i;
+          }).forEach(function(code){
+            alertChoice(kind,code,miniLanguage(code)+' '+kind,(title[kind]||[]).indexOf(code)>=0);
+          });
+        });
+      }
+      if(title&&section==='next'){
+        var upcoming=snapshot.upcoming||[], eligible=snapshot.prepare||[];
+        if(snapshot.scheduleError)lines.push(snapshot.scheduleError);
+        else if(!upcoming.length)lines.push('No more aired episodes');
+        function rowLabel(row){return 'S'+row.season+' E'+row.episode+(row.episodeTitle?' '+row.episodeTitle:'');}
+        upcoming.forEach(function(row){
+          var parts=[rowLabel(row),row.stage||row.detail||row.status,miniPicture(row.miniQuality)];
+          if(row.audio&&row.audio.length)parts.push('Audio '+row.audio.map(miniLanguage).join(', '));
+          if(row.subtitles&&row.subtitles.length)parts.push('Subtitles '+row.subtitles.map(miniLanguage).join(', '));
+          lines.push(parts.filter(Boolean).join(' · '));
+        });
+        if(!connection&&!sending&&eligible.length)actions.push(['Prepare missing',function(){
+          showDialog('Prepare these episodes?',upcoming.filter(function(row){return eligible.indexOf(row.id)>=0;})
+            .map(rowLabel).join('\n')+'\nOnly these episodes move up in the Mini queue.',
+            [['Prepare episodes',function(){panel=dialog;send('prepare',{episodes:eligible});}]],enter('next','Prepare missing'));
+        }]);
+        else if(!connection&&upcoming.length)lines.push('No missing episodes can move up right now.');
+      }
+      actions.push(['Check connection',refresh]);
+      var heading={next:'Next four',audio:'Audio',subtitles:'Subtitles',alerts:'Notify me when ready'}[section]||'On the Mini';
+      var message=lines.join('\n');
+      var labels=actions.map(function(action){return action[0];}).concat(['Cancel']);
+      if(old&&dialog===old){
+        buttons=Array.prototype.map.call(old.querySelectorAll('button'),function(button){return button.textContent;});
+        if(buttons.join('\n')===labels.join('\n')){
+          old.querySelector('p').textContent=message;
+          Array.prototype.forEach.call(old.querySelectorAll('button'),function(button,index){
+            if(index<actions.length)button.onclick=actions[index][1];
+          });
+          return;
+        }
+      }
+      showDialog(heading+' · '+item.name,message,actions,back);
+      panel=dialog;
+      if(focus||selected)focusDialog(focus||selected);
+    }
+    render();
+    refresh();
+  }
   function details(item,selectedLabel){
     item=item&&item.name?item:currentItem();
     if(!item)return;
@@ -749,6 +972,8 @@ window.createViewer = function (api) {
     var health=window.lettoCache.health&&window.lettoCache.health();
     var playLabel=item.progress||(trakt.point(id)||{}).position?'Resume':item.number?'Watch live':cache&&cache.status==='Ready'?'Play':'Open';
     if(item.app||item.number||cache&&cache.status==='Ready')actions.push([playLabel,function(){play(item);}]);
+    if(window.lettoCache.hasMiniActions&&window.lettoCache.hasMiniActions(item))
+      actions.push(['On the Mini',function(){miniStatus(item,'home');}]);
     if(cache&&cache.status==='Ready'&&cache.pendingCaption)notes.push(cache.pendingCaption+' captions pending');
     if(cache&&cache.status!=='Ready'&&cache.status!=='Mini offline'){
       if(cache.stage)notes.push(cache.stage);

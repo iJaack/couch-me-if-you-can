@@ -259,7 +259,7 @@ class Companion:
             if state.get("original_language"):
                 result["original_language"] = state["original_language"]
             if state.get("subtitles"):
-                result["captions"]=[k for k in ("ita","eng","spa") if k in state["subtitles"]]
+                result["captions"]=[k for k in state["subtitles"] if re.fullmatch(r"[a-z]{3}", k)]
             intro = state.get("intro")
             if isinstance(intro, dict):
                 start, end = intro.get("start"), intro.get("end")
@@ -317,11 +317,14 @@ class Companion:
                     return dict(card(r,identity),offers=r["offers"],rank=r.get("rank"),
                                 week=r.get("week"),added=r.get("added"))
                 streaming[field]=[listing(r) for r in streaming[field]]
+        capabilities = ["guide","providers","retention","captions","prioritize","health","track-preferences","skip-intro"]
+        if public.get("miniActions") is True:
+            capabilities.append("mini-actions")
         return dict(streaming=streaming,viewer=self.viewer,movies=[i for i in inventory if i["id"].startswith("m-")],
                     episodes=[i for i in inventory if i["id"].startswith("e-")],
                     liveChannels=live,up=up,library=library,ready=ready,discover=list(rec.values()),recommendations=groups,
                     releases=releases,following=following,guide=living_room.guide(guide_feed,time.time()),
-                    capabilities=["guide","providers","retention","captions","prioritize","health","track-preferences","skip-intro"],
+                    capabilities=capabilities,
                     health=public.get("health"),
                     trackPreferences=public.get("trackPreferences"),
                     futureLanguageAfter=public.get("futureLanguageAfter"),
@@ -491,6 +494,11 @@ def advertise_home(root,mobile):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def original_subtitle(self, identity, code):
+        status = self.backend.call("title-actions?id="+identity)
+        title = status.get("title")
+        return isinstance(title, dict) and title.get("originalLanguage") == code
+
     def log_message(self,*args):
         pass
 
@@ -607,6 +615,8 @@ class Handler(BaseHTTPRequestHandler):
         if not key:
             return self.reply(401)
         if self.command=="POST":
+            if u.path=="/v1/title-actions":
+                return self.reply(200,self.backend.call("title-actions",data))
             if u.path=="/v1/availability":
                 return self.reply(200,self.backend.availability(data))
             if u.path=="/v1/keep":
@@ -629,7 +639,10 @@ class Handler(BaseHTTPRequestHandler):
                         or audio is None and subtitles is None
                         or audio is not None and (not isinstance(audio, str)
                                                   or not re.fullmatch(r"[a-z]{3}|original", audio))
-                        or subtitles is not None and subtitles not in ("ita", "eng", "spa", "off")):
+                        or subtitles is not None and (not isinstance(subtitles, str) or not re.fullmatch(r"[a-z]{3}|off", subtitles))):
+                    return self.reply(400)
+                if (subtitles not in (None, "ita", "eng", "spa", "off")
+                        and not self.original_subtitle(identity, subtitles)):
                     return self.reply(400)
                 saved = self.backend.call("event", dict(
                     id=identity, action="track-preference", audio=audio, subtitles=subtitles))
@@ -682,11 +695,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,self.backend.youtube.snapshot())
         elif u.path=="/v1/rooms":
             return self.reply(200,dict(rooms=self.backend.rooms.list()))
+        elif u.path=="/v1/title-actions":
+            args=parse_qs(u.query)
+            identity=args.get("id",[""])[0]
+            if not MEDIA.fullmatch(identity):
+                return self.reply(400)
+            include_next="&next=1" if args.get("next")==["1"] else ""
+            return self.reply(200,self.backend.call("title-actions?id="+identity+include_next))
         elif u.path=="/v1/captions":
             args=parse_qs(u.query)
             identity=args.get("id",[""])[0]
             code=args.get("language",[""])[0]
-            if not MEDIA.fullmatch(identity) or code not in ("ita","eng","spa"):
+            if not MEDIA.fullmatch(identity) or not re.fullmatch(r"[a-z]{3}", code):
+                return self.reply(400)
+            if code not in ("ita", "eng", "spa") and not self.original_subtitle(identity, code):
                 return self.reply(400)
             if not self.backend.owns(identity):
                 return self.reply(403)

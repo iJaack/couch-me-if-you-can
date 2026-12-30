@@ -238,6 +238,32 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(self.send("media/m-1",headers=headers)[0],404)
         self.assertEqual(self.lease("stop"),200)
 
+    def test_title_actions_pairing_and_profile(self):
+        self.backend.secondary = Backend(self.root)
+        path = "profiles/alexa/title-actions"
+        request = dict(id="e-12-2-9", action="subtitles", language="original")
+        self.assertEqual(self.send(path, request)[0], 401)
+        self.pair()
+        self.assertEqual(self.send(path+"?id=malformed")[0], 400)
+        self.assertEqual(self.send(path+"?id=e-12-2-9&next=1")[0], 200)
+        self.assertEqual(self.send(path, request)[:2], (200, {"ok": True}))
+        self.assertEqual(self.backend.secondary.events[-2:],
+                         [("title-actions?id=e-12-2-9&next=1", None), ("title-actions", request)])
+        self.assertEqual(self.backend.events, [])
+
+    def test_original_subtitle_is_served_and_can_be_selected(self):
+        raw = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFixture.\n"
+        (self.root/"m-1.jpn.vtt").write_text(raw)
+        self.pair()
+        with patch.object(self.backend, "call") as call:
+            def route(path, payload=None):
+                if path == "title-actions?id=m-1":
+                    return dict(ok=True, title=dict(originalLanguage="jpn"))
+                return dict(ok=True)
+            call.side_effect = route
+            self.assertEqual(self.send("captions?id=m-1&language=jpn")[:2], (200, {"text": raw}))
+            self.assertEqual(self.send("track-preference", dict(id="m-1", subtitles="jpn"))[0], 200)
+
     def test_spanish_caption_requires_a_pairing(self):
         subtitle = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nBuenos días.\n"
         (self.root/"m-1.spa.vtt").write_text(subtitle)

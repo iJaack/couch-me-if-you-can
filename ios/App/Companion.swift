@@ -360,6 +360,21 @@ struct Companion: Sendable {
     return value
   }
 
+  func miniActions(_ id: String, next: Bool = false) async throws -> MiniActionStatus {
+    var query = [URLQueryItem(name: "id", value: id)]
+    if next { query.append(.init(name: "next", value: "1")) }
+    return try await request("title-actions", query: query)
+  }
+
+  func miniAction(
+    _ id: String, action: String, language: String?, episodes: [String]?
+  ) async throws -> MiniActionReply {
+    var body: [String: Any] = ["id": id, "action": action]
+    if let language { body["language"] = language }
+    if let episodes { body["episodes"] = episodes }
+    return try await request("title-actions", body: body)
+  }
+
   func captions(_ title: Title, language: String) async throws -> String {
     struct Sidecar: Decodable { let text: String }
     let file: Sidecar = try await request(

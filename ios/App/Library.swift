@@ -146,6 +146,9 @@ struct CacheHealth: Codable, Equatable, Sendable {
   let message: String?
   let freeBytes: Int64?
   let reserveBytes: Int64?
+  var cacheBytes: Int64? = nil
+  var cacheLimit: Int64? = nil
+  var activeDownloads: Int? = nil
 
   var degraded: Bool { status == "degraded" }
   var heading: String {
@@ -696,6 +699,7 @@ final class Screening {
       try context?.delete(model: LocalLibrary.self)
       try context?.save()
       try Pairing.clear()
+      MiniReadiness.shared.clear()
       #if os(macOS)
       if MacHost.detected { MacHost.suppressAutomaticPairing() }
       #endif

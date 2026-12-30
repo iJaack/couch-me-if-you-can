@@ -1,4 +1,7 @@
 import SwiftData
+#if os(iOS)
+import BackgroundTasks
+#endif
 import SwiftUI
 import TVHubGlass
 
@@ -37,6 +40,9 @@ struct TVHubApp: App {
     #else
     WindowGroup { RootView() }
       .modelContainer(for: LocalLibrary.self)
+      .backgroundTask(.appRefresh(MiniReadiness.taskID)) {
+        await MiniReadiness.shared.backgroundRefresh()
+      }
     #endif
   }
 }
@@ -124,6 +130,12 @@ struct RootView: View {
         await model.maintainConnection()
       }
     }
+    .task(id: phase) {
+      while phase == .active && !Task.isCancelled {
+        await MiniReadiness.shared.check(client: model.client)
+        do { try await Task.sleep(for: .seconds(20)) } catch { break }
+      }
+    }
     .onChange(of: model.syncStatus) { _, value in
       if let value { AccessibilityNotification.Announcement(value).post() }
     }
@@ -141,6 +153,9 @@ struct RootView: View {
         Task { await model.refresh() }
       } else if value == .background {
         model.persist()
+        #if os(iOS)
+        MiniReadiness.shared.schedule()
+        #endif
       }
     }
   }

@@ -236,6 +236,47 @@ class DownloadRates:
         self.path = path
         self.active = 0
         self.lock = threading.Lock()
+        self.report_title = threading.local()
+        self.samples = {}
+
+    @contextmanager
+    def reporting(self, identity):
+        self.report_title.identity = identity
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.samples.pop(identity, None)
+            self.report_title.identity = None
+
+    def observe(self, path, total=None):
+        identity = getattr(self.report_title, 'identity', None)
+        if not identity:
+            return
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            return
+        now = time.monotonic()
+        with self.lock:
+            previous = self.samples.get(identity)
+            if previous and previous[0] == path:
+                delta = now - previous[1]
+                if delta < 1:
+                    return
+                speed = max(0, round((size - previous[2]) / delta)) if size >= previous[2] else None
+            else:
+                speed = None
+            self.samples[identity] = (path, now, size, total, speed)
+
+    def snapshot(self, identity):
+        with self.lock:
+            sample = self.samples.get(identity)
+        if not sample or time.monotonic() - sample[1] > 4:
+            return None
+        _, _, size, total, speed = sample
+        return dict(bytes=size, totalBytes=total if total and size <= total else None,
+                    bytesPerSecond=speed)
 
     def publish(self, active):
         rate = CACHE_RATE // max(1, active)
@@ -523,14 +564,14 @@ def run(args, interrupted, timeout, *, raise_timeout=False):
         return command.returncode == 0
 
 
-def probe(path):
+def probe(path, *, timeout=15):
     raw = subprocess.check_output(
         [FFPROBE, '-v', 'error', '-show_entries',
          'stream=index,codec_name,codec_type,channels,width,height,pix_fmt,duration,start_time,avg_frame_rate,'
          'profile,codec_tag_string,level,r_frame_rate,nb_frames,field_order,sample_aspect_ratio,channel_layout,'
          'color_range,color_space,color_transfer,color_primaries,bit_rate:stream_side_data:'
          'stream_tags:stream_disposition=default,forced,attached_pic:format=duration',
-         '-of', 'json', str(path)], timeout=15, stderr=subprocess.DEVNULL)
+         '-of', 'json', str(path)], timeout=timeout, stderr=subprocess.DEVNULL)
     data = json.loads(raw)
     video = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
     audio = [s for s in data['streams'] if s['codec_type'] == 'audio']
@@ -748,6 +789,7 @@ def download_source(choice, trial, interrupted, budget, ports, rates):
                    str(CACHE_RATE),
                    '-o', str(raw), url]
             def check():
+                rates.observe(raw, length)
                 return interrupted() or not budget(0) or (raw.exists() and raw.stat().st_size > maxsize)
             try:
                 deadline = time.monotonic() + timeout
@@ -1637,49 +1679,63 @@ def alignment(base, donor, video, donor_video, duration, donor_duration, trial, 
     return None
 
 
-def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
+def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe, *, audio_only=False, replace_audio=False):
     video, audio, _, duration = base_probe
     donor_video, donor_audio, subtitles, donor_duration = probe(raw)
-    add_audio = missing not in {audio_language(track) for track in audio}
+    existing = [i for i, track in enumerate(audio) if audio_language(track) == missing]
+    if replace_audio and len(existing) != 1:
+        return None
+    add_audio = not existing
+    needs_audio = add_audio or replace_audio
     donor = next((track for track, code in audio_plan(
         donor_audio, native_language=item.get('original_language')) if code == missing), None)
-    if not donor_video or (add_audio and not donor):
+    if not donor_video or (needs_audio and not donor):
         return None
     timing = alignment(base, raw, video, donor_video, duration, donor_duration, trial, interrupted,
-                       audio=audio, donor_audio=donor_audio)
+                       audio=None if replace_audio else audio,
+                       donor_audio=None if replace_audio else donor_audio)
     if timing is None:
         return None
     rate, offset = timing
     staged = None
     final_video, final_audio, end = video, audio, duration
-    if add_audio:
-        # Preserve the cached video and all existing audio, including its default.
+    if needs_audio:
+        # Replace only the explicitly reported language, preserving the other tracks.
         staged = trial/'blend.mp4'
-        index = len(audio)
+        index = existing[0] if replace_audio else len(audio)
+        tracks = [f"0:{track['index']}" for track in audio]
+        tracks[index:index + 1] = [f"1:{donor['index']}"]
+        maps = [part for track in tracks for part in ('-map', track)]
+        disposition = ('default' if replace_audio and audio[index].get('disposition', {}).get('default')
+                       else '0')
         filters = [f'atrim=start={max(0, offset):.6f}', 'asetpts=PTS-STARTPTS', f'atempo={rate:.8f}']
         if offset < 0:
             filters.append(f'adelay={round(-offset / rate * 1000)}:all=1')
         filters.extend(['apad', f'atrim=duration={duration:.6f}'])
         if target_layout := canonical_aac_layout(donor):
             filters.append(f'aformat=channel_layouts={target_layout}')
+        video_tag = ['-tag:v', 'hvc1'] if video.get('codec_name') == 'hevc' else []
+        size_limit = (TV_SOURCE_LIMIT if audio_only and base.stat().st_size > SOURCE_LIMIT
+                      else SOURCE_LIMIT)
         cmd = [FFMPEG, '-nostdin', '-v', 'error', '-i', str(base), '-i', str(raw),
-               '-map', '0:v:0', '-map', '0:a', '-map', f"1:{donor['index']}", '-c', 'copy',
+               '-map', '0:v:0', *maps, *(['-map', '0:s?'] if audio_only else []), '-c', 'copy',
+               *video_tag,
                f'-c:a:{index}', 'aac', f'-b:a:{index}', audio_bitrate(donor),
                f'-filter:a:{index}', ','.join(filters),
-               f'-metadata:s:a:{index}', f'language={missing}', f'-disposition:a:{index}', '0',
-               '-fs', str(SOURCE_LIMIT), '-movflags', '+faststart', str(staged)]
+               f'-metadata:s:a:{index}', f'language={missing}', f'-disposition:a:{index}', disposition,
+               '-fs', str(size_limit), '-movflags', '+faststart', str(staged)]
         if not run(cmd, interrupted, 300):
             return None
         final_video, final_audio, _, end = probe(staged)
         if (not copied_video(video, final_video)
-                or abs(end - duration) > .5 or staged.stat().st_size >= SOURCE_LIMIT
+                or abs(end - duration) > .5 or staged.stat().st_size >= size_limit
                 or [audio_language(track) for track in final_audio] !=
-                   [audio_language(track) for track in audio] + [missing]
+                   [audio_language(track) for track in audio] + ([missing] if add_audio else [])
                 or not all(decode_sample(staged, p, interrupted) for p in (5, int(end) - 8))
                 or not _track_has_audio(staged, final_audio[index]['index'], end, interrupted)):
             return None
     captions = {}
-    if missing in cache_subtitles.CODES:
+    if not audio_only and missing in cache_subtitles.CODES:
         execute = lambda args: run(args, interrupted, 30)
         verify = cache_subtitles.sync_verifier(FFMPEG, staged or base, final_audio, end, execute)
         if verify is not None:
@@ -1698,11 +1754,12 @@ def blend_tracks(base, raw, trial, item, missing, interrupted, base_probe):
 
 
 def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports, rates, failures,
-            *, default_languages=None, on_complete=None):
-    if interrupted() or not os.environ.get('LETTO_CAPTION_MODEL'):
+            *, default_languages=None, on_complete=None, audio_only=False, replace_audio=False):
+    if interrupted() or (not audio_only and not os.environ.get('LETTO_CAPTION_MODEL')):
         return False
     current = probe(base)
     video, audio, _, duration = current
+    output_limit = TV_SOURCE_LIMIT if audio_only and base.stat().st_size > SOURCE_LIMIT else SOURCE_LIMIT
     languages = {audio_language(track) for track in audio}
     if not video:
         return False
@@ -1714,10 +1771,10 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
         native = normalize_language(item.get('original_language'))
         if native and native not in targets:
             targets.append(native)
-    if not languages.intersection(targets) and not languages.intersection(cache_subtitles.PREFERRED_CODES):
+    if not audio_only and not languages.intersection(targets) and not languages.intersection(cache_subtitles.PREFERRED_CODES):
         return False
-    missing = [code for code in targets if code not in languages]
-    if not missing:
+    missing = [code for code in targets if (code in languages) == replace_audio]
+    if not missing and not audio_only:
         caption_targets = [code for code in cache_subtitles.PREFERRED_CODES if code in targets]
         missing = [code for code in caption_targets
                    if (caption := cache_subtitles.sidecar(base, code)).is_symlink()
@@ -1729,25 +1786,28 @@ def upgrade(item, addon, work, base, primary, commit, interrupted, budget, ports
     code = missing[0]
     donor_item = dict(item, preferred_language=code)
     primary_id = primary[1:3] if isinstance(primary, (tuple, list)) and len(primary) >= 3 else None
-    choice = next((choice for choice in candidates(donor_item, addon, failures, donor=True)
-                   if choice[1:3] != primary_id), None)
-    if choice is None:
-        return False
-    maxsize = source_budget(choice[3])
-    if not budget(2 * maxsize + SOURCE_LIMIT + 100_000_000):
-        return False
-    with tempfile.TemporaryDirectory(prefix='blend-', dir=work) as directory:
-        trial = Path(directory)
-        raw = download_source(choice, trial, interrupted, budget, ports, rates)
-        try:
-            result = blend_tracks(base, raw, trial, item, code, interrupted, current) if raw else None
-        except (ValueError, KeyError, subprocess.CalledProcessError):
-            result = None
-        if result is None:
+    choices = (choice for choice in candidates(donor_item, addon, failures, donor=True)
+               if choice[1:3] != primary_id)
+    for choice in list(choices)[:SOURCE_TRIALS if audio_only else 1]:
+        maxsize = source_budget(choice[3])
+        if not budget(2 * maxsize + output_limit + 100_000_000):
+            if audio_only:
+                raise WaitingForSpace()
+            return False
+        with tempfile.TemporaryDirectory(prefix='blend-', dir=work) as directory:
+            trial = Path(directory)
+            raw = download_source(choice, trial, interrupted, budget, ports, rates)
+            try:
+                result = blend_tracks(
+                    base, raw, trial, item, code, interrupted, current,
+                    **({'audio_only': True, 'replace_audio': replace_audio} if audio_only else {})) if raw else None
+            except (ValueError, KeyError, subprocess.CalledProcessError):
+                result = None
+            if result is not None:
+                return commit(result[0], code, result[1], result[2])
             if not interrupted() and failures is not None:
                 if raw is None:
                     failures.defer(item['id'], choice, INCOMPLETE_TRANSFER_COOLDOWN)
                 else:
                     failures.reject(item['id'], choice, 'donor:' + code)
-            return False
-        return commit(result[0], code, result[1], result[2])
+    return False

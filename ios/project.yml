@@ -28,7 +28,8 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSBonjourServices: ["_tvhub._tcp"]
         NSLocalNetworkUsageDescription: Find your paired Mini to play cached videos on your home network.
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, fetch]
+        BGTaskSchedulerPermittedIdentifiers: [me.jaack.tvhub.readiness]
         TVHubDirectHost: "$(TVHUB_DIRECT_HOST)"
         TVHubDirectAddress: "$(TVHUB_DIRECT_ADDRESS)"
     configFiles:

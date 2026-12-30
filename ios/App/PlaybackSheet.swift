@@ -78,6 +78,7 @@ struct PlaybackSheet: View {
   @State private var savingLanguage = false
   @State private var languageError = false
   @State private var connection = false
+  @State private var miniActions = false
   #if os(macOS)
   private let output = "AirPlay"
   #else
@@ -113,6 +114,9 @@ struct PlaybackSheet: View {
         futureEpisodes = false
       } : nil
     ) {
+      if !showingChoices && model.hasMiniActions(title) {
+        GlassIconButton("On the Mini", symbol: "macmini", size: 44) { miniActions = true }
+      }
       if !showingChoices && model.playbackFile == nil {
         GlassIconButton(
           "Player connection", symbol: model.route == .disconnected ? "wifi.slash" : "network",
@@ -128,6 +132,7 @@ struct PlaybackSheet: View {
         overview
       }
     }
+    .sheet(isPresented: $miniActions) { MiniActionsSheet(title: title, tracks: tracks) }
     .sheet(isPresented: $connection) { RouteSheet() }
     #if os(iOS)
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
